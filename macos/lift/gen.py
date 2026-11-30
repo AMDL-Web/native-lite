@@ -88,9 +88,168 @@ def classify(ea):
 
 lines = []
 keyAddrs = {}
+# What is known about each register at this point: whether its value fits in 32
+# bits (so the 32-bit mask is redundant) and, when it holds a constant, its value.
+known32 = [False] * 32
+knownConst = [None] * 32
+MASK32 = 0xffffffff
 SNAP_EVERY = int(os.environ.get('LIFT_SNAP', '0'))  # >0 emits register checkpoints for verification
 
-def emit(s): lines.append('    ' + s)
+NATURALLY_32 = {  # w-form operations whose result cannot exceed 32 bits
+    'mov', 'movz', 'movk', 'eor', 'and', 'orr', 'bic', 'bics', 'ands', 'ubfx', 'ubfiz',
+    'bfi', 'bfxil', 'ldr', 'ldrb', 'ldrh', 'ldrsb', 'ldrsh', 'cset', 'b2i', 'sel', 'lsr', 'asr', 'extr',
+}
+
+def evalConst(rhs):
+    """Fold an emitted right-hand side that is built only from constants."""
+    text = rhs.replace('&^', '& ~')
+    if re.search(r'[A-Za-z_]', text.replace('0x', '')):
+        return None
+    try:
+        value = eval(text, {'__builtins__': {}}, {})
+    except Exception:
+        return None
+    return int(value) & 0xffffffffffffffff
+
+def noteAssignment(s):
+    m = re.match(r'(x\d+) = (.*?)(?:\s*//\s*(\w+))?$', s)
+    if not m:
+        return
+    dst, rhs, mnemonic = m.group(1), m.group(2), m.group(3) or ''
+    r = int(dst[1:])
+    if r >= 31:
+        return
+    value = evalConst(rhs)
+    if value is not None:
+        knownConst[r] = value
+        known32[r] = value <= 0xffffffff
+        return
+    knownConst[r] = None
+    known32[r] = mnemonic in NATURALLY_32 and ('& 0xffffffff' in rhs or 'load' in rhs or True)
+    # A w-form op whose operands are all 32-bit is still 32-bit only for the ops
+    # listed above; everything else keeps its mask and is treated as wide.
+
+def exprIs32(text, w32=False):
+    """Whether an emitted right-hand side provably fits in 32 bits."""
+    m = re.search(r'\((.*)\) & 0xffffffff$', text)
+    if m:
+        text = m.group(1)
+    tokens = [t for t in re.findall(r'x\d+|0x[0-9a-f]+|\d+|<<|>>|&\^|[-+*&^|()]', text)]
+    pos = [0]
+
+    def peek():
+        return tokens[pos[0]] if pos[0] < len(tokens) else None
+
+    def take():
+        tok = tokens[pos[0]]
+        pos[0] += 1
+        return tok
+
+    def atom():
+        tok = take()
+        if tok == '(':
+            value = expr(0)
+            take()
+            return value
+        if tok.startswith('0x') or tok.isdigit():
+            value = int(tok, 16) if tok.startswith('0x') else int(tok)
+            if w32 and value <= 0xffffffffffffffff:
+                # a w-form operation truncates its immediate operands
+                return 'const32'
+            return 'const32' if value <= 0xffffffff else 'wide'
+        if re.fullmatch(r'x\d+', tok):
+            r = int(tok[1:])
+            return 'const32' if (r < 31 and known32[r]) else 'wide'
+        return 'wide'
+
+    precedence = {'<<': 5, '>>': 5, '*': 2, '&': 3, '&^': 3, '^': 3, '|': 4, '+': 1, '-': 1}
+
+    def expr(minprec):
+        left = atom()
+        while True:
+            tok = peek()
+            if tok not in precedence or precedence[tok] < minprec:
+                return left
+            op = take()
+            right = expr(precedence[op] + 1)
+            if op in ('&', '&^'):
+                left = 'const32' if (left != 'wide' or right == 'const32') else left
+            elif op in ('|', '^', '>>'):
+                left = 'const32' if (left != 'wide' and right != 'wide') else 'wide'
+            else:
+                left = 'wide'
+
+    try:
+        return expr(0) != 'wide'
+    except Exception:
+        return False
+
+def foldConstants(s):
+    """Replace registers already holding a constant, so constant chains collapse."""
+    comment = ''
+    body = s
+    if ' //' in body:
+        body, comment = body.split(' //', 1)
+        comment = ' //' + comment
+    if ' = ' not in body:
+        return s
+    head, tail = body.split(' = ', 1)
+    replaced = re.sub(r'x(\d+)\b', lambda m: ('0x%x' % knownConst[int(m.group(1))])
+                      if int(m.group(1)) < 31 and knownConst[int(m.group(1))] is not None else m.group(0), tail)
+    if replaced == tail:
+        return s
+    value = evalConst(replaced.strip())
+    if value is None:
+        return s
+    return head + ' = 0x%x' % value + comment
+
+def deadCode(statements):
+    """Drop assignments whose register is overwritten before anything reads it."""
+    keep = [True] * len(statements)
+    for i, st in enumerate(statements):
+        text = st.split(' //')[0]
+        lhs, _, rhs = text.partition(' = ')
+        m = re.fullmatch(r'x(\d+)', lhs.strip())
+        if not m:
+            continue
+        reg = m.group(1)
+        lives = False
+        for j in range(i + 1, len(statements)):
+            other = statements[j].split(' //')[0]
+            if ' = ' in other:
+                lhs2, rhs2 = other.split(' = ', 1)
+            else:
+                lhs2, rhs2 = '', other   # a store: its operands are all reads
+            if re.search(r'x' + reg + r'\b', rhs2):
+                lives = True
+                break
+            if re.fullmatch(r'x' + reg, lhs2.strip()):
+                break
+        else:
+            lives = True  # the block's final register state is observed
+        keep[i] = lives
+    return [st for st, k in zip(statements, keep) if k]
+
+def emit(s):
+    comment = ''
+    body = s
+    if ' //' in body:
+        body, comment = body.split(' //', 1)
+        comment = ' //' + comment
+    if ' = ' in body:
+        head, tail = body.split(' = ', 1)
+        tail = tail.strip()
+        mnemonic = comment.strip().split()[0] if comment.strip() else ''
+        w32 = False
+        if mnemonic:
+            operands = comment.strip().split(None, 1)
+            if len(operands) > 1:
+                w32 = operands[1].lstrip().startswith('w')
+        if tail.endswith('& 0xffffffff') and exprIs32(tail, w32):
+            s = head + ' = ' + tail[:tail.rfind('& 0xffffffff')].strip() + comment
+    s = foldConstants(s)
+    lines.append('    ' + s)
+    noteAssignment(s)
 
 for idx, step in enumerate(trace):
     if SNAP_EVERY and idx % SNAP_EVERY == 0:
@@ -103,7 +262,24 @@ for idx, step in enumerate(trace):
         r = reg_num(name)
         return ('x%d' % r) if r < 31 else None
     def widen(expr, name):
-        return '(%s) & 0xffffffff' % expr if is32(name) else expr
+        if not is32(name):
+            return expr
+        r = reg_num(name)
+        if r < 31 and known32[r]:
+            return expr
+        return '(%s) & 0xffffffff' % expr
+
+    def setWidth(name, is32bit):
+        r = reg_num(name)
+        if r < 31:
+            known32[r] = is32bit
+            knownConst[r] = None
+
+    def setConst(name, value):
+        r = reg_num(name)
+        if r < 31:
+            knownConst[r] = value & (MASK32 if is32(name) else 0xffffffffffffffff)
+            known32[r] = knownConst[r] <= MASK32
     src = ' // %s %s' % (mn, ops)
     if mn in ('mov', 'movz', 'movn'):
         d = parts[0]
@@ -258,8 +434,14 @@ for idx, step in enumerate(trace):
         if idxexpr is None:
             if region == 'blk':
                 index_src = 'uint64(x%d + %d - m.blkBase)' % (reg_num(basereg), disp)
-            else:
+            elif basereg == 'sp':
+                # sp never moves in a block, so its slot is a constant offset
                 index_src = '0x%x' % ((bval + disp) - rbase)
+            else:
+                # any other base is a value the block computes: keep the
+                # subtraction, or the offset baked from one run would be wrong
+                # for every other one
+                index_src = 'uint64(x%d + %d - m.%sBase)' % (reg_num(basereg), disp, region)
         else:
             if region == 'blk':
                 index_src = 'uint64(x%d + %d + %s - m.blkBase)' % (reg_num(basereg), disp, idxexpr)
@@ -383,6 +565,94 @@ func setFlagsAnd(a, b uint64, invert bool, w32 int) (n, z, c, v bool) {
 }
 '''
 
+def prune_masks(statements):
+    """Drop 32-bit masks whose value is never observed as a 64-bit one.
+
+    Hardware truncates every w-form result, so a mask only matters where the high
+    bits can reach the answer: an address, a right shift, a wider store, or the
+    register state handed to the next block. A mask may go when every use of the
+    register either masks again, stores nothing wider than 4 bytes, or reads a
+    value whose own mask is being kept — so the decision is a fixpoint.
+    """
+    code = []
+    reads = []
+    writes = []
+    masked = []
+    for st in statements:
+        text = st.split(' //')[0]
+        lhs, _, rhs = text.partition(' = ')
+        lhs = lhs.strip()
+        code.append(text)
+        reads.append(set(re.findall(r'x(\d+)\b', rhs)))
+        w = set()
+        m = re.fullmatch(r'x(\d+)', lhs)
+        if m:
+            w.add(m.group(1))
+        writes.append(w)
+        masked.append(rhs.rstrip().endswith('& 0xffffffff'))
+
+    def uses(reg, start):
+        out = []
+        for j in range(start + 1, len(statements)):
+            text = code[j]
+            if reg not in reads[j] and reg not in writes[j]:
+                continue
+            # a use in an address or as a shifted value is not truncated
+            in_address = re.search(r'\[|m\.(frame|ctx|blk)\[', text) is not None
+            shifted = re.search(r'x' + reg + r'\s*>>', text) is not None
+            out.append((j, reg in reads[j], in_address, shifted))
+            if reg in writes[j]:
+                break
+        return out
+
+    keep = list(masked)
+    pinned = [False] * len(statements)
+    # The block hands every register to the next block: a register's last write is
+    # a 64-bit observation.
+    last = {}
+    for i, w in enumerate(writes):
+        for reg in w:
+            last[reg] = i
+    for reg, i in last.items():
+        if masked[i]:
+            keep[i] = True
+            pinned[i] = True
+
+    changed = True
+    while changed:
+        changed = False
+        for i, is_masked in enumerate(masked):
+            if not is_masked or pinned[i] or not keep[i] or not writes[i]:
+                continue
+            reg = next(iter(writes[i]))
+            droppable = True
+            for j, reads_reg, in_address, shifted in uses(reg, i):
+                if reads_reg and (in_address or shifted):
+                    droppable = False
+                    break
+                if reads_reg and not (masked[j] and keep[j]) and 'st1(' not in code[j] and 'st2(' not in code[j]:
+                    droppable = False
+                    break
+            limit = int(os.environ.get('LIFT_PRUNE_LIMIT', '999999'))
+            if droppable and i < limit:
+                keep[i] = False
+                changed = True
+
+    out = []
+    for i, st in enumerate(statements):
+        if masked[i] and not keep[i]:
+            comment = ''
+            body = st
+            if ' //' in body:
+                body, comment = body.split(' //', 1)
+                comment = ' //' + comment
+            head, tail = body.split(' = ', 1)
+            tail = tail.strip()
+            out.append(head + ' = ' + tail[:tail.rfind('& 0xffffffff')].strip() + comment)
+        else:
+            out.append(st)
+    return out
+
 body = []
 body.append('// arm64Block runs one 16-byte block through the lifted round chain. m holds the')
 body.append('// template (frame, ctx, base addresses), the block buffer and the registers,')
@@ -395,14 +665,25 @@ body.append('    x24, x25, x26, x27, x28, x29, x30 := m.x[24], m.x[25], m.x[26],
 body.append('    x31 := uint64(0) // sp placeholder')
 body.append('    flN, flZ, flC, flV := false, false, false, false')
 body.append('    _, _, _, _, _, _ = x0, x31, flN, flZ, flC, flV')
-body.extend(lines)
+pruned = lines if os.environ.get('LIFT_NO_PRUNE') else prune_masks(lines)
+body.extend(pruned if os.environ.get('LIFT_NO_DCE') else deadCode(pruned))
 body.append('    m.x[0], m.x[1], m.x[2], m.x[3], m.x[4], m.x[5], m.x[6], m.x[7] = x0, x1, x2, x3, x4, x5, x6, x7')
 body.append('    m.x[8], m.x[9], m.x[10], m.x[11], m.x[12], m.x[13], m.x[14], m.x[15] = x8, x9, x10, x11, x12, x13, x14, x15')
 body.append('    m.x[16], m.x[17], m.x[18], m.x[19], m.x[20], m.x[21], m.x[22], m.x[23] = x16, x17, x18, x19, x20, x21, x22, x23')
 body.append('    m.x[24], m.x[25], m.x[26], m.x[27], m.x[28], m.x[29], m.x[30] = x24, x25, x26, x27, x28, x29, x30')
 body.append('}')
 
-open(OUT, 'w').write(header + '\n' + '\n'.join(body) + '\n')
+
+# Which frame slots the block writes. Every store into the frame is at a constant
+# offset, so a caller can restore just those instead of copying the whole image
+# between samples.
+written = sorted({int(m2, 16) for m2 in re.findall(r'st[48]\(m\.frame, 0x([0-9a-f]+)', '\n'.join(lines))})
+slots = ', '.join('0x%x' % off for off in written)
+footer = ('\n// arm64FrameWritten lists the frame offsets the block writes, so a caller can\n'
+          '// restore them between samples instead of copying the whole frame image.\n'
+          'var arm64FrameWritten = [...]uint32{%s}\n' % slots)
+open(OUT, 'w').write(header + '\n' + '\n'.join(body) + '\n' + footer)
+print('frame slots written:', len(written))
 print('wrote', OUT, 'lines', len(body))
 
 # Emit the harness: template data from the capture plus the sample pair.

@@ -852,3 +852,18 @@ Set `NATIVE_KEY_VERIFY=1` to have `/key` include that sample/plaintext pair;
 amcore-go's `fairplay` decrypts it byte-exactly (0 mismatches over repeated runs).
 
 The capture needs the runtime directory; the server reads `NATIVE_RUNTIME_DIR`.
+
+### Speed, and the open loop issue (2026-12-01)
+
+The lifted chain first ran at 4.4 MB/s per core, 26× slower than Temari's x86 path.
+Two changes brought it to 16.8 MB/s: the generator drops the 32-bit masks the
+machine code carries but hardware does not need (a fixpoint over whether a value can
+reach an answer as a 64-bit one), and the frame image is pooled per template instead
+of copied per sample.
+
+Open issue: the lifted loop over a sample's blocks is byte-exact for four blocks —
+verified against the runtime's own plaintext — but a 46-block sample diverges from
+the second block on, even though the register file and the frame image at each block
+boundary match the capture exactly. Until that is understood, `/status` reports
+`capabilities.key: false` and clients use `/decrypt-sample`; `MACOS_KEY_ARM64=1`
+turns the arm64 `/key` back on for experiments.

@@ -196,7 +196,14 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
          * verified x86 Temari /key path or this backend's /decrypt-sample
          * without guessing from the platform.  See docs/native-backend.md. */
         cJSON* capabilities = cJSON_CreateObject();
-        cJSON_AddBoolToObject(capabilities, "key", true);
+        /* /key serves an arm64 template that amcore-go decrypts with a lifted
+         * chain. That chain is verified byte-exactly for four blocks but does not
+         * yet reproduce a long sample's block-to-block transition, so the
+         * capability stays off until it does: clients keep using
+         * /decrypt-sample, which is exact. MACOS_KEY_ARM64=1 turns it back on for
+         * experiments. */
+        const bool arm64Key = std::getenv("MACOS_KEY_ARM64") != nullptr;
+        cJSON_AddBoolToObject(capabilities, "key", arm64Key);
         cJSON_AddBoolToObject(capabilities, "decryptSample", true);
         cJSON_AddItemToObject(data, "capabilities", capabilities);
         /* A lease refresh invalidates every key template, the arm64 ones included:
