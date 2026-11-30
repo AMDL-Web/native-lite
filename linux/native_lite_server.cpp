@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
+#include <climits>
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
@@ -87,6 +89,15 @@ static bool guest_call_bounded(const char *what, Fn fn, int timeout_ms = -1)
         g_playback_mutex.unlock();
         return false;
     }
+    /* Research switch (phase 5): run the guest call on the calling thread.
+     * libhybris executes the Android code on whatever thread calls into it, and
+     * a helper thread changes the guest's idea of the main thread.  Only used to
+     * compare run backgrounds; production keeps the watchdog thread. */
+    if (getenv("NATIVE_INLINE_GUEST")) {
+        fn();
+        g_playback_mutex.unlock();
+        return true;
+    }
     auto gate = std::make_shared<GuestCallGate>();
     std::thread worker([gate, fn]() {
         fn();
@@ -111,6 +122,22 @@ static bool guest_call_bounded(const char *what, Fn fn, int timeout_ms = -1)
 }
 
 #include "storefront_ids.inc"
+
+/* The guest builds every data path as "<base_dir>/mpl_db/...", and a relative
+ * base_dir becomes "/relative-path" inside the Android runtime, which cannot be
+ * created — RequestContext::init() then throws, the account store and the URL bag
+ * cache never come up, and the playback lease blocks forever in a bag fetch whose
+ * worker is consumed by the Anisette provisioning retry it just triggered
+ * (native-lite Linux phase 5).  Resolve both caller-supplied directories against
+ * the working directory before they reach the guest, and fail loudly when the
+ * session directory is not writable. */
+static std::string absolute_dir(const std::string &path) {
+    if (path.empty()) return path;
+    if (path[0] == '/') return path;
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd))) return path;
+    return std::string(cwd) + "/" + path;
+}
 
 static std::string read_trimmed(const std::string &path) {
     std::ifstream f(path);
@@ -479,6 +506,14 @@ int main(int argc, char **argv) {
         else { usage(argv[0]); return 2; }
     }
     if (g_runtime_dir.empty() || g_session_dir.empty()) { usage(argv[0]); return 2; }
+    /* Absolute paths only: see absolute_dir(). */
+    g_runtime_dir = absolute_dir(g_runtime_dir);
+    g_session_dir = absolute_dir(g_session_dir);
+    if (access(g_session_dir.c_str(), W_OK) != 0) {
+        fprintf(stderr, "[ERROR] session directory %s is not writable: %s\n",
+                g_session_dir.c_str(), strerror(errno));
+        return 2;
+    }
     if (!proxy.empty()) setenv("all_proxy", proxy.c_str(), 1);
     if (const char *t = getenv("NATIVE_GUEST_TIMEOUT_MS")) g_guest_call_timeout_ms = atoi(t);
     if (const char *t = getenv("NATIVE_INIT_TIMEOUT_MS")) g_init_timeout_ms = atoi(t);

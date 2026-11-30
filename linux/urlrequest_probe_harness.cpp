@@ -10,6 +10,9 @@
 #include <string>
 #include <unistd.h>
 #include <chrono>
+#include <atomic>
+#include <pthread.h>
+#include <thread>
 
 #include "third_party/adam-drm/native/drm_lib.h"
 
@@ -137,6 +140,36 @@ static int direct_guest_curl_post(void *lib, const char *url, const char *body, 
     return rc;
 }
 
+/* Lease-thread experiments (phase 5): the server runs the whole guest init on a
+ * detached helper thread, while this harness ran it on the main thread and did
+ * *not* hang.  Run the same requestLease either on the main thread or on a
+ * spawned host thread and report whether it ever returns. */
+struct lease_call {
+    lease_ctor_fn ctor;
+    lease_flag_fn refresh;
+    lease_flag_fn request;
+    uint8_t *mgr;
+    uint8_t *endcb;
+    uint8_t *pberr;
+};
+
+static std::atomic<int> g_lease_returned{0};
+static long long steady_ms(void) {
+    return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static void lease_call_run(const struct lease_call &c, const char *where) {
+    long long t0 = steady_ms();
+    fprintf(stderr, "probe lease ctor on %s\n", where);
+    c.ctor(c.mgr, c.endcb, c.pberr);
+    uint8_t autom = 1;
+    c.refresh(c.mgr, &autom);
+    fprintf(stderr, "probe lease requestLease on %s at +%lld ms\n", where, steady_ms() - t0);
+    c.request(c.mgr, &autom);
+    fprintf(stderr, "probe lease requestLease RETURNED on %s at +%lld ms\n", where, steady_ms() - t0);
+    g_lease_returned = 1;
+}
+
 static uint64_t fnv1a(const unsigned char *p, size_t n) {
     uint64_t h = 1469598103934665603ULL;
     for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
@@ -199,11 +232,25 @@ int main(int argc, char **argv) {
     if (rc) { fprintf(stderr, "prepare failed rc=%d\n", rc); return 1; }
     fprintf(stderr, "prepare ok reqCtx=%p\n", reqCtx->obj);
     if (getenv("PROBE_LEASE") && lease_ctor && lease_refresh && lease_request && leaseMgr && endcb && pberr) {
-        lease_ctor(leaseMgr, endcb, pberr);
-        uint8_t autom = 1;
-        lease_refresh(leaseMgr, &autom);
-        lease_request(leaseMgr, &autom);
-        fprintf(stderr, "probe lease started\n");
+        struct lease_call lc = {lease_ctor, lease_refresh, lease_request, leaseMgr, endcb, pberr};
+        if (getenv("PROBE_LEASE_THREAD")) {
+            int wait_ms = getenv("PROBE_LEASE_WAIT_MS") ? atoi(getenv("PROBE_LEASE_WAIT_MS")) : 40000;
+            std::thread t([lc]() { lease_call_run(lc, "spawned-thread"); });
+            t.detach();
+            long long deadline = steady_ms() + wait_ms;
+            while (!g_lease_returned && steady_ms() < deadline) usleep(20000);
+            fprintf(stderr, "probe lease thread-mode wait finished returned=%d\n", (int)g_lease_returned);
+            if (!g_lease_returned) { fprintf(stderr, "probe lease STUCK in spawned thread\n"); fflush(stderr); _exit(3); }
+        } else {
+            lease_call_run(lc, "main-thread");
+        }
+        fprintf(stderr, "probe lease done\n");
+    }
+    if (getenv("PROBE_LEASE_ONLY")) {
+        fprintf(stderr, "probe lease-only, skipping request\n");
+        printf("lease_only returned=%d\n", (int)g_lease_returned);
+        fflush(stdout); fflush(stderr);
+        _exit(0);
     }
 
     uint8_t *ctrl = (uint8_t *)calloc(1, 512);

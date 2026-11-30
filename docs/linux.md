@@ -432,3 +432,111 @@ working, which is what `docs/native-backend.md` needs from a supervised process.
   run of the same binaries under the *Android* `libc.so` (a real bionic runtime in
   a throwaway namespace) to see whether the queue stalls there too, which would
   move the investigation from emulation to the guest logic itself.
+
+## Phase 5 — 2026-12-01: the lease hang was a relative `base_dir`, not the scheduler
+
+Phase 4 ended with "the lease operation is queued and workers exist but nothing
+opens a socket". That symptom is real, but its cause is one argument: the server
+handed the guest a **relative** session directory. With an absolute one the same
+binaries reach `RUNNING` in ~4 s and `/m3u8`, `/key`, `/lyrics`, `/webplayback`,
+`/token` and `/status` all answer. Fixed in `linux/native_lite_server.cpp`
+(`absolute_dir()` + a writability check).
+
+### What the guest does with a relative path
+
+`drm_lib_config_t.base_dir` is used by the Android runtime to create
+`<base_dir>/mpl_db/`. The guest treats a path that does not start with `/` as
+relative and prefixes it with its working directory — but the prefix it uses here
+is just `"/"`, so `base_dir = "session"` becomes `/session`. On `rog-ts` that
+fails, and the runtime says so (its own log, reached through the hook described
+below):
+
+```text
+AccountStore.cpp:80        AccountStore::init() ERROR exception msg: Unable to create directory at '/session': Permission denied
+RequestContext.cpp:246     RequestContext::init() ERROR exception: Unable to create directory at '/session': Permission denied
+```
+
+`drm_lib_init` does not treat that as fatal (it keeps going so a later sign-in can
+repair the session), and the next step is the playback lease — which cannot work
+without the account store, so it blocks forever. With an absolute `base_dir` the
+same lines become:
+
+```text
+DatabaseConnection.cpp:142 Opening database at path <session>/mpl_db/accounts.sqlitedb with flags 0x6...
+DatabaseConnection.cpp:147 Successfully opened accounts.sqlitedb
+AccountsMigrator.cpp:91    migrate() IN userVersion: 4 schemaVersion: 4      (then OUT, unchanged)
+```
+
+### Why that produced "the Operation never runs"
+
+Traced with gdb breakpoints (see `linux/scripts/trace_operation_queue.py`), the
+lease path with a relative `base_dir` is:
+
+```text
+ 4869  thread A  lease.begin / lease.addop   (PlaybackLeaseRequest)
+ 4869  thread B  queue.add   ComplexRequestOperation        <- the lease operation
+ 4869  thread C  queue.execute / op.start   ComplexRequestOperation
+ 4869  thread C  bag.run -> bag.runWithTimeout -> WorkQueue enqueue -> Semaphore::wait(DBL_MAX)
+ 5481  thread D  urlrequest.actions -> anisette.perform -> anisette.provision
+ 5481  thread D  bag.run -> bag.runWithTimeout -> same WorkQueue enqueue -> Semaphore::wait(DBL_MAX)
+ then silence: 31 sem.signal / 34 sem.wait, no socket, all threads in futex waits
+```
+
+`URLBagRequest::_queue` is a **single-worker** `mediaplatform::WorkQueue`: its
+`_scheduleWorkers` returns immediately while the `queue+0x38` flag is set, and it
+only clears when the worker that owns the queue drains it. The bag fetch's own
+worker is inside the fetch, the bag response asks for Anisette provisioning, and
+that provisioning synchronously issues *another* bag fetch on the same queue — so
+the nested work item is never picked up. Both the nested fetch and the lease
+operation wait on a `Semaphore` with an infinite (`DBL_MAX`) timeout, every thread
+parks, no `connect()` is ever made. It is a self-deadlock inside the guest's own
+scheduler, and the run only gets there because the bag could not be cached.
+
+`suspended=0`, `maxConcurrent=1`, `enqueued=0`, `executing=1` on the lease's
+`OperationQueue` at the stop, and `ComplexRequestOperation` status `EXECUTING`:
+the operation *was* enqueued, dispatched and started. Phase 4's "the operation is
+never dispatched" was the wrong reading of a correct stack snapshot.
+
+### Candidate table (phase 4's list, with the evidence that settled it)
+
+| # | Candidate | Verdict | Evidence |
+|---|---|---|---|
+| 1 | `std::function` / Operation lifetime or libc++ layout mismatch | **disproved** | `OperationQueue::addOperation`, `_beginExecutingOperations`, `_executeOperation`, `Operation::start` all fire once for `storeservicescore::ComplexRequestOperation`; no exception, no torn vtable, object status is `EXECUTING` (1) at the stop |
+| 2 | Thread exit / worker accounting | **real but secondary** | the queue gate at `queue+0x38` is 1 while its single worker is blocked *inside* a work item; `_scheduleWorkers` returns early, so the nested item is queued and never run. Only reachable because of the missing bag cache (see 3) |
+| 3 | Missing Android environment the guest checks | **root cause** | relative `base_dir` → `/session: Permission denied` → no `accounts.sqlitedb`/bag cache → bag fetch is uncached and its response carries an Anisette provisioning action → nested bag fetch on the same single-worker queue → `Semaphore::wait(DBL_MAX)`. No `connect()` because no request is ever issued |
+| 4 | Port Windows hook table / init sequence | **not needed** | Linux already routes every needed libc symbol; the difference between the platforms was the argument, not the shims. Windows/macOS have always handed the guest absolute paths |
+
+The environment probes themselves were all healthy: device GUID/ADI strings are
+produced (`DeviceGUID::configure() dataLen: 111`), `libCoreADI` provisions, the
+earlier `get_dev_token` request reaches Apple over TLS, and `/token` serves a
+cached 244-byte music token.
+
+### Reusable artifacts added in this phase
+
+- `linux/scripts/trace_operation_queue.py` — gdb script that installs
+  breakpoints on `OperationQueue`/`Operation`/`Semaphore`, `URLBagRequest`,
+  `URLRequest` and the Anisette protocol actions, prints a
+  `<ms> <tid> <event> <args>` timeline with demangled operation types, discovers
+  the live `WorkQueue` vtable from its call site, and dumps per-thread raw stack
+  words in the format `scripts/symbolize_native_stack.py` consumes.
+- `linux/queue_trace_harness.cpp` — runs a full `drm_lib_init` under the same
+  trace and, optionally, replaces `mediaplatform::DebugLogEnabledForPriority` /
+  `_DebugLogRenderedMessage` with `DobbyHook` so the Apple runtime prints its own
+  log to stderr (file:line + message). This is how the `/session` error was found;
+  keep guest-log output out of commits and reports (it contains device state).
+- `linux/urlrequest_probe_harness.cpp` — `PROBE_LEASE_THREAD` runs the lease
+  request on a spawned thread with a deadline (a probe artifact from this phase:
+  main-thread and spawned-thread leases both return in 7–9 s when the request
+  context is only prepared, which is why the phase-3/4 repros looked
+  thread-sensitive).
+- `linux/native_lite_server.cpp` — `NATIVE_INLINE_GUEST=1` runs a guest call on
+  the calling thread instead of the watchdog helper thread (kept for comparison;
+  it changes nothing about this bug).
+
+### Status after this phase
+
+- M4 guest endpoints work: `/status` 200, `/token` 200, `/m3u8` 200,
+  `/lyrics` 200 (5669 B), `/webplayback` 200, `/key` 200 (55 786 B template,
+  both lanes). `/decrypt-sample` was not implemented on Linux at all; it is added in the next
+  section.
+- Watchdogs from phase 4 are unchanged and still bound every guest call.
