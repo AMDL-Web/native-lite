@@ -382,6 +382,103 @@ static pthread_rwlock_t* hybris_alloc_init_rwlock(void)
 }
 
 /*
+ * Atomic lazy translation of statically initialized bionic synchronization
+ * objects.
+ *
+ * Bionic stores pthread_mutex_t/pthread_cond_t/pthread_rwlock_t inline in the
+ * caller's object, and a static initializer is a small sentinel value (zero for
+ * a normal mutex or a condition variable).  libhybris replaces that sentinel
+ * with a pointer to a malloc'd glibc object on first use.
+ *
+ * That install must be an atomic compare-exchange.  With a plain load/store two
+ * threads meeting a fresh object both allocate a glibc object and both store;
+ * one thread can then end up waiting on a mutex or condition variable that no
+ * other thread will ever touch.  The symptom is a guest that hangs with every
+ * thread idle in a futex wait and no lock held -- the class of failure that made
+ * Apple's mediaplatform work queues stall.  The counter below lets tests assert
+ * that the race never happens.
+ */
+static long g_sync_init_conflicts;
+
+long hybris_sync_init_conflicts(void)
+{
+    return __atomic_load_n(&g_sync_init_conflicts, __ATOMIC_RELAXED);
+}
+
+void hybris_sync_init_conflicts_reset(void)
+{
+    __atomic_store_n(&g_sync_init_conflicts, 0, __ATOMIC_RELAXED);
+}
+
+/* A value already stored in the slot is either a resolved glibc object or, for
+ * process-shared objects, a shared-memory handle. */
+static void* hybris_sync_resolve(uintptr_t installed)
+{
+    if (hybris_is_pointer_in_shm((void*)installed))
+        return hybris_get_shmpointer((hybris_shm_pointer_t)installed);
+    return (void*)installed;
+}
+
+static pthread_mutex_t* hybris_sync_install_mutex(pthread_mutex_t *slot)
+{
+    uintptr_t android_value = __atomic_load_n((uintptr_t *)slot, __ATOMIC_ACQUIRE);
+    if (android_value > ANDROID_TOP_ADDR_VALUE_MUTEX)
+        return (pthread_mutex_t *)hybris_sync_resolve(android_value);
+
+    /* The observed value is bionic's static-initializer sentinel; it also
+     * carries the mutex kind bits, which is why a resolved pointer must never
+     * be passed here as an "attribute" value. */
+    pthread_mutex_t *candidate = hybris_alloc_init_mutex((unsigned int)android_value);
+    uintptr_t expected = android_value;
+    if (__atomic_compare_exchange_n((uintptr_t *)slot, &expected, (uintptr_t)candidate, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return candidate;
+
+    /* Another thread installed its translation first.  Every thread must use
+     * that one object, so drop ours and adopt theirs. */
+    __atomic_add_fetch(&g_sync_init_conflicts, 1, __ATOMIC_RELAXED);
+    pthread_mutex_destroy(candidate);
+    free(candidate);
+    return (pthread_mutex_t *)hybris_sync_resolve(expected);
+}
+
+static pthread_cond_t* hybris_sync_install_cond(pthread_cond_t *slot)
+{
+    uintptr_t android_value = __atomic_load_n((uintptr_t *)slot, __ATOMIC_ACQUIRE);
+    if (android_value > ANDROID_TOP_ADDR_VALUE_COND)
+        return (pthread_cond_t *)hybris_sync_resolve(android_value);
+
+    pthread_cond_t *candidate = hybris_alloc_init_cond();
+    uintptr_t expected = android_value;
+    if (__atomic_compare_exchange_n((uintptr_t *)slot, &expected, (uintptr_t)candidate, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return candidate;
+
+    __atomic_add_fetch(&g_sync_init_conflicts, 1, __ATOMIC_RELAXED);
+    pthread_cond_destroy(candidate);
+    free(candidate);
+    return (pthread_cond_t *)hybris_sync_resolve(expected);
+}
+
+static pthread_rwlock_t* hybris_sync_install_rwlock(pthread_rwlock_t *slot)
+{
+    uintptr_t android_value = __atomic_load_n((uintptr_t *)slot, __ATOMIC_ACQUIRE);
+    if (android_value > ANDROID_TOP_ADDR_VALUE_RWLOCK)
+        return (pthread_rwlock_t *)hybris_sync_resolve(android_value);
+
+    pthread_rwlock_t *candidate = hybris_alloc_init_rwlock();
+    uintptr_t expected = android_value;
+    if (__atomic_compare_exchange_n((uintptr_t *)slot, &expected, (uintptr_t)candidate, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return candidate;
+
+    __atomic_add_fetch(&g_sync_init_conflicts, 1, __ATOMIC_RELAXED);
+    pthread_rwlock_destroy(candidate);
+    free(candidate);
+    return (pthread_rwlock_t *)hybris_sync_resolve(expected);
+}
+
+/*
  * utils, such as malloc, memcpy
  *
  * Useful to handle hacks such as the one applied for Nvidia, and to
@@ -810,8 +907,7 @@ static int _hybris_hook_pthread_mutex_lock(pthread_mutex_t *__mutex)
     if (value <= ANDROID_TOP_ADDR_VALUE_MUTEX) {
         TRACE("value %p <= ANDROID_TOP_ADDR_VALUE_MUTEX 0x%x",
               (void*) value, ANDROID_TOP_ADDR_VALUE_MUTEX);
-        realmutex = hybris_alloc_init_mutex(value);
-        *((uintptr_t *)__mutex) = (uintptr_t) realmutex;
+        realmutex = hybris_sync_install_mutex(__mutex);
     }
 
     return pthread_mutex_lock(realmutex);
@@ -833,8 +929,7 @@ static int _hybris_hook_pthread_mutex_trylock(pthread_mutex_t *__mutex)
         realmutex = (pthread_mutex_t *)hybris_get_shmpointer((hybris_shm_pointer_t)value);
 
     if (value <= ANDROID_TOP_ADDR_VALUE_MUTEX) {
-        realmutex = hybris_alloc_init_mutex(value);
-        *((uintptr_t *)__mutex) = (uintptr_t) realmutex;
+        realmutex = hybris_sync_install_mutex(__mutex);
     }
 
     return pthread_mutex_trylock(realmutex);
@@ -884,8 +979,7 @@ static int _hybris_hook_pthread_mutex_lock_timeout_np(pthread_mutex_t *__mutex, 
     realmutex = (pthread_mutex_t *) value;
 
     if (value <= ANDROID_TOP_ADDR_VALUE_MUTEX) {
-        realmutex = hybris_alloc_init_mutex(value);
-        *((uintptr_t *)__mutex) = (uintptr_t) realmutex;
+        realmutex = hybris_sync_install_mutex(__mutex);
     }
 
     clock_gettime(CLOCK_REALTIME, &tv);
@@ -917,8 +1011,7 @@ static int _hybris_hook_pthread_mutex_timedlock(pthread_mutex_t *__mutex,
 
     pthread_mutex_t *realmutex = (pthread_mutex_t *) value;
     if (value <= ANDROID_TOP_ADDR_VALUE_MUTEX) {
-        realmutex = hybris_alloc_init_mutex(value);
-        *((uintptr_t *)__mutex) = (uintptr_t) realmutex;
+        realmutex = hybris_sync_install_mutex(__mutex);
     }
 
     return pthread_mutex_timedlock(realmutex, __abs_timeout);
@@ -1019,8 +1112,7 @@ static int _hybris_hook_pthread_cond_broadcast(pthread_cond_t *cond)
         realcond = (pthread_cond_t *)hybris_get_shmpointer((hybris_shm_pointer_t)value);
 
     if (value <= ANDROID_TOP_ADDR_VALUE_COND) {
-        realcond = hybris_alloc_init_cond();
-        *((uintptr_t *) cond) = (uintptr_t) realcond;
+        realcond = hybris_sync_install_cond(cond);
     }
 
     return pthread_cond_broadcast(realcond);
@@ -1042,8 +1134,7 @@ static int _hybris_hook_pthread_cond_signal(pthread_cond_t *cond)
         realcond = (pthread_cond_t *)hybris_get_shmpointer((hybris_shm_pointer_t)value);
 
     if (value <= ANDROID_TOP_ADDR_VALUE_COND) {
-        realcond = hybris_alloc_init_cond();
-        *((uintptr_t *) cond) = (uintptr_t) realcond;
+        realcond = hybris_sync_install_cond(cond);
     }
 
     return pthread_cond_signal(realcond);
@@ -1068,8 +1159,7 @@ static int _hybris_hook_pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t 
         realcond = (pthread_cond_t *)hybris_get_shmpointer((hybris_shm_pointer_t)cvalue);
 
     if (cvalue <= ANDROID_TOP_ADDR_VALUE_COND) {
-        realcond = hybris_alloc_init_cond();
-        *((uintptr_t *) cond) = (uintptr_t) realcond;
+        realcond = hybris_sync_install_cond(cond);
     }
 
     pthread_mutex_t *realmutex = (pthread_mutex_t *) mvalue;
@@ -1077,8 +1167,7 @@ static int _hybris_hook_pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t 
         realmutex = (pthread_mutex_t *)hybris_get_shmpointer((hybris_shm_pointer_t)mvalue);
 
     if (mvalue <= ANDROID_TOP_ADDR_VALUE_MUTEX) {
-        realmutex = hybris_alloc_init_mutex(mvalue);
-        *((uintptr_t *) mutex) = (uintptr_t) realmutex;
+        realmutex = hybris_sync_install_mutex(mutex);
     }
 
     return pthread_cond_wait(realcond, realmutex);
@@ -1104,8 +1193,7 @@ static int _hybris_hook_pthread_cond_clockwait(pthread_cond_t *cond, pthread_mut
         realcond = (pthread_cond_t *)hybris_get_shmpointer((hybris_shm_pointer_t)cvalue);
 
     if (cvalue <= ANDROID_TOP_ADDR_VALUE_COND) {
-        realcond = hybris_alloc_init_cond();
-        *((uintptr_t *) cond) = (uintptr_t) realcond;
+        realcond = hybris_sync_install_cond(cond);
     }
 
     pthread_mutex_t *realmutex = (pthread_mutex_t *) mvalue;
@@ -1113,8 +1201,7 @@ static int _hybris_hook_pthread_cond_clockwait(pthread_cond_t *cond, pthread_mut
         realmutex = (pthread_mutex_t *)hybris_get_shmpointer((hybris_shm_pointer_t)mvalue);
 
     if (mvalue <= ANDROID_TOP_ADDR_VALUE_MUTEX) {
-        realmutex = hybris_alloc_init_mutex(mvalue);
-        *((uintptr_t *) mutex) = (uintptr_t) realmutex;
+        realmutex = hybris_sync_install_mutex(mutex);
     }
 
     return pthread_cond_clockwait(realcond, realmutex, clock_id, abstime);
@@ -1140,8 +1227,7 @@ static int _hybris_hook_pthread_cond_timedwait(pthread_cond_t *cond,
         realcond = (pthread_cond_t *)hybris_get_shmpointer((hybris_shm_pointer_t)cvalue);
 
     if (cvalue <= ANDROID_TOP_ADDR_VALUE_COND) {
-        realcond = hybris_alloc_init_cond();
-        *((uintptr_t *) cond) = (uintptr_t) realcond;
+        realcond = hybris_sync_install_cond(cond);
     }
 
     pthread_mutex_t *realmutex = (pthread_mutex_t *) mvalue;
@@ -1149,8 +1235,7 @@ static int _hybris_hook_pthread_cond_timedwait(pthread_cond_t *cond,
         realmutex = (pthread_mutex_t *)hybris_get_shmpointer((hybris_shm_pointer_t)mvalue);
 
     if (mvalue <= ANDROID_TOP_ADDR_VALUE_MUTEX) {
-        realmutex = hybris_alloc_init_mutex(mvalue);
-        *((uintptr_t *) mutex) = (uintptr_t) realmutex;
+        realmutex = hybris_sync_install_mutex(mutex);
     }
 
     return pthread_cond_timedwait(realcond, realmutex, abstime);
@@ -1176,8 +1261,7 @@ static int _hybris_hook_pthread_cond_timedwait_relative_np(pthread_cond_t *cond,
         realcond = (pthread_cond_t *)hybris_get_shmpointer((hybris_shm_pointer_t)cvalue);
 
     if (cvalue <= ANDROID_TOP_ADDR_VALUE_COND) {
-        realcond = hybris_alloc_init_cond();
-        *((uintptr_t *) cond) = (uintptr_t) realcond;
+        realcond = hybris_sync_install_cond(cond);
     }
 
     pthread_mutex_t *realmutex = (pthread_mutex_t *) mvalue;
@@ -1185,8 +1269,7 @@ static int _hybris_hook_pthread_cond_timedwait_relative_np(pthread_cond_t *cond,
         realmutex = (pthread_mutex_t *)hybris_get_shmpointer((hybris_shm_pointer_t)mvalue);
 
     if (mvalue <= ANDROID_TOP_ADDR_VALUE_MUTEX) {
-        realmutex = hybris_alloc_init_mutex(mvalue);
-        *((uintptr_t *) mutex) = (uintptr_t) realmutex;
+        realmutex = hybris_sync_install_mutex(mutex);
     }
 
     struct timespec tv;
@@ -1365,8 +1448,7 @@ static pthread_rwlock_t* hybris_set_realrwlock(pthread_rwlock_t *rwlock)
         realrwlock = (pthread_rwlock_t *)hybris_get_shmpointer((hybris_shm_pointer_t)value);
 
     if ((uintptr_t)realrwlock <= ANDROID_TOP_ADDR_VALUE_RWLOCK) {
-        realrwlock = hybris_alloc_init_rwlock();
-        *((uintptr_t *)rwlock) = (uintptr_t) realrwlock;
+        realrwlock = hybris_sync_install_rwlock(rwlock);
     }
     return realrwlock;
 }

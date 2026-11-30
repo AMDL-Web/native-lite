@@ -4,6 +4,8 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
+#include <memory>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -56,6 +58,57 @@ static std::mutex g_tokens_mutex;
 static std::mutex g_playback_mutex;
 static std::atomic<time_t> g_music_token_refreshed_at{0};
 static std::atomic<time_t> g_next_token_refresh_at{0};
+
+/* A guest call cannot be cancelled: libhybris runs the Android code on the
+ * calling thread and the runtime exposes no abort primitive.  So every guest
+ * call here runs on a detached helper thread that the request waits for with a
+ * deadline.  On timeout the helper is abandoned, g_guest_stuck is set, and the
+ * playback mutex is deliberately left locked: a second guest call on top of a
+ * wedged one would corrupt the Android runtime.  The process stays alive and
+ * keeps answering the endpoints that do not need the guest runtime, so the
+ * supervisor can decide to restart it. */
+static std::atomic<bool> g_guest_stuck{false};
+static int g_guest_call_timeout_ms = 30000;
+static int g_init_timeout_ms = 120000;
+
+struct GuestCallGate {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+};
+
+template <typename Fn>
+static bool guest_call_bounded(const char *what, Fn fn, int timeout_ms = -1)
+{
+    if (timeout_ms <= 0) timeout_ms = g_guest_call_timeout_ms;
+    if (g_guest_stuck.load()) return false;
+    g_playback_mutex.lock();
+    if (g_guest_stuck.load()) {
+        g_playback_mutex.unlock();
+        return false;
+    }
+    auto gate = std::make_shared<GuestCallGate>();
+    std::thread worker([gate, fn]() {
+        fn();
+        {
+            std::lock_guard<std::mutex> lock(gate->mutex);
+            gate->done = true;
+        }
+        gate->cv.notify_all();
+    });
+    worker.detach();
+    std::unique_lock<std::mutex> lock(gate->mutex);
+    if (!gate->cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                           [&] { return gate->done; })) {
+        g_guest_stuck.store(true);
+        fprintf(stderr, "[ERROR] guest call %s exceeded %d ms; marking the guest backend stuck\n",
+                what, timeout_ms);
+        return false;
+    }
+    lock.unlock();
+    g_playback_mutex.unlock();
+    return true;
+}
 
 #include "storefront_ids.inc"
 
@@ -192,9 +245,13 @@ static void handle_m3u8(const httplib::Request &req, httplib::Response &res) {
     char *end = nullptr;
     unsigned long adam = strtoul(adamId.c_str(), &end, 10);
     if (!end || *end) { res.set_content(json_error(400, "invalid adamId"), "application/json"); return; }
-    g_playback_mutex.lock();
-    char *m3u8 = p_get_m3u8(adam);
-    g_playback_mutex.unlock();
+    auto m3u8_out = std::make_shared<char *>(nullptr);
+    if (!guest_call_bounded("m3u8", [adam, m3u8_out]() { *m3u8_out = p_get_m3u8(adam); })) {
+        res.status = 504;
+        res.set_content(json_error(504, "guest backend unavailable (call timed out)"), "application/json");
+        return;
+    }
+    char *m3u8 = *m3u8_out;
     if (!m3u8 || !*m3u8) {
         if (m3u8) free(m3u8);
         res.set_content(json_error(404, "failed to get m3u8"), "application/json");
@@ -218,10 +275,17 @@ static void handle_key(const httplib::Request &req, httplib::Response &res) {
         return;
     }
 
-    drm_key_capture_t cap;
-    g_playback_mutex.lock();
-    int rc = p_key_capture(adamId.c_str(), uri.c_str(), &cap);
-    g_playback_mutex.unlock();
+    auto cap_holder = std::make_shared<drm_key_capture_t>();
+    drm_key_capture_t &cap = *cap_holder;
+    auto capture_rc = std::make_shared<int>(-1);
+    if (!guest_call_bounded("key", [adamId, uri, cap_holder, capture_rc]() {
+            *capture_rc = p_key_capture(adamId.c_str(), uri.c_str(), cap_holder.get());
+        })) {
+        res.status = 504;
+        res.set_content(json_error(504, "guest backend unavailable (call timed out)"), "application/json");
+        return;
+    }
+    int rc = *capture_rc;
     if (rc != 0 || !cap.content_key || !*cap.content_key) {
         if (rc == 0) p_key_capture_free(&cap);
         res.set_content(json_error(500, "key retrieval failed"), "application/json");
@@ -416,6 +480,8 @@ int main(int argc, char **argv) {
     }
     if (g_runtime_dir.empty() || g_session_dir.empty()) { usage(argv[0]); return 2; }
     if (!proxy.empty()) setenv("all_proxy", proxy.c_str(), 1);
+    if (const char *t = getenv("NATIVE_GUEST_TIMEOUT_MS")) g_guest_call_timeout_ms = atoi(t);
+    if (const char *t = getenv("NATIVE_INIT_TIMEOUT_MS")) g_init_timeout_ms = atoi(t);
 
     std::string lib64 = g_runtime_dir + "/rootfs/system/lib64";
     std::string linker = g_runtime_dir + "/hybris-linker";
@@ -457,26 +523,58 @@ int main(int argc, char **argv) {
     }
     if (android_id.empty()) { fprintf(stderr, "session has no ANDROID_ID\n"); return 2; }
     std::string device = "Music/5.0.2/Android/10/Pixel 8/7663314/en-US/en-US/" + android_id;
-    LoginState login_state{g_session_dir, code_from_file};
-    drm_lib_config_t cfg = {};
+    /* The init call reads this configuration for as long as it runs, and a
+     * timed-out init keeps running, so it is never freed. */
+    struct InitContext {
+        std::string device;
+        std::string lib64;
+        std::string login_user;
+        std::string login_pass;
+        LoginState state;
+        drm_lib_config_t cfg;
+        InitContext(const std::string &d, const std::string &l, bool code_from_stdin)
+            : device(d), lib64(l) {
+            state.base_dir = g_session_dir;
+            state.code_from_file = code_from_stdin;
+        }
+    };
+    auto *init_ctx = new InitContext(device, lib64, code_from_file);
+    init_ctx->login_user = login_user;
+    init_ctx->login_pass = login_pass;
+    memset(&init_ctx->cfg, 0, sizeof(init_ctx->cfg));
+    drm_lib_config_t &cfg = init_ctx->cfg;
     cfg.base_dir = g_session_dir.c_str();
-    cfg.lib64_dir = lib64.c_str();
-    cfg.device_info = device.c_str();
+    cfg.lib64_dir = init_ctx->lib64.c_str();
+    cfg.device_info = init_ctx->device.c_str();
     cfg.offline_only = 0;
     if (login_mode) {
-        cfg.username = login_user.c_str();
-        cfg.password = login_pass.c_str();
+        cfg.username = init_ctx->login_user.c_str();
+        cfg.password = init_ctx->login_pass.c_str();
         cfg.auth_cb = native_auth_cb;
-        cfg.auth_ud = &login_state;
+        cfg.auth_ud = &init_ctx->state;
         fprintf(stderr, "[INFO] wrapper-lite login mode\n");
     }
     cfg.state_cb = native_state_cb;
     fprintf(stderr, "[INFO] native-lite initializing FairPlay/session\n");
-    if (p_drm_init(&cfg) != 0) {
+    auto init_rc = std::make_shared<int>(-1);
+    drm_lib_config_t *init_cfg = &init_ctx->cfg;
+    bool init_finished = guest_call_bounded("init", [init_cfg, init_rc]() { *init_rc = p_drm_init(init_cfg); },
+                                            g_init_timeout_ms);
+    bool degraded = !init_finished;
+    if (init_finished && *init_rc != 0) {
         fprintf(stderr, "[ERROR] native-lite init failed: %s\n", p_last_error());
         return 1;
     }
-    if (!load_account_tokens()) {
+    if (degraded) {
+        /* The guest runtime never returned.  Keep the HTTP surface alive so the
+         * process stays supervisable: token/status answers come from the token
+         * cache on disk, every guest-backed endpoint answers 504. */
+        fprintf(stderr, "[ERROR] native-lite init timed out after %d ms; serving degraded "
+                        "(guest endpoints return 504)\n", g_init_timeout_ms);
+        g_tokens.base_dir = g_session_dir;
+        g_tokens.load();
+        if (!g_tokens.storefront_id.empty()) g_region = normalize_storefront_id(g_tokens.storefront_id);
+    } else if (!load_account_tokens()) {
         fprintf(stderr, "[ERROR] native-lite init produced no music token\n");
         return 1;
     }
@@ -513,6 +611,8 @@ int main(int argc, char **argv) {
         if (!sf.empty()) cJSON_AddItemToArray(regions, cJSON_CreateString(sf.c_str()));
         cJSON_AddItemToObject(data, "regions", regions);
         cJSON_AddStringToObject(data, "name", g_apple_id.c_str());
+        cJSON_AddStringToObject(data, "nativeInit",
+                                g_guest_stuck.load() ? "guest_stuck" : "ok");
         res.set_content(json_success(data), "application/json");
     });
     svr.set_error_handler([](const httplib::Request &, httplib::Response &res) {

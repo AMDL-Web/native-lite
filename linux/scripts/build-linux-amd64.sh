@@ -149,9 +149,21 @@ ${CXX:-c++} -O2 -std=c++17 -I"$SRC_ROOT" -I"$SRC_ROOT/third_party" \
   "$WORK_ROOT/helper/cjson.o" -ldl -lpthread \
   -o "$RUNTIME_ROOT/native-lite-server"
 
+# Guest-side bionic synchronization fixture: an ordinary ELF shared object with
+# undefined pthread_* symbols (no DT_NEEDED on a libc, like an Android library),
+# loaded through the Android linker by guest-sync-fixture-harness.  It exercises
+# the all-zero bionic static initializers that libhybris translates lazily.
+"$CC" -shared -fPIC -nostdlib -fno-stack-protector -O2 -Wl,--hash-style=both \
+  -o "$RUNTIME_ROOT/rootfs/system/lib64/libguest_sync_fixture.so" \
+  "$SRC_ROOT/fixtures/guest_sync_fixture.c"
+${CXX:-c++} -O2 -std=c++17 "$SRC_ROOT/guest_sync_fixture_harness.cpp" \
+  -ldl -lpthread -o "$RUNTIME_ROOT/guest-sync-fixture-harness"
+
 echo "[build] complete"
 ls -l "$RUNTIME_ROOT/libhybris-core.so" \
       "$RUNTIME_ROOT/hybris-linker/q.so" \
       "$RUNTIME_ROOT/libdrm_client.so" \
       "$RUNTIME_ROOT/native-helper" \
-      "$RUNTIME_ROOT/native-lite-server"
+      "$RUNTIME_ROOT/native-lite-server" \
+      "$RUNTIME_ROOT/guest-sync-fixture-harness" \
+      "$RUNTIME_ROOT/rootfs/system/lib64/libguest_sync_fixture.so"

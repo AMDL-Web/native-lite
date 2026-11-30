@@ -203,3 +203,232 @@ Concrete next Linux debugging steps before Windows work: attach gdb from the har
 ### Recommendation
 
 Do not productize native Linux yet. Keep vz/chroot wrapper-lite as production. The native manager backend is a useful prototype, but native lite cannot be supervised as a replacement until lease acquisition and `/key` return reliably. If resumed, prioritize the guest threading/network root cause over more HTTP polish.
+
+## Phase 4 — 2026-11-30/12-01: URLRequest / lease hang root-caused to the guest scheduler, not TLS
+
+Work ran on `rog-ts` under `~/native-lite-test/phase4-urlrequest` (0700, runtime +
+private session copy; signed URLs, tokens and key material were never printed).
+The blocking symptom is unchanged and now precisely located: **`native-lite-server`
+never returns from `SVPlaybackLeaseManager::requestLease`**, so it never reaches
+`listening on`. The guest TLS hypothesis of phase 3 is **disproved**; a real
+libhybris synchronization bug was found and fixed, but it is not what stalls the
+lease. Host-side watchdogs now make the process supervisable regardless.
+
+### Disproved: guest TLS / `fs:` rewriting on Linux x86_64
+
+Every `%fs:` access in the Apple x86_64 libraries is a stack-guard read at the
+same offset glibc uses, so guest code that reads the *host* thread pointer gets
+the value it expects:
+
+```text
+libstoreservicescore.so   7185x mov %fs:0x28,%rax|%rcx|%rsi|%rdx|%rbp   (+3 junk 0x64 bytes)
+libmediaplatform.so       5629x mov %fs:0x28,...
+libcurl.so / libcrypto.so / libssl.so / libc++_shared.so: the same, 381/320/71/151
+libc.so, libCoreFP.so, libCoreADI.so: 6 / 35 / 9
+```
+
+On x86-64, bionic reserves TCB slots at positive offsets from the thread pointer
+and `TLS_SLOT_STACK_GUARD` is slot 5 → `fs:0x28`, which is exactly
+`offsetof(tcbhead_t, stack_guard)` in glibc. Both sides read *their own*
+prologue-saved copy of that word, so stack-protector checks succeed even though
+the TCBs differ. No library in the rootfs has a `PT_TLS` segment and none has a
+single `R_X86_64_TPOFF*`/`DTPMOD`/`DTPOFF` relocation, i.e. no library has
+`__thread` variables that a rewritten access would have to serve.
+
+The handful of remaining `%fs:` forms (`fs:0x58(%rsi)`, `fs:0x67660b3(%rbp)`,
+`fs:(%rcx,%rsi,1)`, ...) are one-off bytes inside the FairPlay obfuscation:
+`libstoreservicescore.so` around `0x1ed857` has `jmp *%rsi` followed by a junk
+`0x64` prefix and `mov %fs:...,%cs`, i.e. a decorative prefix planted in the
+middle of the control flow, exactly the class the Windows rewriter reports as
+`skipping opaque FS-prefix`. **Recommendation for the Windows port: most of its
+~283 "opaque FS-prefix" skips per startup are probably these FairPlay junk bytes
+and stack-guard reads, not TLS accesses that need a synthetic TCB.**
+
+Consequence: a Linux guest-TLS/instruction-rewriting port is not needed and the
+reverted phase-3 experiment should stay reverted.
+
+### Evidence: where the hang actually is
+
+Method (no `ptrace_scope` relaxation needed — the tracer must be the parent):
+
+- `gdbserver --once 127.0.0.1:PORT ./runtime/native-lite-server …` plus a batch
+  `gdb` client that connects, `continue`s, and interrupts after 75 s
+  (`linux/scripts/dump_guest_stacks.py`).
+- gdb cannot unwind into the guest libraries (libhybris maps them itself, so
+  they never enter the host link map and `backtrace()` stops at the first guest
+  frame). `linux/scripts/dump_guest_stacks.py` dumps 400 stack words per thread
+  and `linux/scripts/symbolize_native_stack.py` resolves every word that lands in
+  an executable mapping to `library+offset <nearest exported symbol+delta>`,
+  using `/proc/<pid>/maps` plus each ELF's `.dynsym`.
+- `linux/tools/thread_probe.c` (LD_PRELOAD) interposes host `pthread_create` to
+  log every thread the guest spawns, the function each one runs (decoded from
+  libc++'s thread-state/vtable layout) and its caller; `linux/tools/cond_trace.c`
+  interposes the *glibc* mutex/condvar entry points that libhybris' hooks forward
+  to, which is the only way to see the real glibc objects.
+
+Observed at the hang (all 7-8 threads, natural timing, no breakpoints):
+
+```text
+Thread 1  requestLease      libandroidappmusic+0x21ae60 (SVPlaybackLeaseManager::requestLease)
+          -> mediaplatform+0x1280ae  (Semaphore::wait(duration<double>) retry loop)
+          -> libc++_shared+0x57f85    (condition_variable::__do_timed_wait)
+Thread 5  WorkQueue worker running storeservicescore PingURLProtocolAction /
+          URLBagRequest::runWithTimeout -> the same Semaphore::wait
+Thread 7  another worker: PlaybackLeaseSession -> PingURLProtocolAction ->
+          mediaplatform Operation::start / OperationQueue::_operationDidFinish
+Threads 3/4/6/8  idle WorkQueue workers in condition_variable wait
+```
+
+`/proc/<pid>/task/*/wchan` is `__futex_wait` for every thread, and the glibc-level
+trace shows what the main thread is doing:
+
+```text
+t86364 lock m=0x…18e0
+t86364 tawait c=0x…94b0 m=0x…18e0   <- Semaphore condvar
+t86364 tawoke rc=0x6e               <- ETIMEDOUT after ~540 ms
+… repeated ~120 times, then signals stop arriving and only timeouts remain
+```
+
+During the first seconds the same condition variable *is* signalled, by ~20
+different short-lived worker threads (`signal` from t86363/t86367/t86369/…); then
+the work queue goes completely quiet although the lease operation is still
+pending: **no socket/connect syscall is ever in flight** (every thread is parked
+in a futex wait), so the lease HTTP request is never issued. The stall is inside
+the guest's own `mediaplatform` work-queue/operation scheduler, not in DNS, TLS,
+libcurl or the network.
+
+### Root cause found and fixed: non-atomic bionic sync-object translation
+
+`libhybris` stores bionic pthread objects inline and replaces bionic's
+static-initializer sentinel with a malloc'd glibc object on first use.
+`hybris/common/hooks.c` did that with a plain load → malloc → store, and it fed
+whatever was in the slot back into `hybris_alloc_init_mutex()` as the "android
+attribute" word. Two defects followed:
+
+1. **Double install.** Two threads meeting a fresh object each install their own
+   glibc object; the loser then locks/waits on a mutex or condition variable no
+   other thread will ever touch → lost exclusion or a lost wakeup, with every
+   thread idle in a futex wait.
+2. **Pointer as attribute.** When the slot was already resolved, the value is a
+   heap pointer whose low bits look like bionic's `PTHREAD_MUTEX_RECURSIVE` /
+   `ERRORCHECK` initializer flags, so the translation could create an
+   error-checking mutex from a normal one. glibc then aborts with
+   `Fatal glibc error: pthread_mutex_lock.c:88 … mutex->__data.__owner == 0`,
+   which is exactly the abort the fixture below reproduces.
+
+Fix (`hybris/common/hooks.c`, shared by the Windows/macOS ports of this vendored
+tree): resolve-or-install is now one atomic compare-exchange
+(`hybris_sync_install_mutex/cond/rwlock`), the loser destroys and frees its
+candidate and adopts the winner, an already-resolved slot short-circuits before
+any allocation, and process-shared handles keep their old path. The number of
+handled install races is exported as `hybris_sync_init_conflicts()` (and a
+`_reset`), which is what the fixture asserts on.
+
+### Fixture: reproduces the failure and passes after the fix
+
+`linux/fixtures/guest_sync_fixture.c` is compiled as an ordinary x86-64 ELF DSO
+with undefined `pthread_*` symbols and loaded through libhybris' Android linker
+by `linux/guest_sync_fixture_harness.cpp`, so its calls go through the same hooks
+the Apple libraries use. Both tests use **all-zero** objects, i.e. bionic's static
+initializers, with no `*_init` call:
+
+- `mutex`: N threads × M lock/increment/unlock on one zeroed bionic mutex; the
+  counter must be exactly N×M (60 rounds, fresh object each round).
+- `cond`: producer/consumer handoff through a zeroed bionic condvar with a
+  bounded wait; any timeout means a wakeup was lost.
+
+```sh
+runtime/guest-sync-fixture-harness runtime 8 5000
+```
+
+| build | 8 threads × 5000 |
+|---|---|
+| pre-fix `libhybris-core.so` | hangs (timeout, exit 124) or aborts (`Fatal glibc error: pthread_mutex_lock.c:88`, exit 134) in repeated attempts |
+| fixed | `mutex … worst_counter=40000 PASS`, `cond … done=2000 timeouts=0 PASS`, `sync_init_conflicts=346` |
+
+Post-fix results: 2 threads → PASS (`conflicts=1`), 4 → PASS (`conflicts=110`),
+8 → PASS (`conflicts=346`). The conflicts are expected and harmless: they are the
+races the compare-exchange resolves.
+
+### What that did *not* explain
+
+With the fixed `libhybris-core.so` the lease call **still** hangs at
+`PHASE_PLAYBACK_LEASE` (150 s, exit 124), and the fixture-visible defect is gone.
+So the install race is a genuine defect worth fixing, but the stall that blocks
+`/m3u8` and `/key` has a different trigger inside the `mediaplatform`
+`WorkQueue`/`OperationQueue` scheduling. Narrowed facts for whoever continues:
+
+- the lease operation is queued and the main thread polls a `Semaphore` forever;
+- workers exist, run and exit (create/enter/exit observed ~1/s, then they stop);
+- `WorkQueue`'s startup handshake is `mutex(q+0x78)` + `condition_variable(q+0x48)`;
+  a worker notifies `q+0x48` as its first action, so if that handshake ever wedges
+  the queue spawns a worker and waits forever for its "started" notification;
+- nothing in the guest ever calls `connect()`, so the request dies before
+  libcurl — compare with the working `apiToken` GET, which does reach the network.
+
+Next candidates to instrument (in order): (a) `mediaplatform::Operation`'s
+`std::function` callback lifetime across the queue handoff; (b) whether the
+operation is ever *dequeued* (`OperationQueue::_operationDidFinish` appears on a
+worker stack, which suggests it is); (c) `pthread_cleanup_push/pop` and thread-exit
+destructors, which bionic and glibc run differently and which a pool's
+"worker count" bookkeeping often hangs off.
+
+### Host watchdogs: the process is supervisable even when the guest wedges
+
+`linux/native_lite_server.cpp` no longer lets a guest call hang an HTTP request or
+block startup:
+
+- every guest call (`drm_lib_init`, `drm_lib_get_m3u8`, `drm_lib_get_key_capture`)
+  runs on a detached helper thread the request waits for with a deadline
+  (`NATIVE_INIT_TIMEOUT_MS`, default 120000; `NATIVE_GUEST_TIMEOUT_MS`, default
+  30000);
+- on timeout the playback mutex is deliberately **not** released and
+  `g_guest_stuck` is set: a guest call cannot be cancelled, and running a second
+  one on top of a wedged runtime would corrupt it. Later guest calls fail
+  immediately instead of queueing behind the wedged one;
+- startup that times out no longer aborts the process. The server still binds
+  loopback, loads the on-disk token cache and reports `nativeInit`
+  (`ok` / `guest_stuck`) from `/status`, so a supervisor can decide to restart it.
+
+Measured with `NATIVE_INIT_TIMEOUT_MS=45000` (init hangs at the lease):
+
+```text
+[ERROR] native-lite init timed out after 45000 ms; serving degraded (guest endpoints return 504)
+[INFO] native-lite listening on 127.0.0.1:12971
+/status  200  {"code":0,…,"regions":["cn"],"nativeInit":"guest_stuck"}
+/token   200  (cached token served, 347 bytes)
+/m3u8    504  {"code":504,"msg":"guest backend unavailable (call timed out)"}   (0.1 ms)
+/key     504  same
+```
+
+That is a deliberate behaviour change: a wedged lease now costs one bounded 504
+per guest endpoint instead of a hung request, and `/status` + `/token` keep
+working, which is what `docs/native-backend.md` needs from a supervised process.
+
+### Reusable artifacts added in this phase
+
+- `linux/tools/thread_probe.c` — LD_PRELOAD guest-thread lifecycle + thread-body
+  identification (decodes libc++'s thread state/vtable, resolves module+offset
+  against `/proc/self/maps`).
+- `linux/tools/cond_trace.c` — LD_PRELOAD trace of the glibc mutex/condvar calls
+  libhybris forwards to (the real objects and their owners).
+- `linux/scripts/dump_guest_stacks.py` + `linux/scripts/symbolize_native_stack.py`
+  — per-thread raw stack capture and offline symbolization for hybris guests.
+- `linux/fixtures/guest_sync_fixture.c` + `linux/guest_sync_fixture_harness.cpp`
+  — the bionic static-initializer sync fixture above.
+- `hybris/common/hooks.c` — atomic sync-object translation, shared by the
+  Windows/macOS ports of the vendored libhybris tree.
+
+### Status after this phase
+
+- M1/M2/M3 unchanged and still valid (real x86 template capture + Temari).
+- M4: still **blocked** on `/m3u8` and `/key` (guest scheduler stall), but the
+  backend no longer hangs; `/status`, `/token`, `/lyrics`, `/webplayback`,
+  `/license` are independent of the stall and answer.
+- M5 (login hook) and the ≥30-min soak were not attempted: a soak of a runtime
+  that cannot acquire a lease measures nothing about the wrapper contract, and
+  the account is shared with the user's live apps.
+- Not productizable yet. Recommended next step is (a)-(c) above plus a comparison
+  run of the same binaries under the *Android* `libc.so` (a real bionic runtime in
+  a throwaway namespace) to see whether the queue stalls there too, which would
+  move the investigation from emulation to the guest logic itself.
