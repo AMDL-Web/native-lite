@@ -201,6 +201,43 @@ extern "C" int aml_decrypt_sample_guarded(const char *adam, const char *uri,
     return result;
 }
 
+extern "C" char *aml_get_m3u8_guarded(unsigned long adam_id)
+{
+    struct sigaction sa{}, old_sa{};
+    sa.sa_handler = sigabrt_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NODEFER;
+    sigaction(SIGABRT, &sa, &old_sa);
+
+    char *result = nullptr;
+    g_recovery_valid = true;
+    if (sigsetjmp(g_recovery_jmp, 1) != 0) {
+        g_recovery_valid = false;
+        mygo_native_diagnostic("guard_abort", SIGABRT);
+        unlock_after_recovery();
+        fprintf(stderr, "[guard] m3u8: SVError escaped (stale lease context), scheduling "
+                        "lease recovery\n");
+        fflush(stderr);
+        drm_lib_schedule_recovery(-1);
+        sigaction(SIGABRT, &old_sa, nullptr);
+        return nullptr;
+    }
+    try {
+        result = drm_lib_get_m3u8(adam_id);
+    } catch (const std::exception &e) {
+        mygo_native_diagnostic("guard_cpp_exception", 1);
+        fprintf(stderr, "[guard] m3u8 exception: %s\n", e.what());
+        fflush(stderr);
+    } catch (...) {
+        mygo_native_diagnostic("guard_cpp_exception", 2);
+        fprintf(stderr, "[guard] m3u8: unknown C++ exception\n");
+        fflush(stderr);
+    }
+    g_recovery_valid = false;
+    sigaction(SIGABRT, &old_sa, nullptr);
+    return result;
+}
+
 extern "C" int aml_key_capture_guarded(const char *adam, const char *uri,
                                        drm_key_capture_t *out)
 {

@@ -84,6 +84,11 @@ struct GuestCallGate {
     bool done = false;
 };
 
+static long long monotonic_ms() {
+    return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 template <typename Fn>
 static bool guest_call_bounded(const char *what, Fn fn, int timeout_ms = -1)
 {
@@ -136,6 +141,24 @@ static bool guest_call_bounded(const char *what, Fn fn, int timeout_ms = -1)
     lock.unlock();
     g_playback_mutex.unlock();
     return true;
+}
+
+/* A rotated playback lease invalidates every content key context, and the guest
+ * reports that by throwing; the guard turns it into a failure and schedules a
+ * lease recovery.  Waiting for that recovery and running the call once more makes
+ * the rotation invisible to the client instead of a one-off 500/503 (measured
+ * once per lease period in the M6 soak). */
+template <typename Fn>
+static bool guest_call_retrying_recovery(const char *what, Fn fn, int timeout_ms = -1)
+{
+    if (guest_call_bounded(what, fn, timeout_ms)) return true;
+    if (!p_recovery_active || !p_recovery_active()) return false;
+    int wait_ms = getenv("NATIVE_RECOVERY_WAIT_MS") ? atoi(getenv("NATIVE_RECOVERY_WAIT_MS")) : 20000;
+    long long deadline = monotonic_ms() + wait_ms;
+    while (p_recovery_active() && monotonic_ms() < deadline) usleep(50000);
+    if (p_recovery_active()) return false;
+    fprintf(stderr, "[INFO] guest call %s retried after lease recovery\n", what);
+    return guest_call_bounded(what, fn, timeout_ms);
 }
 
 #include "storefront_ids.inc"
@@ -301,7 +324,7 @@ static void handle_m3u8(const httplib::Request &req, httplib::Response &res) {
     unsigned long adam = strtoul(adamId.c_str(), &end, 10);
     if (!end || *end) { res.set_content(json_error(400, "invalid adamId"), "application/json"); return; }
     auto m3u8_out = std::make_shared<char *>(nullptr);
-    if (!guest_call_bounded("m3u8", [adam, m3u8_out]() { *m3u8_out = p_get_m3u8(adam); })) {
+    if (!guest_call_retrying_recovery("m3u8", [adam, m3u8_out]() { *m3u8_out = p_get_m3u8(adam); })) {
         res.status = 504;
         res.set_content(json_error(504, "guest backend unavailable (call timed out)"), "application/json");
         return;
@@ -333,7 +356,7 @@ static void handle_key(const httplib::Request &req, httplib::Response &res) {
     auto cap_holder = std::make_shared<drm_key_capture_t>();
     drm_key_capture_t &cap = *cap_holder;
     auto capture_rc = std::make_shared<int>(-1);
-    if (!guest_call_bounded("key", [adamId, uri, cap_holder, capture_rc]() {
+    if (!guest_call_retrying_recovery("key", [adamId, uri, cap_holder, capture_rc]() {
             *capture_rc = p_key_capture(adamId.c_str(), uri.c_str(), cap_holder.get());
         })) {
         res.status = 504;
@@ -463,7 +486,7 @@ static void handle_decrypt_sample(const httplib::Request &req, httplib::Response
         return;
     }
     int rc = -1;
-    if (!guest_call_bounded("decrypt-sample", [&]() {
+    if (!guest_call_retrying_recovery("decrypt-sample", [&]() {
             rc = p_decrypt_sample(adamId.c_str(), uri.c_str(), sample.data(), (uint32_t)aligned);
         })) {
         res.status = 503;
@@ -602,7 +625,8 @@ int main(int argc, char **argv) {
     p_backend_init = (backend_init_fn)must_sym(lib, "hybris_backend_init");
     p_drm_init = (drm_init_fn)dlsym(lib, "aml_lib_init_guarded");
     if (!p_drm_init) p_drm_init = (drm_init_fn)must_sym(lib, "drm_lib_init");
-    p_get_m3u8 = (get_m3u8_fn)must_sym(lib, "drm_lib_get_m3u8");
+    p_get_m3u8 = (get_m3u8_fn)dlsym(lib, "aml_get_m3u8_guarded");
+    if (!p_get_m3u8) p_get_m3u8 = (get_m3u8_fn)must_sym(lib, "drm_lib_get_m3u8");
     p_get_account = (get_account_fn)must_sym(lib, "drm_lib_get_account");
     /* The guarded wrappers arm a SIGABRT recovery point: Apple throws SVError
      * when a key context is stale, and without one the bionic terminate handler

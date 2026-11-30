@@ -588,7 +588,64 @@ the `/webplayback` playlist.
 - M1/M2/M3 unchanged; M4 **reached** (results above).
 - Watchdogs from phase 4 are unchanged and still bound every guest call; the
   initialisation timeout is now only a safety net, not the normal path.
-- M6 soak: `linux/groundtruth` `-soak` mode, ~31 minutes, `-soaksleep 5000
-  -soakbatch 2` (one lane per round) — results appended when the run ends.
+### M6 soak: the lease rotation was killing the runtime
+
+The first 32-minute soak (5 lanes, `/m3u8` + `/key` + 2 `/decrypt-sample` per
+round) reproduced the failure that keeps this backend out of production:
+
+```text
+terminating with uncaught exception of type SVError: Invalid CKC error.
+[guard] SIGABRT with no recovery point — letting it crash
+```
+
+After one playback-lease period every content key context is stale, and the guest
+reports it by *throwing*. `/key`, `/decrypt-sample` and `/m3u8` had no recovery
+point, so bionic's terminate handler aborted the whole process — the soak lost the
+server at ~11 minutes. Two secondary defects made it worse: an abandoned guest
+call keeps `g_playback_mutex` locked forever and the next requests blocked in an
+*unbounded* `lock()`, so all 8 HTTP worker threads parked (the client saw
+`connection refused` at round 62, long before the abort).
+
+Fixes (all Linux-side, in `third_party/adam-drm/native/guard.cpp`, `main.cpp` and
+`native_lite_server.cpp`):
+
+- `aml_get_m3u8_guarded`, `aml_key_capture_guarded`,
+  `aml_decrypt_sample_guarded` arm the same SIGABRT recovery point the init path
+  already used; a stale-context SVError becomes a failure return instead of a
+  crash. `siglongjmp` skips the `g_fp_call_mutex` unlock, so the guard releases it
+  on the recovery path.
+- `aml_recover_refresh_guarded` arms the recovery worker's own
+  `refresh_decrypt_ctx()`, which also calls Apple code.
+- On such a failure the guard calls the new `drm_lib_schedule_recovery()`, i.e. the
+  same lease-refresh cycle a playback error starts (backoff 1 s, refresh, contexts
+  rebuilt, `STATE=Running`).
+- The server takes the playback mutex with a bounded `try_lock_for` (a wedged
+  guest call now costs one 504 instead of parking the pool), skips guest calls
+  while `drm_lib_is_recovery_active()`, and retries a guest call once after a
+  recovery completes, so the rotation is invisible to the client.
+
+Measured on the second soak (same rate, 32 min, 253 rounds, 506 samples): the
+stale-context throw still happens once per lease period, and the log shows the
+whole cycle:
+
+```text
+terminating with uncaught exception of type SVError: Invalid CKC error.
+[guard] SIGABRT in Android library; recovering via siglongjmp
+[guard] key capture: SVError escaped (stale key context), scheduling lease recovery
+[recovery] STATE=Scheduled … PLAYBACK_ERROR … backoff=1s
+[INFO] guest call decrypt-sample skipped: lease recovery in progress
+[recovery] STATE=Refreshing — calling refresh_decrypt_ctx()
+[recovery] STATE=Running — REFRESH_SUCCESS, decrypt context ready
+```
+
+The process survived the whole soak (RSS 63 → 80 MB), and every lane's samples
+stayed byte-exact: **506/506 samples across 253 rounds, 0 mismatches**. The only
+three errors in that run were the triggering `/key` (500) and the two concurrent
+`/decrypt-sample` calls (503) before the retry existed; the harness reports
+`result: fail` for those three, not for any plaintext.
+
+Final verification run (same rate, 23 min, with the retry in place): appended
+below.
+
 - The guest's own log is available through `queue_trace_harness`'s hooks; treat
   its output as secret (device GUIDs, ADI material, tokens).
