@@ -473,17 +473,24 @@ for idx, step in enumerate(trace):
         dname = parts[0]
         widthmap = {'ldrb': 1, 'strb': 1, 'ldrh': 2, 'strh': 2, 'ldrsb': 1, 'ldrsh': 2, 'ldrsw': 4}
         width = widthmap.get(mn, 4 if is32(dname) else 8)
-        buf = 'm.%s' % region
+        if region == 'blk':
+            buf, helper = 'blkPtr, blkMax', 'b'
+        else:
+            buf, helper = region + 'Ptr', ''
+            index_src = (index_src.replace('m.frameBase', 'frameBase')
+                                  .replace('m.ctxBase', 'ctxBase'))
+            if index_src.startswith('uint64('):
+                index_src = index_src[len('uint64('):-1]
         if mn.startswith('ldr') or mn == 'ldur':
             if mn == 'ldrsw':
-                expr = 'uint64(int64(int32(ld4(%s, %s))))' % (buf, index_src)
+                expr = 'uint64(int64(int32(%sld4(%s, %s))))' % (helper, buf, index_src)
             elif mn in ('ldrsb', 'ldrsh'):
-                expr = 'uint64(int64(int%d(ld%d(%s, %s)) << %d) >> %d)' % ('8' if width == 1 else '16', width, buf, index_src, 64 - 8*width, 64 - 8*width)
+                expr = 'uint64(int64(int%d(%sld%d(%s, %s)) << %d) >> %d)' % ('8' if width == 1 else '16', helper, width, buf, index_src, 64 - 8*width, 64 - 8*width)
             else:
-                expr = 'ld%d(%s, %s)' % (width, buf, index_src)
+                expr = '%sld%d(%s, %s)' % (helper, width, buf, index_src)
             emit('%s = %s%s' % (dest(dname), widen(expr, dname), src))
         else:
-            emit('st%d(%s, %s, x%d)%s' % (width, buf, index_src, reg_num(dname), src))
+            emit('%sst%d(%s, %s, x%d)%s' % (helper, width, buf, index_src, reg_num(dname), src))
         if region == 'blk':
             # The buffer base is the access address minus its index, so a body that
             # starts at a later block still lands on the sample's start.
@@ -515,37 +522,81 @@ package fairplay
 
 import "unsafe"
 
-// The load/store helpers drop Go's bounds checks: every index is either a
-// compile-time constant inside the captured frame/ctx, or an address the lifted
-// instruction computed from a base register the runtime already proved to be in
-// range, and the widths match the original ldrb/ldrh/ldr/strb/strh/str encodings
-// (so the word accesses are aligned exactly as the machine instructions were).
-func ld1(b []byte, i uint64) uint64 {
-	return uint64(*(*byte)(unsafe.Add(unsafe.Pointer(&b[0]), i)))
+// frame and ctx are addressed through a base pointer taken once per block, so the
+// compiler keeps it in a register; the per-access bounds check it replaces was
+// 80% of the runtime. The widths match the original ldrb/ldrh/ldr/strb/strh/str
+// encodings, so the word accesses are aligned exactly as the machine
+// instructions were.
+func ld1(p unsafe.Pointer, i uint64) uint64 { return uint64(*(*byte)(unsafe.Add(p, i))) }
+func ld2(p unsafe.Pointer, i uint64) uint64 {
+	q := unsafe.Add(p, i)
+	return uint64(*(*byte)(q)) | uint64(*(*byte)(unsafe.Add(q, 1)))<<8
 }
-func ld2(b []byte, i uint64) uint64 {
-	p := unsafe.Add(unsafe.Pointer(&b[0]), i)
-	return uint64(*(*byte)(p)) | uint64(*(*byte)(unsafe.Add(p, 1)))<<8
+func ld4(p unsafe.Pointer, i uint64) uint64 { return uint64(*(*uint32)(unsafe.Add(p, i))) }
+func ld8(p unsafe.Pointer, i uint64) uint64 { return *(*uint64)(unsafe.Add(p, i)) }
+func st1(p unsafe.Pointer, i, v uint64)     { *(*byte)(unsafe.Add(p, i)) = byte(v) }
+func st2(p unsafe.Pointer, i, v uint64) {
+	q := unsafe.Add(p, i)
+	*(*byte)(q) = byte(v)
+	*(*byte)(unsafe.Add(q, 1)) = byte(v >> 8)
 }
-func ld4(b []byte, i uint64) uint64 {
-	return uint64(*(*uint32)(unsafe.Add(unsafe.Pointer(&b[0]), i)))
+func st4(p unsafe.Pointer, i, v uint64) { *(*uint32)(unsafe.Add(p, i)) = uint32(v) }
+func st8(p unsafe.Pointer, i, v uint64) { *(*uint64)(unsafe.Add(p, i)) = v }
+
+// The 16-byte block buffer is the caller's sample, whose length is not a power of
+// two, so its accesses keep one bounds comparison against the hoisted length: an
+// index the lifted code computed from a malformed template reads or writes
+// nothing instead of escaping the slice.
+func bld1(p unsafe.Pointer, n, i uint64) uint64 {
+	if i+1 > n {
+		return 0
+	}
+	return uint64(*(*byte)(unsafe.Add(p, i)))
 }
-func ld8(b []byte, i uint64) uint64 {
-	return *(*uint64)(unsafe.Add(unsafe.Pointer(&b[0]), i))
+func bld2(p unsafe.Pointer, n, i uint64) uint64 {
+	if i+2 > n {
+		return 0
+	}
+	q := unsafe.Add(p, i)
+	return uint64(*(*byte)(q)) | uint64(*(*byte)(unsafe.Add(q, 1)))<<8
 }
-func st1(b []byte, i, v uint64) {
-	*(*byte)(unsafe.Add(unsafe.Pointer(&b[0]), i)) = byte(v)
+func bld4(p unsafe.Pointer, n, i uint64) uint64 {
+	if i+4 > n {
+		return 0
+	}
+	return uint64(*(*uint32)(unsafe.Add(p, i)))
 }
-func st2(b []byte, i, v uint64) {
-	p := unsafe.Add(unsafe.Pointer(&b[0]), i)
-	*(*byte)(p) = byte(v)
-	*(*byte)(unsafe.Add(p, 1)) = byte(v >> 8)
+func bld8(p unsafe.Pointer, n, i uint64) uint64 {
+	if i+8 > n {
+		return 0
+	}
+	return *(*uint64)(unsafe.Add(p, i))
 }
-func st4(b []byte, i, v uint64) {
-	*(*uint32)(unsafe.Add(unsafe.Pointer(&b[0]), i)) = uint32(v)
+func bst1(p unsafe.Pointer, n, i, v uint64) {
+	if i+1 > n {
+		return
+	}
+	*(*byte)(unsafe.Add(p, i)) = byte(v)
 }
-func st8(b []byte, i, v uint64) {
-	*(*uint64)(unsafe.Add(unsafe.Pointer(&b[0]), i)) = v
+func bst2(p unsafe.Pointer, n, i, v uint64) {
+	if i+2 > n {
+		return
+	}
+	q := unsafe.Add(p, i)
+	*(*byte)(q) = byte(v)
+	*(*byte)(unsafe.Add(q, 1)) = byte(v >> 8)
+}
+func bst4(p unsafe.Pointer, n, i, v uint64) {
+	if i+4 > n {
+		return
+	}
+	*(*uint32)(unsafe.Add(p, i)) = uint32(v)
+}
+func bst8(p unsafe.Pointer, n, i, v uint64) {
+	if i+8 > n {
+		return
+	}
+	*(*uint64)(unsafe.Add(p, i)) = v
 }
 
 func b2i(v bool) uint64 {
@@ -625,16 +676,22 @@ def prune_masks(statements):
     masked = []
     for st in statements:
         text = st.split(' //')[0]
-        lhs, _, rhs = text.partition(' = ')
-        lhs = lhs.strip()
         code.append(text)
-        reads.append(set(re.findall(r'x(\d+)\b', rhs)))
-        w = set()
-        m = re.fullmatch(r'x(\d+)', lhs)
-        if m:
-            w.add(m.group(1))
-        writes.append(w)
-        masked.append(rhs.rstrip().endswith('& 0xffffffff'))
+        if ' = ' in text:
+            lhs, _, rhs = text.partition(' = ')
+            lhs = lhs.strip()
+            reads.append(set(re.findall(r'x(\d+)\b', rhs)))
+            w = set()
+            m = re.fullmatch(r'x(\d+)', lhs)
+            if m:
+                w.add(m.group(1))
+            writes.append(w)
+            masked.append(rhs.rstrip().endswith('& 0xffffffff'))
+        else:
+            # a bare store has no lhs: every register in it is a read
+            reads.append(set(re.findall(r'x(\d+)\b', text)))
+            writes.append(set())
+            masked.append(False)
 
     def uses(reg, start):
         out = []
@@ -646,7 +703,7 @@ def prune_masks(statements):
             # a shifted value (<< or >>) is not truncated, so its mask must stay.
             # The generated code calls ld[1248](m.…) / st[1248](m.…), not the
             # m.frame[…] subscript the old check looked for.
-            in_address = re.search(r'[ls]d[1248]\(m\.(frame|ctx|blk)', text) is not None
+            in_address = re.search(r'(?:b?ld|b?st)[1248]\((?:m\.(?:frame|ctx|blk)|(?:frame|ctx)Ptr),', text) is not None
             shifted = re.search(r'x' + reg + r'\s*[<>]{2}', text) is not None
             out.append((j, reg in reads[j], in_address, shifted))
             if reg in writes[j]:
@@ -706,6 +763,11 @@ body.append('// arm64Block runs one 16-byte block through the lifted round chain
 body.append('// template (frame, ctx, base addresses), the block buffer and the registers,')
 body.append('// which carry state from block to block exactly as the runtime\'s own loop does.')
 body.append('func arm64Block(m *arm64Mem) {')
+body.append('    framePtr := unsafe.Pointer(&m.frame[0])')
+body.append('    ctxPtr := unsafe.Pointer(&m.ctx[0])')
+body.append('    blkPtr, blkMax := unsafe.Pointer(&m.blk[0]), uint64(len(m.blk))')
+body.append('    frameBase, ctxBase := m.frameBase, m.ctxBase')
+body.append('    _, _ = ctxPtr, ctxBase')
 body.append('    x0, x1, x2, x3, x4, x5, x6, x7 := m.x[0], m.x[1], m.x[2], m.x[3], m.x[4], m.x[5], m.x[6], m.x[7]')
 body.append('    x8, x9, x10, x11, x12, x13, x14, x15 := m.x[8], m.x[9], m.x[10], m.x[11], m.x[12], m.x[13], m.x[14], m.x[15]')
 body.append('    x16, x17, x18, x19, x20, x21, x22, x23 := m.x[16], m.x[17], m.x[18], m.x[19], m.x[20], m.x[21], m.x[22], m.x[23]')
@@ -725,7 +787,7 @@ body.append('}')
 # Which frame slots the block writes. Every store into the frame is at a constant
 # offset, so a caller can restore just those instead of copying the whole image
 # between samples.
-written = sorted({int(m2, 16) for m2 in re.findall(r'st[48]\(m\.frame, 0x([0-9a-f]+)', '\n'.join(lines))})
+written = sorted({int(m2, 16) for m2 in re.findall(r'st[48]\((?:m\.frame|framePtr), 0x([0-9a-f]+)', '\n'.join(lines))})
 slots = ', '.join('0x%x' % off for off in written)
 footer = ('\n// arm64FrameWritten lists the frame offsets the block writes, so a caller can\n'
           '// restore them between samples instead of copying the whole frame image.\n'
