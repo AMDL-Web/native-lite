@@ -1,387 +1,433 @@
+// Command groundtruth verifies the macOS native-lite HTTP backend against an
+// independent implementation.
+//
+// It drives a running native-lite server over loopback and checks:
+//   - /status (including the capability block), /token, /m3u8, /lyrics,
+//     /webplayback and /license shape and liveness;
+//   - /decrypt-sample for the prefetch and track lanes of a device stream:
+//     every decrypted sample must look like its codec (a wrong key yields
+//     random bytes), repeated decryptions must be byte-stable, and when a
+//     private x86-oracle pair (-oracle) is supplied the plaintext must match it
+//     byte-for-byte.
+//
+// macOS arm64 has no verified /key template (docs/macos.md), so unlike
+// windows/groundtruth there is no pure-Go Temari comparison in the default
+// path.  The oracle is produced outside the backend (an x86 wrapper instance's
+// Temari template decrypts the same CDN ciphertext) and is kept in a private
+// directory, never in the repository.
+//
+// Everything printed is a length, hash, boolean or public catalog ID.  Session
+// tokens, key material, licenses and signed media URLs are never printed.
 package main
 
 import (
 	"bytes"
-	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/AMDL-Web/amcore-go/fairplay"
-	amp4 "github.com/AMDL-Web/amcore-go/mp4"
-	mp4ff "github.com/Eyevinn/mp4ff/mp4"
+
+	gt "native-lite/common/groundtruth"
 )
 
-type envelope struct {
-	Code int `json:"code"`
-	Data struct {
-		M3U8 string `json:"m3u8"`
-	} `json:"data"`
-}
-
-type variant struct {
-	attrs map[string]string
-	uri   string
-}
-
-type segment struct {
-	uri       string
-	keyURI    string
-	byteRange string
-	index     int
-}
-
-type sampleMeta struct {
-	Index          int    `json:"index"`
-	Size           int    `json:"size"`
-	Aligned        int    `json:"aligned"`
-	CipherSHA256   string `json:"cipherSha256"`
-	PlainSHA256    string `json:"plainSha256"`
-	Plausible      bool   `json:"plausible"`
-	File           string `json:"file"`
-	IVBytes        int    `json:"ivBytes"`
-	Subsamples     int    `json:"subsamples"`
-	ClearBytes     int    `json:"clearBytes"`
-	ProtectedBytes int    `json:"protectedBytes"`
-}
-
-type outputMeta struct {
-	AdamID                 string       `json:"adamId"`
-	Codec                  string       `json:"codec"`
-	Scheme                 string       `json:"scheme"`
-	KeyURI                 string       `json:"keyUri"`
-	SegmentIndex           int          `json:"segmentIndex"`
-	SegmentByteRange       string       `json:"segmentByteRange"`
-	InitSHA256             string       `json:"initSha256"`
-	EncryptedSegmentSHA256 string       `json:"encryptedSegmentSha256"`
-	DefaultPerSampleIVSize byte         `json:"defaultPerSampleIvSize"`
-	DefaultCryptByteBlock  byte         `json:"defaultCryptByteBlock"`
-	DefaultSkipByteBlock   byte         `json:"defaultSkipByteBlock"`
-	DefaultConstantIVLen   int          `json:"defaultConstantIvLen"`
-	SampleCount            int          `json:"sampleCount"`
-	Samples                []sampleMeta `json:"samples"`
-}
-
-func attrs(s string) map[string]string {
-	out := map[string]string{}
-	for _, p := range strings.Split(s, ",") {
-		k, v, ok := strings.Cut(p, "=")
-		if !ok {
-			continue
-		}
-		out[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), "\"")
-	}
-	return out
-}
-
-func fetch(client *http.Client, u string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "native-lite-research/1")
-	res, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("GET playlist/status %s", res.Status)
-	}
-	return io.ReadAll(io.LimitReader(res.Body, 8<<20))
-}
-
-func fetchRange(client *http.Client, u, spec string) ([]byte, error) {
-	parts := strings.Split(spec, "@")
-	if len(parts) != 2 {
-		return nil, fmt.Errorf("bad byterange %q", spec)
-	}
-	length, err1 := strconv.ParseInt(parts[0], 10, 64)
-	start, err2 := strconv.ParseInt(parts[1], 10, 64)
-	if err1 != nil || err2 != nil || length <= 0 || start < 0 {
-		return nil, fmt.Errorf("bad byterange %q", spec)
-	}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "native-lite-research/1")
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+length-1))
-	res, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusPartialContent && res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET range status %s", res.Status)
-	}
-	b, err := io.ReadAll(io.LimitReader(res.Body, length+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(b)) != length {
-		return nil, fmt.Errorf("range %q returned %d bytes", spec, len(b))
-	}
-	return b, nil
-}
-
-func parseMaster(master []byte, base string) []variant {
-	lines := strings.Split(string(master), "\n")
-	var out []variant
-	for i, line := range lines {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "#EXT-X-STREAM-INF:") || i+1 >= len(lines) {
-			continue
-		}
-		next := strings.TrimSpace(lines[i+1])
-		if next == "" || strings.HasPrefix(next, "#") {
-			continue
-		}
-		u, err := url.Parse(next)
-		if err != nil {
-			continue
-		}
-		b, _ := url.Parse(base)
-		out = append(out, variant{attrs: attrs(strings.TrimPrefix(line, "#EXT-X-STREAM-INF:")), uri: b.ResolveReference(u).String()})
-	}
-	return out
-}
-
-func parseMedia(media []byte, base string) (initURI, initRange string, segs []segment, err error) {
-	lines := strings.Split(string(media), "\n")
-	key := ""
-	pendingInf := false
-	pendingRange := ""
-	for _, raw := range lines {
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
-		switch {
-		case strings.HasPrefix(line, "#EXT-X-KEY:"):
-			key = attrs(strings.TrimPrefix(line, "#EXT-X-KEY:"))["URI"]
-		case strings.HasPrefix(line, "#EXT-X-MAP:"):
-			a := attrs(strings.TrimPrefix(line, "#EXT-X-MAP:"))
-			initURI, initRange = a["URI"], a["BYTERANGE"]
-		case strings.HasPrefix(line, "#EXTINF:"):
-			pendingInf = true
-		case strings.HasPrefix(line, "#EXT-X-BYTERANGE:"):
-			pendingRange = strings.TrimPrefix(line, "#EXT-X-BYTERANGE:")
-		case strings.HasPrefix(line, "#"):
-		default:
-			if pendingInf && pendingRange != "" {
-				u, e := url.Parse(line)
-				if e != nil {
-					return "", "", nil, e
-				}
-				b, _ := url.Parse(base)
-				segs = append(segs, segment{uri: b.ResolveReference(u).String(), keyURI: key, byteRange: pendingRange, index: len(segs)})
-				pendingInf, pendingRange = false, ""
-			}
-		}
-	}
-	if initURI == "" || initRange == "" || len(segs) == 0 {
-		return "", "", nil, errors.New("media playlist lacks map or byte-range segments")
-	}
-	u, e := url.Parse(initURI)
-	if e != nil {
-		return "", "", nil, e
-	}
-	b, _ := url.Parse(base)
-	initURI = b.ResolveReference(u).String()
-	return initURI, initRange, segs, nil
-}
-
-func trackTrex(moov *mp4ff.MoovBox, trackID uint32) *mp4ff.TrexBox {
-	if moov == nil || moov.Mvex == nil || len(moov.Mvex.Trexs) == 0 {
-		return nil
-	}
-	for _, x := range moov.Mvex.Trexs {
-		if x.TrackID == trackID {
-			return x
-		}
-	}
-	return moov.Mvex.Trexs[0]
-}
-
-func hash(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
-
-func plausible(codec string, sample []byte) bool {
-	if codec == "alac" {
-		return amp4.PlausibleALAC(sample)
-	}
-	return amp4.PlausibleAAC(sample)
+type statusInfo struct {
+	Code         int
+	Regions      []string
+	NameLen      int
+	KeyCapable   *bool
+	DecryptCap   *bool
+	Capabilities bool
 }
 
 func main() {
-	manager := flag.String("manager", "http://127.0.0.1:61903", "wrapper-manager base URL")
+	base := flag.String("base", "http://127.0.0.1:10032", "native-lite server base URL")
 	adam := flag.String("adam", "1720704575", "adam ID")
-	codecWant := flag.String("codec", "alac", "codec substring to select")
-	segmentIndex := flag.Int("segment", 1, "media segment index")
-	keyWant := flag.String("key", "", "required key URI")
-	templatePath := flag.String("template", "", "wrapper /key data JSON")
-	outDir := flag.String("out", "", "private output directory")
+	work := flag.String("work", "", "private working directory")
+	samples := flag.Int("samples", 6, "samples verified per key lane")
+	segment := flag.Int("segment", 1, "media segment index for the track lane")
+	oracle := flag.String("oracle", "", "private directory with <song>-<lane>.pt x86-oracle plaintexts")
+	doLicense := flag.Bool("license", true, "verify /license with a Widevine L3 challenge")
+	doWeb := flag.Bool("web", true, "verify /lyrics and /webplayback")
+	soakSeconds := flag.Int("soak", 0, "run the soak for this many seconds instead of the one-pass check")
+	soakSongs := flag.String("soaksongs", "", "comma-separated adam IDs for the soak (default: -adam)")
+	soakSleepMS := flag.Int("soaksleep", 1500, "milliseconds between soak rounds")
+	soakBatch := flag.Int("soakbatch", 2, "samples decrypted per lane per soak round")
+	serverPID := flag.Int("pid", 0, "server PID for RSS/CPU sampling in soak mode")
+	oracleFrom := flag.String("oraclefrom", "", "x86 backend base URL: write <lane>.pt x86-oracle plaintexts into -oracle instead of checking")
+	authToken := flag.String("auth", "", "bearer token for a manager-fronted backend (never printed)")
 	flag.Parse()
-	if *templatePath == "" || *outDir == "" {
-		fmt.Fprintln(os.Stderr, "template and out are required")
-		os.Exit(2)
+	if *work == "" {
+		fatal(errors.New("-work is required (private directory)"))
+	}
+	if err := os.MkdirAll(*work, 0o700); err != nil {
+		fatal(err)
 	}
 	client := &http.Client{Timeout: 45 * time.Second}
-	var env envelope
-	q := url.Values{"adamId": {*adam}}
-	body, err := fetch(client, *manager+"/m3u8?"+q.Encode())
-	if err != nil {
-		fatal(err)
+	if *authToken != "" {
+		client.Transport = bearerTransport{base: http.DefaultTransport, token: *authToken}
 	}
-	if err := json.Unmarshal(body, &env); err != nil || env.Data.M3U8 == "" {
-		fatal(fmt.Errorf("bad manager m3u8 response: %w", err))
-	}
-	master, err := fetch(client, env.Data.M3U8)
-	if err != nil {
-		fatal(err)
-	}
-	var selected *variant
-	for _, v := range parseMaster(master, env.Data.M3U8) {
-		if strings.Contains(v.attrs["CODECS"], *codecWant) {
-			vv := v
-			selected = &vv
-			break
+	if *oracleFrom != "" {
+		if *oracle == "" {
+			fatal(errors.New("-oraclefrom needs -oracle <dir>"))
 		}
+		if err := makeOracle(client, *oracleFrom, *adam, *oracle, *samples, *segment); err != nil {
+			fmt.Printf("{\"result\":\"fail\",\"error\":%q}\n", err.Error())
+			os.Exit(1)
+		}
+		return
 	}
-	if selected == nil {
-		fatal(fmt.Errorf("no variant codec contains %q", *codecWant))
-	}
-	media, err := fetch(client, selected.uri)
-	if err != nil {
-		fatal(err)
-	}
-	initURI, initRange, segs, err := parseMedia(media, selected.uri)
-	if err != nil {
-		fatal(err)
-	}
-	if *segmentIndex < 0 || *segmentIndex >= len(segs) {
-		fatal(fmt.Errorf("segment index %d outside 0..%d", *segmentIndex, len(segs)-1))
-	}
-	seg := segs[*segmentIndex]
-	if *keyWant != "" && seg.keyURI != *keyWant {
-		fatal(fmt.Errorf("segment key URI mismatch: got %s", seg.keyURI))
-	}
-	initBytes, err := fetchRange(client, initURI, initRange)
-	if err != nil {
-		fatal(err)
-	}
-	segBytes, err := fetchRange(client, seg.uri, seg.byteRange)
-	if err != nil {
-		fatal(err)
-	}
-	tmplRaw, err := os.ReadFile(*templatePath)
-	if err != nil {
-		fatal(err)
-	}
-	tmpl, err := fairplay.ParseTemplate(tmplRaw)
-	if err != nil {
-		fatal(err)
+	if *soakSeconds > 0 {
+		songs := []string{*adam}
+		if *soakSongs != "" {
+			songs = strings.Split(*soakSongs, ",")
+		}
+		if err := runSoak(client, *base, *work, songs, *oracle, *soakSeconds,
+			*soakSleepMS, *soakBatch, *serverPID, *segment); err != nil {
+			fmt.Printf("{\"result\":\"fail\",\"error\":%q}\n", err.Error())
+			os.Exit(1)
+		}
+		return
 	}
 
-	combined := append(bytes.Clone(initBytes), segBytes...)
-	init, offset, err := amp4.ReadInitSegment(bytes.NewReader(combined), 0)
+	ok := true
+	status, err := checkStatus(client, *base)
 	if err != nil {
-		fatal(err)
+		fmt.Printf("{\"check\":\"status\",\"error\":%q}\n", err.Error())
+		ok = false
+	} else {
+		fmt.Printf("{\"check\":\"status\",\"code\":%d,\"regions\":%v,\"capabilities\":%t,\"key\":%v,\"decryptSample\":%v}\n",
+			status.Code, status.Regions, status.Capabilities, boolPtr(status.KeyCapable), boolPtr(status.DecryptCap))
+		ok = ok && status.Code == 0 && len(status.Regions) > 0 && status.Capabilities
+		ok = ok && status.DecryptCap != nil && *status.DecryptCap
 	}
-	enc := amp4.InspectInitEncryption(init)
-	trex := trackTrex(init.Moov, enc.TrackID)
-	if trex == nil {
-		fatal(errors.New("no trex for media track"))
+
+	if tokenLen, region, err := checkToken(client, *base); err != nil {
+		fmt.Printf("{\"check\":\"token\",\"error\":%q}\n", err.Error())
+		ok = false
+	} else {
+		fmt.Printf("{\"check\":\"token\",\"musicTokenLen\":%d,\"region\":%q}\n", tokenLen, region)
+		ok = ok && tokenLen > 0
 	}
-	r := bytes.NewReader(combined[offset:])
-	frag, _, err := amp4.ReadNextFragment(r, offset)
+
+	// A backend that reports key:false must refuse /key instead of serving an
+	// unverified capture: consumers would accept the shape and decrypt garbage.
+	if status.Capabilities && status.KeyCapable != nil && !*status.KeyCapable {
+		res, err := client.Get(*base + "/key?" + url.Values{"adamId": {*adam}, "uri": {"skd://example.invalid/c1"}}.Encode())
+		keyRefused := err == nil && res.StatusCode/100 != 2
+		if res != nil && res.Body != nil {
+			res.Body.Close()
+		}
+		fmt.Printf("{\"check\":\"keyRefusedWhenUnsupported\",\"ok\":%t}\n", keyRefused)
+		ok = ok && keyRefused
+	}
+
+	if *doWeb {
+		if lyricsLen, err := checkLyrics(client, *base, *adam); err != nil {
+			fmt.Printf("{\"check\":\"lyrics\",\"error\":%q}\n", err.Error())
+			ok = false
+		} else {
+			fmt.Printf("{\"check\":\"lyrics\",\"bytes\":%d}\n", lyricsLen)
+			ok = ok && lyricsLen > 0
+		}
+	}
+
+	master, err := getM3U8(client, *base, *adam)
 	if err != nil {
-		fatal(err)
+		fmt.Printf("{\"check\":\"m3u8\",\"error\":%q}\n", err.Error())
+		fatal(errors.New("m3u8 failed: " + err.Error()))
 	}
-	if frag == nil {
-		fatal(errors.New("no fragment in selected segment"))
+	fmt.Printf("{\"check\":\"m3u8\",\"urlLen\":%d,\"https\":%t}\n", len(master), strings.HasPrefix(master, "https://"))
+	ok = ok && strings.HasPrefix(master, "https://")
+
+	lanes, err := gt.DeviceLanes(client, master, *adam, *segment)
+	if err != nil {
+		fmt.Printf("{\"check\":\"lanes\",\"error\":%q}\n", err.Error())
+		ok = false
 	}
-	for _, traf := range frag.Moof.Trafs {
-		if ok, parsed := traf.ContainsSencBox(); ok && !parsed {
-			if err := traf.ParseReadSenc(enc.DefaultPerSampleIVSize, frag.Moof.StartPos); err != nil {
-				fatal(fmt.Errorf("parse senc: %w", err))
+	for _, lane := range lanes {
+		res := verifyLane(client, *base, *work, *oracle, lane, *samples)
+		fmt.Println(res.String())
+		ok = ok && res.ok()
+	}
+
+	if *doWeb {
+		if webLen, err := gt.CheckWebPlayback(client, *base, *adam, *work); err != nil {
+			if errors.Is(err, gt.ErrNotAvailable) {
+				fmt.Printf("{\"check\":\"webplayback\",\"catalogMiss\":true}\n")
+			} else {
+				fmt.Printf("{\"check\":\"webplayback\",\"error\":%q}\n", err.Error())
+				ok = false
+			}
+		} else {
+			fmt.Printf("{\"check\":\"webplayback\",\"urlLen\":%d}\n", webLen)
+			ok = ok && webLen > 0
+			if *doLicense {
+				res, err := gt.CheckLicense(client, *base, *adam, *work)
+				if err != nil {
+					fmt.Printf("{\"check\":\"license\",\"error\":%q}\n", err.Error())
+					ok = false
+				} else {
+					raw, _ := json.Marshal(res)
+					fmt.Println(string(raw))
+					ok = ok && res.Pass
+				}
 			}
 		}
 	}
-	full, err := frag.GetFullSamples(trex)
-	if err != nil {
-		fatal(err)
+
+	if ok {
+		fmt.Println("{\"result\":\"pass\"}")
+		return
 	}
-	if len(full) == 0 {
-		fatal(errors.New("fragment has zero samples"))
-	}
-	if err := os.MkdirAll(*outDir, 0o700); err != nil {
-		fatal(err)
-	}
-	meta := outputMeta{AdamID: *adam, Codec: enc.Codec, Scheme: enc.Scheme, KeyURI: seg.keyURI, SegmentIndex: seg.index, SegmentByteRange: seg.byteRange, InitSHA256: hash(initBytes), EncryptedSegmentSHA256: hash(segBytes), DefaultPerSampleIVSize: enc.DefaultPerSampleIVSize, DefaultCryptByteBlock: enc.DefaultCryptByteBlock, DefaultSkipByteBlock: enc.DefaultSkipByteBlock, DefaultConstantIVLen: len(enc.DefaultConstantIV), SampleCount: len(full)}
-	var encs []amp4.SampleEncryption
-	if len(frag.Moof.Trafs) > 0 && frag.Moof.Trafs[0].Senc != nil {
-		senc := frag.Moof.Trafs[0].Senc
-		for i, iv := range senc.IVs {
-			e := amp4.SampleEncryption{IV: iv}
-			if len(senc.SubSamples) > i {
-				e.SubSamples = senc.SubSamples[i]
-			}
-			encs = append(encs, e)
-		}
-	}
-	for i, s := range full {
-		ct := bytes.Clone(s.Data)
-		pt := bytes.Clone(s.Data)
-		tmpl.DecryptSample(pt)
-		name := fmt.Sprintf("sample_%04d", i)
-		pair := append(ct, pt...)
-		if err := os.WriteFile(filepath.Join(*outDir, name+".pair"), pair, 0o600); err != nil {
-			fatal(err)
-		}
-		m := sampleMeta{Index: i, Size: len(ct), Aligned: len(ct) / 16 * 16, CipherSHA256: hash(ct), PlainSHA256: hash(pt), Plausible: plausible(enc.Codec, pt), File: name + ".pair"}
-		if len(encs) > i {
-			m.IVBytes = len(encs[i].IV)
-			m.Subsamples = len(encs[i].SubSamples)
-			for _, sub := range encs[i].SubSamples {
-				m.ClearBytes += int(sub.BytesOfClearData)
-				m.ProtectedBytes += int(sub.BytesOfProtectedData)
-			}
-		}
-		meta.Samples = append(meta.Samples, m)
-	}
-	raw, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
-		fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(*outDir, "samples.json"), raw, 0o600); err != nil {
-		fatal(err)
-	}
-	fmt.Printf("codec=%s scheme=%s key=%s segment=%d samples=%d plausible=%d/%d ivSize=%d cryptSkip=%d/%d\n", meta.Codec, meta.Scheme, meta.KeyURI, meta.SegmentIndex, meta.SampleCount, countPlausible(meta.Samples), len(meta.Samples), meta.DefaultPerSampleIVSize, meta.DefaultCryptByteBlock, meta.DefaultSkipByteBlock)
+	fmt.Println("{\"result\":\"fail\"}")
+	os.Exit(1)
 }
 
-func countPlausible(samples []sampleMeta) int {
-	n := 0
-	for _, s := range samples {
-		if s.Plausible {
-			n++
-		}
-	}
-	return n
+// bearerTransport adds the manager's API key header; the token is only ever
+// used as a header value and is never logged or included in error text.
+type bearerTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (t bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Set("Authorization", "Bearer "+t.token)
+	return t.base.RoundTrip(clone)
 }
 
 func fatal(err error) {
 	fmt.Fprintln(os.Stderr, "groundtruth:", err)
-	os.Exit(1)
+	os.Exit(2)
+}
+
+func boolPtr(b *bool) any {
+	if b == nil {
+		return "absent"
+	}
+	return *b
+}
+
+func checkStatus(client *http.Client, base string) (statusInfo, error) {
+	env, err := gt.EnvelopeGet(client, base+"/status")
+	if err != nil {
+		return statusInfo{}, err
+	}
+	var data struct {
+		Regions      []string `json:"regions"`
+		Name         string   `json:"name"`
+		Capabilities *struct {
+			Key           *bool `json:"key"`
+			DecryptSample *bool `json:"decryptSample"`
+		} `json:"capabilities"`
+	}
+	_ = json.Unmarshal(env.Data, &data)
+	out := statusInfo{Code: env.Code, Regions: data.Regions, NameLen: len(data.Name)}
+	if data.Capabilities != nil {
+		out.Capabilities = true
+		out.KeyCapable = data.Capabilities.Key
+		out.DecryptCap = data.Capabilities.DecryptSample
+	}
+	return out, nil
+}
+
+func checkToken(client *http.Client, base string) (int, string, error) {
+	env, err := gt.EnvelopeGet(client, base+"/token")
+	if err != nil {
+		return 0, "", err
+	}
+	var data struct {
+		Region     string `json:"region"`
+		MusicToken string `json:"music_token"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		return 0, "", err
+	}
+	return len(data.MusicToken), data.Region, nil
+}
+
+func checkLyrics(client *http.Client, base, adam string) (int, error) {
+	env, err := gt.EnvelopeGet(client, base+"/lyrics?adamId="+adam+"&language=en-US&syllable=true")
+	if err != nil {
+		return 0, err
+	}
+	var data struct {
+		Lyrics string `json:"lyrics"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		return 0, err
+	}
+	if data.Lyrics == "" {
+		return 0, gt.ErrNotAvailable
+	}
+	return len(data.Lyrics), nil
+}
+
+func getM3U8(client *http.Client, base, adam string) (string, error) {
+	env, err := gt.EnvelopeGet(client, base+"/m3u8?adamId="+adam)
+	if err != nil {
+		return "", err
+	}
+	var data struct {
+		M3U8 string `json:"m3u8"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		return "", err
+	}
+	if data.M3U8 == "" {
+		return "", errors.New("empty m3u8")
+	}
+	return data.M3U8, nil
+}
+
+type laneResult struct {
+	Check        string `json:"check"`
+	Lane         string `json:"lane"`
+	Codec        string `json:"codec"`
+	Segment      int    `json:"segment"`
+	Adam         string `json:"adam"`
+	Samples      int    `json:"samples"`
+	Plausible    int    `json:"plausible"`
+	Implausible  int    `json:"implausible"`
+	Verified     int    `json:"verifiedOracle"`
+	Oracle       bool   `json:"oracle"`
+	Mismatches   int    `json:"mismatches"`
+	RepeatStable *bool  `json:"repeatStable,omitempty"`
+	Unchanged    bool   `json:"unchangedFirst"`
+	Error        string `json:"error,omitempty"`
+}
+
+func (r laneResult) ok() bool {
+	if r.Error != "" || r.Samples == 0 || r.Implausible > 0 || r.Mismatches > 0 {
+		return false
+	}
+	if r.RepeatStable != nil && !*r.RepeatStable {
+		return false
+	}
+	// The oracle holds the first sample of the lane; the remaining samples
+	// are still checked for plausibility and repeat stability.
+	if r.Oracle && r.Verified < 1 {
+		return false
+	}
+	return true
+}
+
+func (r laneResult) String() string {
+	b, _ := json.Marshal(r)
+	return string(b)
+}
+
+// makeOracle decrypts the first samples of each lane with an x86 backend's
+// /key template and pure-Go Temari, and writes the plaintext to <lane>.pt.
+// The x86 backend must be serving the same account/session; the media is a
+// static CDN object, so the ciphertext is the same one the native backend will
+// see later.  Plaintext files are media data and stay in the private -oracle
+// directory; no key material is written.
+func makeOracle(client *http.Client, x86Base, adam, outDir string, limit, segment int) error {
+	if err := os.MkdirAll(outDir, 0o700); err != nil {
+		return err
+	}
+	master, err := getM3U8(client, x86Base, adam)
+	if err != nil {
+		return fmt.Errorf("x86 m3u8: %w", err)
+	}
+	lanes, err := gt.DeviceLanes(client, master, adam, segment)
+	if err != nil {
+		return fmt.Errorf("x86 lanes: %w", err)
+	}
+	written := 0
+	for _, lane := range lanes {
+		samples, err := gt.ExtractSamples(client, lane, limit)
+		if err != nil || len(samples) == 0 {
+			continue
+		}
+		env, err := gt.EnvelopeGet(client, x86Base+"/key?"+url.Values{"adamId": {lane.Adam}, "uri": {lane.KeyURI}}.Encode())
+		if err != nil || env.Code != 0 {
+			fmt.Printf("{\"oracle\":\"skip\",\"lane\":%q,\"reason\":\"key unavailable\"}\n", lane.Name)
+			continue
+		}
+		tmpl, err := fairplay.ParseTemplate(env.Data)
+		if err != nil {
+			fmt.Printf("{\"oracle\":\"skip\",\"lane\":%q,\"reason\":\"template parse failed\"}\n", lane.Name)
+			continue
+		}
+		plain := bytes.Clone(samples[0])
+		tmpl.DecryptSample(plain)
+		aligned := len(plain) &^ 15
+		if st := gt.WritePrivate(filepath.Join(outDir, OracleFile(lane)), plain[:aligned]); st != nil {
+			return st
+		}
+		written++
+		fmt.Printf("{\"oracle\":\"wrote\",\"lane\":%q,\"song\":%q,\"bytes\":%d}\n", lane.Name, lane.Song, aligned)
+	}
+	if written == 0 {
+		return errors.New("no oracle plaintexts written")
+	}
+	fmt.Printf("{\"oracle\":\"done\",\"lanes\":%d}\n", written)
+	return nil
+}
+
+// OracleFile keys an oracle plaintext by song and lane: both songs have lanes
+// named alac-track, but their media (and thus plaintext) differ.
+func OracleFile(lane gt.Lane) string {
+	return lane.Song + "-" + lane.Name + ".pt"
+}
+
+func verifyLane(client *http.Client, base, workDir, oracleDir string, lane gt.Lane, limit int) laneResult {
+	res := laneResult{Check: "decrypt-sample", Lane: lane.Name, Codec: lane.Codec,
+		Segment: lane.Segment.Index, Adam: lane.Adam}
+	samples, err := gt.ExtractSamples(client, lane, limit)
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	res.Samples = len(samples)
+
+	var oraclePlain []byte
+	if oracleDir != "" {
+		if raw, err := os.ReadFile(filepath.Join(oracleDir, OracleFile(lane))); err == nil {
+			oraclePlain = raw
+			res.Oracle = true
+		}
+	}
+
+	for i, ct := range samples {
+		got, err := gt.DecryptSample(client, base, lane.Adam, lane.KeyURI, ct)
+		if err != nil {
+			res.Error = "decrypt-sample request failed: " + err.Error()
+			return res
+		}
+		if gt.Plausible(lane.Codec, got) {
+			res.Plausible++
+		} else {
+			res.Implausible++
+		}
+		if oraclePlain != nil && i == 0 {
+			if bytes.Equal(got, oraclePlain) {
+				res.Verified++
+			} else {
+				res.Mismatches++
+				fmt.Printf("{\"check\":\"oracleMismatch\",\"lane\":%q,\"nativeSha\":%q,\"oracleSha\":%q}\n",
+					lane.Name, gt.Hash(got), gt.Hash(oraclePlain))
+			}
+		}
+		if i == 0 {
+			again, err := gt.DecryptSample(client, base, lane.Adam, lane.KeyURI, ct)
+			stable := err == nil && bytes.Equal(again, got)
+			res.RepeatStable = &stable
+			if bytes.Equal(got, ct) {
+				res.Unchanged = true
+			}
+		}
+	}
+	_ = workDir
+	return res
 }

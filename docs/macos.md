@@ -590,3 +590,140 @@ macOS reports `key: false` because arm64 `/key` is still not a verified x86
 Temari template, and `decryptSample: true` because the endpoint is verified for
 ALAC and AAC-LC on both the prefetch and track lanes. Windows and Linux should
 report `key: true` once they emit the field.
+
+### Groundtruth validator and 30-minute soak (goal 4)
+
+`macos/groundtruth` drives a running backend over loopback and checks every
+endpoint, with the platform-neutral parts in the new `common/groundtruth`
+package (envelope/HTTP, HLS lane discovery, sample extraction, `/license`) so
+Linux/Windows can adopt the same code. macOS has no verified `/key`, so the
+plaintext proof is:
+
+1. every decrypted sample must pass the codec's plausibility predicate
+   (`mp4.PlausibleALAC`/`PlausibleAAC`) — a wrong key produces random bytes;
+2. decrypting the same ciphertext twice must be byte-identical;
+3. when `-oracle <dir>` holds x86-oracle plaintexts, sample 0 of each lane must
+   match byte-for-byte;
+4. a backend advertising `key:false` must refuse `/key`, not serve an
+   unverified capture.
+
+Build and one-pass run:
+
+```sh
+cd macos/groundtruth && go build -o .        # needs the local amcore-go checkout
+./groundtruth -base http://127.0.0.1:10036 -work /tmp/private -samples 2 -segment 1
+```
+
+Result against the final build (values are lengths/booleans only):
+
+```text
+{"check":"status","code":0,"regions":[cn],"capabilities":true,"key":false,"decryptSample":true}
+{"check":"token","musicTokenLen":244,"region":"cn"}
+{"check":"keyRefusedWhenUnsupported","ok":true}
+{"check":"lyrics","bytes":5250}
+{"check":"m3u8","urlLen":129,"https":true}
+{"check":"decrypt-sample","lane":"alac-prefetch","samples":2,"plausible":2,"implausible":0,...}
+{"check":"decrypt-sample","lane":"alac-track","samples":2,"plausible":2,"implausible":0,...}
+{"check":"decrypt-sample","lane":"aac-prefetch","samples":2,"plausible":2,"implausible":0,...}
+{"check":"decrypt-sample","lane":"aac-track","samples":2,"plausible":2,"implausible":0,...}
+{"check":"webplayback","urlLen":138}
+{"check":"license","ok":true,"licenseBytes":717,"renew":780,"keyCount":2,"contentKeys":1,"kidMatches":true}
+{"result":"pass"}
+```
+
+#### Fresh x86 Temari oracle (byte-exact, not just plausible)
+
+The ground-truth method of phase 2 is unchanged: an x86 wrapper backend's
+`/key` template is decrypted with pure-Go Temari. `amdl-vz` runs the x86_64
+`wrapper-lite` inside the arm64 micro-VM through Rosetta 2 for Linux, so the
+same account can be used sequentially (never concurrently) to produce an
+oracle for the CDN ciphertext the native backend will see:
+
+```sh
+# 1. private copy of the account registry + instance, 0700
+cp -R "$HOME/Library/Application Support/MyGo Music/.../wrapper-accounts" /tmp/.../vz-accounts
+# 2. x86 backend in the micro-VM (API key chosen for this test, never logged)
+~/Developer/wrapper/vz/dist/amdl-vz -kernel .../Image -initrd .../amdl-vz-initramfs.cpio.gz \
+  -accounts-dir /tmp/.../vz-accounts -host-port 10050 -guest-port 10050 -api-key <key>
+# 3. Temari oracle for sample 0 of every lane, written 0600 to a private dir
+macos/groundtruth/groundtruth -oraclefrom http://127.0.0.1:10050 \
+  -oracle /tmp/.../oracle -auth <key> -work /tmp/.../work -adam 1720704575 -segment 1 -samples 1
+# 4. stop the VM, start the native backend, verify byte-exactly
+macos/groundtruth/groundtruth -base http://127.0.0.1:10036 -work /tmp/.../work \
+  -oracle /tmp/.../oracle -samples 2 -segment 1
+```
+
+Oracle generation and verification output (no media or key bytes printed):
+
+```text
+{"oracle":"wrote","lane":"alac-prefetch","bytes":6096}
+{"oracle":"wrote","lane":"alac-track","bytes":9344}
+{"oracle":"wrote","lane":"aac-prefetch","bytes":96}
+{"oracle":"wrote","lane":"aac-track","bytes":736}
+{"oracle":"done","lanes":4}
+...
+{"check":"decrypt-sample","lane":"alac-prefetch","samples":1,"plausible":1,"verifiedOracle":1,"oracle":true,"mismatches":0,"repeatStable":true}
+{"check":"decrypt-sample","lane":"alac-track","samples":1,"plausible":1,"verifiedOracle":1,"oracle":true,"mismatches":0,"repeatStable":true}
+{"check":"decrypt-sample","lane":"aac-prefetch","samples":1,"plausible":1,"verifiedOracle":1,"oracle":true,"mismatches":0,"repeatStable":true}
+{"check":"decrypt-sample","lane":"aac-track","samples":1,"plausible":1,"verifiedOracle":1,"oracle":true,"mismatches":0,"repeatStable":true}
+{"result":"pass"}
+```
+
+So after the prefetch-cache and watchdog changes, macOS `/decrypt-sample` is
+byte-identical to a fresh x86 Temari reference on all four lanes (ALAC and
+AAC-LC, prefetch and track), not merely plausible.
+
+#### 30-minute light soak
+
+Run (31 min target, one `/m3u8` per 8 rounds, one `/status` per 16, 1.5 s
+between rounds, 8 lanes across two songs):
+
+```sh
+macos/inkcitrus/build/core-loader <runtime> wrapper-main --serve <session> 10034
+macos/groundtruth/groundtruth -base http://127.0.0.1:10034 -work /tmp/.../gt \
+  -adam 1720704575 -soak 1860 -soaksongs 1720704575,535824738 -soaksleep 1500 -soakbatch 2 -pid <server-pid>
+```
+
+Summary:
+
+```json
+{"soak":"summary","iterations":1181,"lanes":8,"samples":9448,"mismatches":0,
+ "errors":0,"m3u8Calls":147,"statusCalls":73,"wallSeconds":1861,
+ "maxRequestMs":2476,"rssStartKb":85472,"rssEndKb":24432,"rssPeakKb":87008,"cpuSeconds":10.91}
+[threads] guest total=1584 live=4 peak=10 refused=0
+[stats] rss_kb=24432 threads=17 key_ctx=2 kd_epoch=0 prefetch=1
+```
+
+0 crashes, 0 plaintext mismatches, 0 request errors over 31 minutes; the
+process was still serving at the end and was stopped deliberately. Guest
+thread creation stayed bounded (4 live / 10 peak out of 1584 created). The
+RSS *end* value is lower than the start because the guest images are
+file-backed and macOS reclaimed clean pages; the meaningful figure is the
+87 MB peak, consistent with phase 3's 85 MB.
+
+#### Cache-reset stress (prefetch lane) and two known non-regressions
+
+With `NATIVE_KD_LRU=1`, every lane switch resets all FairPlay contexts, so the
+prefetch lane is rebuilt on almost every request. Two minutes of that (with
+the x86 oracle) kept every sample byte-exact — 253 samples, 0 mismatches,
+`kd_epoch` reached 125 — and then the guest aborted:
+
+```text
+terminating with uncaught exception of type SVError: Invalid CKC error.
+{"event":"nativeCrash","signal":6,"stage":"account_tokens",...}
+```
+
+That abort is the upstream `getPersistentKey` failure documented in phase 1:
+~250 license acquisitions in under a minute is far outside the light-rate
+contract, and Apple rejects them. It is not a decrypt mismatch, and the
+bounded LRU default (16) keeps a normal multi-lane session below the churn
+rate. Two operational consequences are recorded in the package README and
+below: keep `NATIVE_KD_LRU` at least as large as the number of concurrent key
+lanes, and have the supervisor restart on any unexpected exit, not only 124.
+
+Separately, one startup failed with a transient SIGSEGV inside
+`libmediaplatform.so` during `session_lease` (a guest thread in the lease
+path); the immediate retry with the same session copy started normally, and a
+31-minute soak then ran clean. Phase 1 recorded the same intermittent lease
+crash under repeated probes, so it is treated as account/lease contention, not
+a watchdog or cache regression.
