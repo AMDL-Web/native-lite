@@ -13,6 +13,7 @@
 #include <sys/ucontext.h>
 #include <unistd.h>
 #include <iostream>
+#include <dirent.h>
 #include <fstream>
 #include <vector>
 #include "arm-reference/cJSON.h"
@@ -60,7 +61,57 @@ static int storage_check(void* library,const char* directory){
  if(openDB&&exec&&extended&&closeDB){code=openDB(file.data(),&db);if(code==0){code=exec(db,"CREATE TABLE storage_probe(value INTEGER); BEGIN IMMEDIATE; INSERT INTO storage_probe VALUES(42); COMMIT;",nullptr,nullptr,nullptr);if(code)code=extended(db);}if(db)closeDB(db);}
  unlink(file.data());unlink((std::string(file.data())+"-journal").c_str());return code;
 }
-int main(int argc,char**argv){if(argc<2)return 2;
+namespace {
+/* The platforms share one command line (docs/native-backend.md):
+ *   --runtime-dir DIR --base-dir DIR --serve [--host H] [--port P]
+ *   --runtime-dir DIR --base-dir DIR --authenticate [--login user:pass]
+ *     [--code-from-file FILE] [--proxy URL]
+ * The older positional form (runtime-dir wrapper-main --serve base-dir [port])
+ * still works; this rewrites the flags into it before anything else looks at
+ * argv, so both spellings share one code path. */
+bool rewriteUnifiedArguments(int argc, char** argv, std::vector<char*>& out) {
+    if (argc < 2 || std::strncmp(argv[1], "--", 2) != 0) return true;
+    std::string runtimeDir, baseDir, mode, host, port, login, codeFile, proxy;
+    for (int i = 1; i < argc; i++) {
+        std::string flag = argv[i];
+        auto value = [&](const char* name) -> std::string {
+            if (i + 1 >= argc) { std::fprintf(stderr, "[ERROR] %s needs a value\n", name); std::exit(2); }
+            return argv[++i];
+        };
+        if (flag == "--runtime-dir") runtimeDir = value("--runtime-dir");
+        else if (flag == "--base-dir") baseDir = value("--base-dir");
+        else if (flag == "--serve" || flag == "--authenticate") mode = flag;
+        else if (flag == "--host") host = value("--host");
+        else if (flag == "--port") port = value("--port");
+        else if (flag == "--login") login = value("--login");
+        else if (flag == "--code-from-file") codeFile = value("--code-from-file");
+        else if (flag == "--proxy") proxy = value("--proxy");
+        else { std::fprintf(stderr, "[ERROR] unknown flag %s\n", flag.c_str()); std::exit(2); }
+    }
+    if (mode.empty()) { std::fprintf(stderr, "[ERROR] --serve or --authenticate is required\n"); std::exit(2); }
+    if (!proxy.empty()) std::fprintf(stderr, "[WARN] --proxy is not implemented by this runtime; ignoring\n");
+    static std::string runtimeStorage, baseStorage, modeStorage, portStorage;
+    runtimeStorage = runtimeDir; baseStorage = baseDir; modeStorage = mode; portStorage = port;
+    out.push_back(argv[0]);
+    if (!runtimeStorage.empty()) out.push_back(const_cast<char*>(runtimeStorage.c_str()));
+    out.push_back(const_cast<char*>("wrapper-main"));
+    out.push_back(const_cast<char*>(modeStorage.c_str()));
+    out.push_back(const_cast<char*>(baseStorage.c_str()));
+    if (!portStorage.empty()) out.push_back(const_cast<char*>(portStorage.c_str()));
+    if (!login.empty()) setenv("NATIVE_LOGIN", login.c_str(), 1);
+    if (!codeFile.empty()) setenv("NATIVE_CODE_FILE", codeFile.c_str(), 1);
+    if (!host.empty()) setenv("NATIVE_BIND_HOST", host.c_str(), 1);
+    out.push_back(nullptr);
+    return false;
+}
+}
+
+int main(int argc,char**argv){
+ /* Unified command line: rewrite flags into the positional form first. The
+  * vector must outlive the call, since argv will point into it. */
+ std::vector<char*> unifiedArguments;
+ if(!rewriteUnifiedArguments(argc, argv, unifiedArguments)){argc=int(unifiedArguments.size())-1;argv=unifiedArguments.data();}
+ if(argc<2)return 2;
  /* Packaged layout: `native-lite-server --serve <session> <port>` with the
   * Android libraries in <exe dir>/runtime.  Insert the executable-relative
   * runtime directory when the first argument is not itself a runtime
@@ -142,6 +193,11 @@ linker::init();std::unordered_map<std::string,void*> libc={
  if(std::string(argv[3])=="--serve") native_lite::startup_watchdog_arm(native_lite::guest_timeout_ms("NATIVE_STARTUP_TIMEOUT_MS",120000));
  char baseFlag[]="--base-dir";char fileFlag[]="--code-from-file";char* args[]={name,baseFlag,argv[4],fileFlag,nullptr};
  if(std::string(argv[3])=="--context-init" || std::string(argv[3])=="--authenticate" || std::string(argv[3])=="--resume-session" || std::string(argv[3])=="--license-probe" || std::string(argv[3])=="--decrypt-fd" || std::string(argv[3])=="--capture-template" || std::string(argv[3])=="--serve"){
+ /* wrapper-lite keeps its session as <base>/mpl_db/*.sqlitedb and its device id
+  * as ANDROID_ID; lay those out the way this runtime reads them. */
+ {std::string dir=argv[4];DIR* list=opendir((dir+"/mpl_db").c_str());
+  if(list){while(auto entry=readdir(list)){std::string name=entry->d_name;if(name=="."||name=="..")continue;std::string from=dir+"/mpl_db/"+name,to=dir+"/"+name;std::ifstream in(from,std::ios::binary);if(!in)continue;std::ofstream out(to,std::ios::binary|std::ios::trunc);out<<in.rdbuf();}closedir(list);}
+  if(access((dir+"/device-id").c_str(),R_OK)!=0){std::ifstream in(dir+"/ANDROID_ID");std::string value;if(in>>value){std::ofstream out((dir+"/device-id").c_str());out<<value;chmod((dir+"/device-id").c_str(),0600);}}}
  void* mp=__loader_dlopen("libmediaplatform.so",RTLD_NOW,nullptr);int storage=mp?storage_check(mp,argv[4]):-1;
  std::printf("{\"event\":\"storageProbe\",\"nativeStorageReady\":%s,\"sqliteCode\":%d}\n",storage==0?"true":"false",storage);std::fflush(stdout);
  if(storage!=0){AuthOutcome failure;failure.reason="storage_error";failure.errorCode=storage;native_auth_result(failure,false,"native_storage",argv[4]);return 1;}

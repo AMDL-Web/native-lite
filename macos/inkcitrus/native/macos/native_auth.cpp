@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <fstream>
+#include <thread>
 #include <iostream>
 #include <stdexcept>
 #include <algorithm>
@@ -46,6 +47,16 @@ std::string classify(std::string value){std::transform(value.begin(),value.end()
 }
 bool waitForCode(int challenge,std::string& code){
  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(180);
+ /* --code-from-file: a supervisor that owns the prompt writes the six digits to
+  * a file instead of driving this process's stdin. */
+ const char* codeFile=getenv("NATIVE_CODE_FILE");
+ if(codeFile&&*codeFile){
+  while(std::chrono::steady_clock::now()<deadline){
+   {std::ifstream in(codeFile);std::string value;if(in>>value){while(!value.empty()&&(value.back()=='\n'||value.back()=='\r'))value.pop_back();bool digits=value.size()==6;for(char ch:value)if(ch<'0'||ch>'9')digits=false;if(digits){code=value;return true;}}}
+   std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  }
+  return false;
+ }
  while(std::chrono::steady_clock::now()<deadline){
   if(std::cin.rdbuf()->in_avail()<=0){pollfd p{STDIN_FILENO,POLLIN,0};auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now()).count();int r=poll(&p,1,int(ms));if(r<0&&errno==EINTR)continue;if(r<=0)return false;}
   char line[2048]{};if(!std::cin.getline(line,sizeof(line)))return false;

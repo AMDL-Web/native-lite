@@ -259,3 +259,39 @@ once per sample/request. It must implement wrapper-lite's ownership discipline:
 Without this discipline, the macOS prototype reproduced upstream's crash after
 hundreds of rapid context acquisitions. With it, decrypt remains byte-exact and
 the cache stays bounded.
+
+## arm64 templates (`arch: "arm64"`)
+
+macOS arm64 cannot produce wrapper-lite's x86 template: its white box keeps state
+in an arm64 frame that no byte permutation turns into the x86 stack image. The macOS
+backend therefore serves `/key` with an arm64 template and advertises
+`capabilities.key: true`:
+
+```json
+{"arch":"arm64","adamId":"…","keyUri":"skd://…",
+ "ctx":"<base64 0x8000 table>","frame":"<base64 0x20000 frame image>",
+ "x":["0x…" ×31],"spBase":"0x…","ctxBase":"0x…","blkBase":"0x…"}
+```
+
+`amcore-go/fairplay` parses both shapes through one entry point: `ParseTemplate`
+dispatches on `arch`, and `DecryptSample` runs either the x86 rounds over the
+template's state or the lifted arm64 rounds over the frame image — callers do not
+branch on the platform. Capturing a template needs one dummy decrypt of four blocks
+of random bytes (a zero or single-block sample takes a different runtime path), and
+`NATIVE_KEY_VERIFY=1` makes the response carry that sample and the plaintext the same
+context produced, so a client can check a served template end to end.
+
+## Command line
+
+The macOS runtime takes the shared spelling, and still accepts the older positional
+form it was developed with:
+
+```sh
+core-loader --runtime-dir DIR --base-dir DIR --serve [--host H] [--port P]
+core-loader --runtime-dir DIR --base-dir DIR --authenticate [--login user:pass] [--code-from-file FILE]
+```
+
+`--proxy` is accepted and reported as unimplemented. `--base-dir` may hold a
+wrapper-lite layout: `mpl_db/*.sqlitedb` is flattened into the directory and
+`ANDROID_ID` is copied to `device-id` on startup, so a session can be pointed at the
+runtime without a conversion step.

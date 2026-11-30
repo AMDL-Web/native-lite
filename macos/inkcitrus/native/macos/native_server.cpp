@@ -391,15 +391,17 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
         if (res.status == 404) res.set_content(jsonError(404, "not found"), "application/json");
     });
 
-    if (!server.bind_to_port("127.0.0.1", port)) {
-        std::fprintf(stderr, "[ERROR] listen failed on 127.0.0.1:%d\n", port);
+    const char* hostEnv = std::getenv("NATIVE_BIND_HOST");
+    const std::string host = hostEnv && *hostEnv ? hostEnv : "127.0.0.1";
+    if (!server.bind_to_port(host.c_str(), port)) {
+        std::fprintf(stderr, "[ERROR] listen failed on %s:%d\n", host.c_str(), port);
         return 1;
     }
     startStatsLogger();
     /* Bound reached: the port is bound, so GET /status is now what the
      * supervisor should treat as readiness. */
     native_lite::startup_watchdog_complete();
-    std::printf("{\"event\":\"nativeServerReady\",\"port\":%d}\n", port);
+    std::printf("{\"event\":\"nativeServerReady\",\"host\":\"%s\",\"port\":%d}\n", host.c_str(), port);
     std::fflush(stdout);
     return server.listen_after_bind() ? 0 : 1;
 }
