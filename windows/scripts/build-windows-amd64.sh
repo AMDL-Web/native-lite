@@ -173,7 +173,7 @@ g++ -O2 -std=c++17 -static -pthread \
 g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" -I"$SRC_ROOT/third_party" \
   "$SRC_ROOT/native_lite_server.cpp" "$SRC_ROOT/native_apple_api.cpp" \
   "$WORK_ROOT/helper/cjson.o" \
-  -lws2_32 -lwinpthread "${STACK_FLAGS[@]}" \
+  -lwinhttp -lws2_32 -lwinpthread "${STACK_FLAGS[@]}" \
   -o "$RUNTIME_ROOT/native-lite-server.exe"
 
 echo "[build] complete"
