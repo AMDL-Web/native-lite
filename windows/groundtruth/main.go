@@ -71,6 +71,7 @@ func main() {
 	soakSongs := flag.String("soaksongs", "", "comma-separated adam IDs for the soak (default: -adam)")
 	soakSleepMS := flag.Int("soaksleep", 1500, "milliseconds between soak rounds")
 	soakBatch := flag.Int("soakbatch", 3, "samples decrypted per soak round")
+	rotationWait := flag.Int("rotationcheck", 0, "wait this many seconds between two native decrypts of the same ciphertext (lease-rotation correctness)")
 	flag.Parse()
 	if *work == "" {
 		fatal(errors.New("-work is required (private directory)"))
@@ -79,6 +80,13 @@ func main() {
 		fatal(err)
 	}
 	client := &http.Client{Timeout: 45 * time.Second}
+	if *rotationWait > 0 {
+		if err := runRotationCheck(*base, *work, *adam, *rotationWait, *samples); err != nil {
+			fmt.Printf("{\"result\":\"fail\",\"error\":%q}\n", err.Error())
+			os.Exit(1)
+		}
+		return
+	}
 	if *soakSeconds > 0 {
 		songs := []string{*adam}
 		if *soakSongs != "" {

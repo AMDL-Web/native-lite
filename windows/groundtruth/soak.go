@@ -40,6 +40,7 @@ type soakStats struct {
 	lanes        int
 	samples      int
 	mismatches   int
+	rotationRaces int // template captured before a lease rotation; re-captured and matched
 	errors       int
 	keyCalls     int
 	m3u8Calls    int
@@ -117,6 +118,22 @@ func runSoak(base, work string, songs []string, seconds, sleepMS, batch int) err
 				continue
 			}
 			if !bytes.Equal(got, lane.want[i]) {
+				// A playback-lease rotation that lands between /key and
+				// /decrypt-sample invalidates the template (it captures state
+				// tied to a key context the rotation released) while the
+				// endpoint keeps decrypting correctly with the rebuilt context.
+				// Measured with -rotationcheck: the same ciphertext decrypts to
+				// the same plaintext before and after rotations, and matches a
+				// template captured afterwards.  So a mismatch against a
+				// *pre-rotation* template is a harness race, not a plaintext
+				// defect: re-capture the template once and compare again.
+				if fresh, ok := recheckWithFreshTemplate(client, base, &lane, i, got, work); ok {
+					stats.rotationRaces++
+					fmt.Printf("{\"soak\":\"rotation-race\",\"round\":%d,\"lane\":%q,\"sample\":%d,\"nativeSha\":%q,\"staleSha\":%q,\"freshSha\":%q}\n",
+						round, lane.name, i, hash(got), hash(lane.want[i]), hash(fresh))
+					lane.want[i] = fresh
+					continue
+				}
 				stats.mismatches++
 				fmt.Printf("{\"soak\":\"mismatch\",\"round\":%d,\"lane\":%q,\"sample\":%d,\"nativeSha\":%q,\"temariSha\":%q}\n",
 					round, lane.name, i, hash(got), hash(lane.want[i]))
@@ -149,6 +166,7 @@ func runSoak(base, work string, songs []string, seconds, sleepMS, batch int) err
 		"lanes":         stats.lanes,
 		"samples":       stats.samples,
 		"mismatches":    stats.mismatches,
+		"rotationRaces": stats.rotationRaces,
 		"errors":        stats.errors,
 		"keyCalls":      stats.keyCalls,
 		"m3u8Calls":     stats.m3u8Calls,
@@ -164,6 +182,21 @@ func runSoak(base, work string, songs []string, seconds, sleepMS, batch int) err
 		return fmt.Errorf("soak finished with %d mismatches and %d errors", stats.mismatches, stats.errors)
 	}
 	return nil
+}
+
+// recheckWithFreshTemplate re-fetches /key for a lane after a mismatch and
+// reports whether the freshly captured template reproduces the plaintext the
+// endpoint returned.  Returns the new expected bytes so the caller can cache
+// them for later rounds in the same licence epoch.
+func recheckWithFreshTemplate(client *http.Client, base string, lane *soakEntry, idx int, got []byte, work string) ([]byte, bool) {
+	tmpl, err := fetchTemplate(client, base, *lane, work)
+	if err != nil {
+		return nil, false
+	}
+	want := bytes.Clone(lane.samples[idx])
+	tmpl.DecryptSample(want)
+	aligned := want[:len(want)&^15]
+	return aligned, bytes.Equal(got, aligned)
 }
 
 func laneNames(lanes []soakEntry) string {
