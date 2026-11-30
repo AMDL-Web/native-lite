@@ -938,6 +938,12 @@ unsigned drm_lib_key_context_epoch(void)
     return __atomic_load_n(&g_decrypt_epoch, __ATOMIC_SEQ_CST);
 }
 
+extern volatile unsigned g_lease_epoch;
+unsigned drm_lib_lease_epoch(void)
+{
+    return __atomic_load_n(&g_lease_epoch, __ATOMIC_SEQ_CST);
+}
+
 /* ── drm_lib_get_key_capture ────────────────────────────────────────────────*/
 
 extern pthread_mutex_t g_fp_call_mutex;

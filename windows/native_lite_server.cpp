@@ -50,6 +50,7 @@ typedef const char *(*last_error_fn)(void);
 typedef int (*decrypt_sample_fn)(const char *, const char *, uint8_t *, uint32_t);
 typedef int (*key_context_count_fn)(void);
 typedef unsigned (*key_context_epoch_fn)(void);
+typedef unsigned (*lease_epoch_fn)(void);
 typedef int (*recovery_active_fn)(void);
 typedef void (*schedule_recovery_fn)(int);
 typedef int (*recovery_pending_fn)(void);
@@ -80,6 +81,7 @@ static last_error_fn p_last_error;
 static decrypt_sample_fn p_decrypt_sample;
 static key_context_count_fn p_key_context_count;
 static key_context_epoch_fn p_key_context_epoch;
+static lease_epoch_fn p_lease_epoch;
 static recovery_active_fn p_recovery_active;
 static schedule_recovery_fn p_schedule_recovery;
 static recovery_pending_fn p_recovery_pending;
@@ -472,6 +474,88 @@ static void handle_m3u8(const httplib::Request &req, httplib::Response &res) {
     res.set_content(json_success(data), "application/json");
 }
 
+static unsigned current_lease_epoch() {
+    return p_lease_epoch ? p_lease_epoch() : 1u;
+}
+
+struct CachedPrefetchKey {
+    std::mutex mu;
+    bool valid = false;
+    unsigned lease_epoch = 0;
+    std::chrono::steady_clock::time_point captured_at{};
+    std::string content_key;
+    uint8_t ctx[0x8000]{};
+    uint8_t state[0x2100]{};
+    uint64_t rcx = 0, rax = 0, rdx = 0, r9 = 0, rbp = 0;
+};
+static CachedPrefetchKey g_prefetch_key_cache;
+static constexpr auto kPrefetchTemplateTTL = std::chrono::hours(6);
+
+static void add_key_template_fields(cJSON *data, const uint8_t *ctx_buf, size_t ctx_len,
+                                    const uint8_t *state_buf, size_t state_len,
+                                    uint64_t rcx, uint64_t rax, uint64_t rdx,
+                                    uint64_t r9, uint64_t rbp) {
+    std::string ctx = b64_encode(ctx_buf, ctx_len);
+    std::string state = b64_encode(state_buf, state_len);
+    cJSON_AddStringToObject(data, "ctx", ctx.c_str());
+    cJSON_AddStringToObject(data, "state", state.c_str());
+    char tmp[64];
+    snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)rcx); cJSON_AddStringToObject(data, "rcx", tmp);
+    snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)rax); cJSON_AddStringToObject(data, "rax", tmp);
+    snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)rdx); cJSON_AddStringToObject(data, "rdx", tmp);
+    snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)r9);  cJSON_AddStringToObject(data, "r9", tmp);
+    snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)rbp); cJSON_AddStringToObject(data, "rbp", tmp);
+}
+
+static void reply_key_capture(httplib::Response &res, const std::string &adamId,
+                              const std::string &uri, const char *content_key,
+                              bool has_template, const uint8_t *ctx_buf,
+                              const uint8_t *state_buf, uint64_t rcx, uint64_t rax,
+                              uint64_t rdx, uint64_t r9, uint64_t rbp) {
+    cJSON *data = cJSON_CreateObject();
+    cJSON_AddStringToObject(data, "adamId", adamId.c_str());
+    cJSON_AddStringToObject(data, "keyUri", uri.c_str());
+    cJSON_AddStringToObject(data, "contentKey", content_key);
+    if (has_template) {
+        add_key_template_fields(data, ctx_buf, 0x8000, state_buf, 0x2100,
+                                rcx, rax, rdx, r9, rbp);
+    }
+    res.set_content(json_success(data), "application/json");
+}
+
+static bool run_key_capture(httplib::Response &res, const std::string &adamId,
+                            const std::string &uri, int timeout,
+                            drm_key_capture_t *out_cap) {
+    struct KeyCallResult {
+        int rc = -1;
+        drm_key_capture_t cap{};
+    } call;
+    std::string adam_copy = adamId, uri_copy = uri;
+    GuestOutcome outcome = run_guest_recovering<KeyCallResult>(
+        "key", timeout,
+        [adam_copy, uri_copy] {
+            KeyCallResult r;
+            r.rc = p_key_capture(adam_copy.c_str(), uri_copy.c_str(), &r.cap);
+            return r;
+        },
+        &call);
+    if (outcome != GuestOutcome::Ok) {
+        res.status = 503;
+        res.set_content(json_error(503, outcome == GuestOutcome::Busy
+                                            ? "lease recovery in progress"
+                                            : "guest key capture timed out"),
+                        "application/json");
+        return false;
+    }
+    if (call.rc != 0 || !call.cap.content_key || !*call.cap.content_key) {
+        if (call.rc == 0) p_key_capture_free(&call.cap);
+        res.set_content(json_error(500, "key retrieval failed"), "application/json");
+        return false;
+    }
+    *out_cap = call.cap;
+    return true;
+}
+
 static void handle_key(const httplib::Request &req, httplib::Response &res) {
     std::string adamId = req.get_param_value("adamId");
     std::string uri = req.get_param_value("uri");
@@ -483,50 +567,48 @@ static void handle_key(const httplib::Request &req, httplib::Response &res) {
         return;
     }
 
-    struct KeyCallResult {
-        int rc = -1;
-        drm_key_capture_t cap{};
-    } call;
-    int timeout = guest_timeout_ms("NATIVE_GUEST_KEY_TIMEOUT_MS", 45000);
-    std::string adam_copy = adamId, uri_copy = uri;
-    GuestOutcome outcome = run_guest_recovering<KeyCallResult>("key", timeout, [adam_copy, uri_copy] {
-            KeyCallResult r;
-            r.rc = p_key_capture(adam_copy.c_str(), uri_copy.c_str(), &r.cap);
-            return r;
-        }, &call);
-    if (outcome != GuestOutcome::Ok) {
-        res.status = 503;
-        res.set_content(json_error(503, outcome == GuestOutcome::Busy
-                                            ? "lease recovery in progress"
-                                            : "guest key capture timed out"), "application/json");
-        return;
-    }
-    drm_key_capture_t &cap = call.cap;
-    int rc = call.rc;
-    if (rc != 0 || !cap.content_key || !*cap.content_key) {
-        if (rc == 0) p_key_capture_free(&cap);
-        res.set_content(json_error(500, "key retrieval failed"), "application/json");
+    const bool is_prefetch = (adamId == "0" && uri == kPrefetchUri);
+    const int timeout = guest_timeout_ms("NATIVE_GUEST_KEY_TIMEOUT_MS", 45000);
+    drm_key_capture_t cap{};
+
+    if (is_prefetch) {
+        std::lock_guard<std::mutex> lock(g_prefetch_key_cache.mu);
+        const auto now = std::chrono::steady_clock::now();
+        const unsigned cur_epoch = current_lease_epoch();
+        if (g_prefetch_key_cache.valid &&
+            g_prefetch_key_cache.lease_epoch == cur_epoch &&
+            (now - g_prefetch_key_cache.captured_at) < kPrefetchTemplateTTL) {
+            reply_key_capture(res, adamId, uri, g_prefetch_key_cache.content_key.c_str(),
+                              true, g_prefetch_key_cache.ctx, g_prefetch_key_cache.state,
+                              g_prefetch_key_cache.rcx, g_prefetch_key_cache.rax,
+                              g_prefetch_key_cache.rdx, g_prefetch_key_cache.r9,
+                              g_prefetch_key_cache.rbp);
+            return;
+        }
+        if (!run_key_capture(res, adamId, uri, timeout, &cap)) return;
+        if (cap.has_template) {
+            g_prefetch_key_cache.content_key = cap.content_key;
+            memcpy(g_prefetch_key_cache.ctx, cap.ctx, sizeof(g_prefetch_key_cache.ctx));
+            memcpy(g_prefetch_key_cache.state, cap.state, sizeof(g_prefetch_key_cache.state));
+            g_prefetch_key_cache.rcx = cap.rcx;
+            g_prefetch_key_cache.rax = cap.rax;
+            g_prefetch_key_cache.rdx = cap.rdx;
+            g_prefetch_key_cache.r9 = cap.r9;
+            g_prefetch_key_cache.rbp = cap.rbp;
+            g_prefetch_key_cache.lease_epoch = current_lease_epoch();
+            g_prefetch_key_cache.captured_at = std::chrono::steady_clock::now();
+            g_prefetch_key_cache.valid = true;
+        }
+        reply_key_capture(res, adamId, uri, cap.content_key, cap.has_template != 0,
+                          cap.ctx, cap.state, cap.rcx, cap.rax, cap.rdx, cap.r9, cap.rbp);
+        p_key_capture_free(&cap);
         return;
     }
 
-    cJSON *data = cJSON_CreateObject();
-    cJSON_AddStringToObject(data, "adamId", adamId.c_str());
-    cJSON_AddStringToObject(data, "keyUri", uri.c_str());
-    cJSON_AddStringToObject(data, "contentKey", cap.content_key);
-    if (cap.has_template) {
-        std::string ctx = b64_encode(cap.ctx, sizeof(cap.ctx));
-        std::string state = b64_encode(cap.state, sizeof(cap.state));
-        cJSON_AddStringToObject(data, "ctx", ctx.c_str());
-        cJSON_AddStringToObject(data, "state", state.c_str());
-        char tmp[64];
-        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)cap.rcx); cJSON_AddStringToObject(data, "rcx", tmp);
-        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)cap.rax); cJSON_AddStringToObject(data, "rax", tmp);
-        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)cap.rdx); cJSON_AddStringToObject(data, "rdx", tmp);
-        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)cap.r9);  cJSON_AddStringToObject(data, "r9", tmp);
-        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)cap.rbp); cJSON_AddStringToObject(data, "rbp", tmp);
-    }
+    if (!run_key_capture(res, adamId, uri, timeout, &cap)) return;
+    reply_key_capture(res, adamId, uri, cap.content_key, cap.has_template != 0,
+                      cap.ctx, cap.state, cap.rcx, cap.rax, cap.rdx, cap.r9, cap.rbp);
     p_key_capture_free(&cap);
-    res.set_content(json_success(data), "application/json");
 }
 
 static void handle_lyrics(const httplib::Request &req, httplib::Response &res) {
@@ -676,6 +758,7 @@ struct LoginState {
 
 static void native_state_cb(const char *state, void *) {
     fprintf(stderr, "[INFO] wrapper state: %s\n", state ? state : "");
+    fflush(stderr);
 }
 
 static void native_auth_cb(const char *type, char *out_buf, int out_size, void *userdata) {
@@ -688,6 +771,7 @@ static void native_auth_cb(const char *type, char *out_buf, int out_size, void *
         /* wrapper-manager detects this exact phrase and then writes 2fa.txt. */
         fprintf(stderr, "[!] Enter your 2FA code into %s\n", path.c_str());
         fprintf(stderr, "[!] Waiting for input...\n");
+        fflush(stderr);
         for (int i = 0; i < 90; i++) {
             std::ifstream f(path);
             if (f) {
@@ -696,6 +780,7 @@ static void native_auth_cb(const char *type, char *out_buf, int out_size, void *
                 if (!code.empty()) {
                     portable_unlink(path.c_str());
                     fprintf(stderr, "[!] Code file detected! Logging in...\n");
+                    fflush(stderr);
                     snprintf(out_buf, (size_t)out_size, "%s", code.c_str());
                     return;
                 }
@@ -703,12 +788,14 @@ static void native_auth_cb(const char *type, char *out_buf, int out_size, void *
             portable_sleep_seconds(1);
         }
         fprintf(stderr, "[!] Failed to get 2FA Code in 90s. Cancelling sign-in...\n");
+        fflush(stderr);
         return;
     }
 
     /* Non-interactive native service mode never prompts on stdin.  Leaving the
      * answer empty makes the DRM layer cancel rather than submit a bad password. */
     fprintf(stderr, "[!] 2FA code required but no code source is configured\n");
+    fflush(stderr);
 }
 
 static void usage(const char *argv0) {
@@ -798,6 +885,7 @@ int main(int argc, char **argv) {
     p_schedule_recovery = (schedule_recovery_fn)platform_dlsym(lib, "drm_lib_schedule_recovery");
     p_key_context_count = (key_context_count_fn)platform_dlsym(lib, "drm_lib_key_context_count");
     p_key_context_epoch = (key_context_epoch_fn)platform_dlsym(lib, "drm_lib_key_context_epoch");
+    p_lease_epoch = (lease_epoch_fn)platform_dlsym(lib, "drm_lib_lease_epoch");
 
     if (p_backend_init(linker.c_str(), lib64.c_str(), core.c_str()) != 0) {
         fprintf(stderr, "backend init failed\n"); return 1;
@@ -857,7 +945,9 @@ int main(int argc, char **argv) {
     if (login_mode) {
         std::ofstream apple_id_file(g_session_dir + "/APPLE_ID");
         apple_id_file << login_user << "\n";
+        apple_id_file.close();
         fprintf(stderr, "[INFO] native-lite login cached tokens\n");
+        fflush(stderr);
         _exit(0);
     }
     g_apple_id = read_trimmed(g_session_dir + "/APPLE_ID");
@@ -906,6 +996,13 @@ int main(int argc, char **argv) {
         if (!sf.empty()) cJSON_AddItemToArray(regions, cJSON_CreateString(sf.c_str()));
         cJSON_AddItemToObject(data, "regions", regions);
         cJSON_AddStringToObject(data, "name", g_apple_id.c_str());
+        cJSON *capabilities = cJSON_CreateObject();
+        cJSON_AddBoolToObject(capabilities, "key", true);
+        cJSON_AddBoolToObject(capabilities, "decryptSample", true);
+        cJSON_AddItemToObject(data, "capabilities", capabilities);
+        /* A lease refresh invalidates every key template; clients cache a
+         * template only while this epoch stays unchanged. */
+        cJSON_AddNumberToObject(data, "keyEpoch", (double)current_lease_epoch());
         res.set_content(json_success(data), "application/json");
     });
     svr.set_error_handler([](const httplib::Request &, httplib::Response &res) {

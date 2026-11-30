@@ -12,25 +12,239 @@
 #include <string>
 #include <mutex>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <winhttp.h>
+#ifndef WINHTTP_OPTION_DECOMPRESSION
+#define WINHTTP_OPTION_DECOMPRESSION 118
+#endif
+#ifndef WINHTTP_DECOMPRESSION_FLAG_ALL
+#define WINHTTP_DECOMPRESSION_FLAG_ALL 0x00000003
+#endif
+#ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+#define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
+#endif
+
+struct WinHttpState {
+    std::string url;
+    std::string user_agent;
+    std::string post_fields;
+    int post_size = -1;
+    bool is_post = false;
+    int timeout_ms = 15000;
+    CurlWriteCallback write_cb = nullptr;
+    void* write_data = nullptr;
+    std::vector<std::string> headers;
+    long status_code = 0;
+};
+
+static std::wstring utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+CurlEasy::CurlEasy() : handle(new WinHttpState()), ok(true) {}
+CurlEasy::~CurlEasy() { delete static_cast<WinHttpState*>(handle); handle = nullptr; }
+
+bool CurlEasy::setOptInt(int opt, int val) {
+    auto* st = static_cast<WinHttpState*>(handle);
+    if (!st) return false;
+    switch (opt) {
+        case CURLOPT_POST: st->is_post = (val != 0); return true;
+        case CURLOPT_TIMEOUT_MS: st->timeout_ms = val > 0 ? val : 15000; return true;
+        case CURLOPT_POSTFIELDSIZE: st->post_size = val; return true;
+        default: return true;
+    }
+}
+
+bool CurlEasy::setOptStr(int opt, const char* str) {
+    auto* st = static_cast<WinHttpState*>(handle);
+    if (!st) return false;
+    std::string v = str ? str : "";
+    switch (opt) {
+        case CURLOPT_URL: st->url = v; return true;
+        case CURLOPT_USERAGENT: st->user_agent = v; return true;
+        case CURLOPT_POSTFIELDS:
+            if (st->post_size >= 0 && str) st->post_fields.assign(str, (size_t)st->post_size);
+            else st->post_fields = v;
+            return true;
+        default: return true;
+    }
+}
+
+bool CurlEasy::setOptPtr(int opt, void* ptr) {
+    auto* st = static_cast<WinHttpState*>(handle);
+    if (!st) return false;
+    switch (opt) {
+        case CURLOPT_WRITEFUNCTION: st->write_cb = (CurlWriteCallback)ptr; return true;
+        case CURLOPT_WRITEDATA: st->write_data = ptr; return true;
+        case CURLOPT_HTTPHEADER:
+            st->headers.clear();
+            if (ptr) {
+                auto* vec = static_cast<std::vector<std::string>*>(ptr);
+                st->headers = *vec;
+            }
+            return true;
+        default: return true;
+    }
+}
+
+bool CurlEasy::perform() {
+    auto* st = static_cast<WinHttpState*>(handle);
+    if (!st || st->url.empty()) return false;
+
+    std::wstring urlW = utf8ToWide(st->url);
+    URL_COMPONENTSW uc{};
+    uc.dwStructSize = sizeof(uc);
+    uc.dwSchemeLength = (DWORD)-1;
+    uc.dwHostNameLength = (DWORD)-1;
+    uc.dwUrlPathLength = (DWORD)-1;
+    uc.dwExtraInfoLength = (DWORD)-1;
+    if (!WinHttpCrackUrl(urlW.c_str(), (DWORD)urlW.size(), 0, &uc)) {
+        LOG_WARN("winhttp crack url failed (%lu)", GetLastError());
+        return false;
+    }
+    std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
+    std::wstring path(uc.lpszUrlPath ? uc.lpszUrlPath : L"/", uc.dwUrlPathLength);
+    if (uc.lpszExtraInfo && uc.dwExtraInfoLength > 0) {
+        path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    }
+    if (path.empty()) path = L"/";
+
+    std::wstring agentW = utf8ToWide(st->user_agent.empty() ? "native-lite/1.0" : st->user_agent);
+    DWORD accessType = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+    std::wstring proxyW;
+    const char* envProxy = getenv("all_proxy");
+    if (!envProxy || !*envProxy) envProxy = getenv("ALL_PROXY");
+    if (envProxy && *envProxy) {
+        std::string ps = envProxy;
+        size_t scheme = ps.find("://");
+        if (scheme != std::string::npos) ps = ps.substr(scheme + 3);
+        while (!ps.empty() && ps.back() == '/') ps.pop_back();
+        if (!ps.empty()) {
+            accessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+            proxyW = utf8ToWide(ps);
+        }
+    }
+
+    HINTERNET hSession = WinHttpOpen(
+        agentW.c_str(),
+        accessType,
+        accessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY ? proxyW.c_str() : WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0);
+    if (!hSession) {
+        LOG_WARN("WinHttpOpen failed (%lu)", GetLastError());
+        return false;
+    }
+
+    HINTERNET hConn = WinHttpConnect(hSession, host.c_str(), uc.nPort, 0);
+    if (!hConn) {
+        LOG_WARN("WinHttpConnect failed (%lu)", GetLastError());
+        WinHttpCloseHandle(hSession);
+        return false;
+    }
+
+    const wchar_t* verb = (st->is_post || !st->post_fields.empty()) ? L"POST" : L"GET";
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hReq = WinHttpOpenRequest(hConn, verb, path.c_str(), nullptr,
+                                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!hReq) {
+        LOG_WARN("WinHttpOpenRequest failed (%lu)", GetLastError());
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSession);
+        return false;
+    }
+
+    WinHttpSetTimeouts(hReq, st->timeout_ms, st->timeout_ms, st->timeout_ms, st->timeout_ms);
+    DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+    WinHttpSetOption(hReq, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+
+    if (!st->headers.empty()) {
+        std::string joined;
+        for (const auto& h : st->headers) {
+            if (h.empty()) continue;
+            joined += h;
+            joined += "\r\n";
+        }
+        std::wstring hdrW = utf8ToWide(joined);
+        if (!hdrW.empty()) {
+            WinHttpAddRequestHeaders(hReq, hdrW.c_str(), (DWORD)hdrW.size(),
+                                     WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+        }
+    }
+
+    const void* bodyPtr = st->post_fields.empty() ? WINHTTP_NO_REQUEST_DATA : st->post_fields.data();
+    DWORD bodyLen = (DWORD)st->post_fields.size();
+    BOOL sent = WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                   (LPVOID)bodyPtr, bodyLen, bodyLen, 0);
+    if (!sent || !WinHttpReceiveResponse(hReq, nullptr)) {
+        LOG_WARN("WinHttpSendRequest/ReceiveResponse failed (%lu)", GetLastError());
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSession);
+        return false;
+    }
+
+    DWORD status = 0, statusSize = sizeof(status);
+    if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
+                            WINHTTP_NO_HEADER_INDEX)) {
+        st->status_code = (long)status;
+    }
+
+    char buf[16384];
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0) break;
+        while (avail > 0) {
+            DWORD toRead = avail < sizeof(buf) ? avail : (DWORD)sizeof(buf);
+            DWORD got = 0;
+            if (!WinHttpReadData(hReq, buf, toRead, &got) || got == 0) {
+                avail = 0;
+                break;
+            }
+            if (st->write_cb) st->write_cb(buf, 1, (size_t)got, st->write_data);
+            avail -= got;
+        }
+    }
+
+    WinHttpCloseHandle(hReq);
+    WinHttpCloseHandle(hConn);
+    WinHttpCloseHandle(hSession);
+    return true;
+}
+
+long CurlEasy::getResponseCode() {
+    auto* st = static_cast<WinHttpState*>(handle);
+    return st ? st->status_code : -1;
+}
+
+CurlSlist::~CurlSlist() {
+    delete static_cast<std::vector<std::string>*>(list);
+    list = nullptr;
+}
+
+void CurlSlist::append(const char* str) {
+    if (!list) list = new std::vector<std::string>();
+    if (str) static_cast<std::vector<std::string>*>(list)->emplace_back(str);
+}
+#else
 /* ---- dlopen-based libcurl wrapper ---- */
 static void* curl_lib = nullptr;
 static std::mutex g_curl_mutex;
 static void* getCurl() {
     std::lock_guard<std::mutex> lock(g_curl_mutex);
     if (!curl_lib) {
-#ifdef _WIN32
-        curl_lib = platform_dlopen("libcurl-4.dll");
-        if (!curl_lib) curl_lib = platform_dlopen("libcurl.dll");
-        if (!curl_lib) {
-            LOG_WARN("failed to load libcurl dll: %s", platform_dlerror());
-        }
-#else
         curl_lib = platform_dlopen("libcurl.so");
         if (!curl_lib) curl_lib = platform_dlopen("libcurl.so.4");
         if (!curl_lib) {
             LOG_WARN("failed to dlopen libcurl.so: %s", platform_dlerror());
         }
-#endif
     }
     return curl_lib;
 }
@@ -119,6 +333,7 @@ void CurlSlist::append(const char* str) {
     curl_slist_append_t sa = (curl_slist_append_t)platform_dlsym(lib, "curl_slist_append");
     if (sa) list = sa(list, str);
 }
+#endif
 
 /* ---- Write callback: append to string ---- */
 static size_t writeCallback(char* data, size_t size, size_t nmemb, void* userp) {

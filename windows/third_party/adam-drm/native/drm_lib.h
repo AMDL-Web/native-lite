@@ -102,6 +102,9 @@ int drm_lib_decrypt_sample(const char *adam_id, const char *uri,
 /* Introspection for diagnostics and tests; values are counts only. */
 int drm_lib_key_context_count(void);
 unsigned drm_lib_key_context_epoch(void);
+/* Lease refresh epoch: increments only when a new Apple playback lease is
+ * requested, unlike drm_lib_key_context_epoch() which also bumps on local LRU resets. */
+unsigned drm_lib_lease_epoch(void);
 
 /* Key-template capture for wrapper-lite /key parity.  content_key is malloc'd
  * and owned by the caller when non-NULL.  has_template is set only when the

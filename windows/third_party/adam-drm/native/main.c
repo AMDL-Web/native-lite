@@ -877,6 +877,9 @@ void *getKdContext(const char *const adam,
  */
 /* Bumped on every recovery refresh so callers can drop cached key contexts. */
 volatile unsigned g_decrypt_epoch = 0;
+/* Bumped only when a new Apple playback lease is requested (unlike
+ * g_decrypt_epoch which also bumps on local kd LRU eviction). */
+volatile unsigned g_lease_epoch = 1;
 
 /* Serialises every call into Apple's FairPlay code (key opens, sample decrypts,
  * this reset), as handle() does by serving one connection at a time. Holding it
@@ -892,6 +895,7 @@ static void refresh_decrypt_ctx_locked(void) {
 
     /* Request a new playback lease from Apple. */
     _ZN22SVPlaybackLeaseManager12requestLeaseERKb(leaseMgr, &autom);
+    __atomic_add_fetch(&g_lease_epoch, 1, __ATOMIC_SEQ_CST);
 
     struct shared_ptr none = {.obj = NULL, .ctrl_blk = NULL};
     release_decrypt_ctxs(&none);
