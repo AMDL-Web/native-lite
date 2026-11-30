@@ -24,6 +24,12 @@
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
 #endif
+#ifndef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
+#define WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL 133
+#endif
+#ifndef WINHTTP_PROTOCOL_FLAG_HTTP2
+#define WINHTTP_PROTOCOL_FLAG_HTTP2 0x1
+#endif
 
 struct WinHttpState {
     std::string url;
@@ -93,9 +99,44 @@ bool CurlEasy::setOptPtr(int opt, void* ptr) {
     }
 }
 
+static HINTERNET getSharedWinHttpSession() {
+    static std::mutex mu;
+    static HINTERNET shared = nullptr;
+    std::lock_guard<std::mutex> lk(mu);
+    if (shared) return shared;
+
+    DWORD accessType = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+    std::wstring proxyW;
+    const char* envProxy = getenv("all_proxy");
+    if (!envProxy || !*envProxy) envProxy = getenv("ALL_PROXY");
+    if (envProxy && *envProxy) {
+        std::string ps = envProxy;
+        size_t scheme = ps.find("://");
+        if (scheme != std::string::npos) ps = ps.substr(scheme + 3);
+        while (!ps.empty() && ps.back() == '/') ps.pop_back();
+        if (!ps.empty()) {
+            accessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+            proxyW = utf8ToWide(ps);
+        }
+    }
+
+    shared = WinHttpOpen(
+        L"native-lite/1.0",
+        accessType,
+        accessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY ? proxyW.c_str() : WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0);
+    if (shared) {
+        DWORD http2 = WINHTTP_PROTOCOL_FLAG_HTTP2;
+        WinHttpSetOption(shared, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http2, sizeof(http2));
+    }
+    return shared;
+}
+
 bool CurlEasy::perform() {
     auto* st = static_cast<WinHttpState*>(handle);
     if (!st || st->url.empty()) return false;
+    st->status_code = 0;
 
     std::wstring urlW = utf8ToWide(st->url);
     URL_COMPONENTSW uc{};
@@ -115,28 +156,7 @@ bool CurlEasy::perform() {
     }
     if (path.empty()) path = L"/";
 
-    std::wstring agentW = utf8ToWide(st->user_agent.empty() ? "native-lite/1.0" : st->user_agent);
-    DWORD accessType = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-    std::wstring proxyW;
-    const char* envProxy = getenv("all_proxy");
-    if (!envProxy || !*envProxy) envProxy = getenv("ALL_PROXY");
-    if (envProxy && *envProxy) {
-        std::string ps = envProxy;
-        size_t scheme = ps.find("://");
-        if (scheme != std::string::npos) ps = ps.substr(scheme + 3);
-        while (!ps.empty() && ps.back() == '/') ps.pop_back();
-        if (!ps.empty()) {
-            accessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
-            proxyW = utf8ToWide(ps);
-        }
-    }
-
-    HINTERNET hSession = WinHttpOpen(
-        agentW.c_str(),
-        accessType,
-        accessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY ? proxyW.c_str() : WINHTTP_NO_PROXY_NAME,
-        WINHTTP_NO_PROXY_BYPASS,
-        0);
+    HINTERNET hSession = getSharedWinHttpSession();
     if (!hSession) {
         LOG_WARN("WinHttpOpen failed (%lu)", GetLastError());
         return false;
@@ -145,7 +165,6 @@ bool CurlEasy::perform() {
     HINTERNET hConn = WinHttpConnect(hSession, host.c_str(), uc.nPort, 0);
     if (!hConn) {
         LOG_WARN("WinHttpConnect failed (%lu)", GetLastError());
-        WinHttpCloseHandle(hSession);
         return false;
     }
 
@@ -156,7 +175,6 @@ bool CurlEasy::perform() {
     if (!hReq) {
         LOG_WARN("WinHttpOpenRequest failed (%lu)", GetLastError());
         WinHttpCloseHandle(hConn);
-        WinHttpCloseHandle(hSession);
         return false;
     }
 
@@ -164,15 +182,20 @@ bool CurlEasy::perform() {
     DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
     WinHttpSetOption(hReq, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
 
-    if (!st->headers.empty()) {
+    {
         std::string joined;
+        if (!st->user_agent.empty()) {
+            joined += "User-Agent: ";
+            joined += st->user_agent;
+            joined += "\r\n";
+        }
         for (const auto& h : st->headers) {
             if (h.empty()) continue;
             joined += h;
             joined += "\r\n";
         }
-        std::wstring hdrW = utf8ToWide(joined);
-        if (!hdrW.empty()) {
+        if (!joined.empty()) {
+            std::wstring hdrW = utf8ToWide(joined);
             WinHttpAddRequestHeaders(hReq, hdrW.c_str(), (DWORD)hdrW.size(),
                                      WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
         }
@@ -186,7 +209,6 @@ bool CurlEasy::perform() {
         LOG_WARN("WinHttpSendRequest/ReceiveResponse failed (%lu)", GetLastError());
         WinHttpCloseHandle(hReq);
         WinHttpCloseHandle(hConn);
-        WinHttpCloseHandle(hSession);
         return false;
     }
 
@@ -215,7 +237,6 @@ bool CurlEasy::perform() {
 
     WinHttpCloseHandle(hReq);
     WinHttpCloseHandle(hConn);
-    WinHttpCloseHandle(hSession);
     return true;
 }
 
