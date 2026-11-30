@@ -244,3 +244,33 @@ Result of `--license-probe` with the real adamId/URI is recorded below in the co
 ```
 
 Thus M2 is fully evidenced for session/FairPlay context creation. This does not yet prove `/key` template capture or sample decryption.
+
+## Direct per-sample decrypt experiment and final macOS assessment (2026-11-30)
+
+Implemented a temporary socketpair harness for upstream `wrapper-main --decrypt-fd`. Protocol confirmed from `handle` disassembly and InkCitrus Go code:
+
+1. one-byte adamId length + adamId bytes, one-byte key URI length + URI bytes;
+2. repeated little-endian uint32 sample length + ciphertext;
+3. helper writes the same number of bytes back;
+4. zero length closes the active key context.
+
+The correct CN playlist key variants for test track `1720704575` are:
+
+- AAC variants: `skd://itunes.apple.com/p1494587641/c22`
+- ALAC variant: `skd://itunes.apple.com/p1494587641/c23`
+- prefetch key: `skd://itunes.apple.com/P000000000/s1/e1`
+
+Two direct-decrypt runs reached the native decrypt loop and returned 9354 bytes for the Temari golden ciphertext, proving that socket transport, license-context creation, and the `NfcRKVnxuKZy04KWbdFu71Ou` call path can execute. Neither output matched `amcore-go/fairplay/testdata/track_1720704575_s1.pt` (`diffBytes` about 9300/9354). This is **not yet evidence of correct decryption**; likely causes to investigate are wrong golden-vector key association, per-license key material, or a misunderstanding of sample framing/cipher mode. A third run with the prefetch key crashed in `session_lease` (SIGSEGV in `libmediaplatform.so`) before reaching decryption, showing that the current experimental loader/session flow is not yet stable enough for M6.
+
+## Route A static blocker evidence
+
+Rosetta 2 is absent/unusable on this machine (`Bad CPU type in executable`; `/Library/Apple/usr/share/rosetta` missing), so no x86_64 execution experiment was possible. Static inspection also shows a second independent blocker: Android bionic x86_64 `libc.so` contains about 230 `syscall` instruction sites plus many calls through `syscall@plt`; `libCoreLSKD.so` itself has at least one direct syscall. Rosetta translates Linux `syscall` as a Linux syscall, not a macOS syscall, so even perfect ELF loading is insufficient. A production x86_64 macOS loader would need instruction patching plus Mach-exception translation comparable to the arm64 `svc #0` bridge, while preserving exact x86 register semantics. This is possible in principle but substantially harder than InkCitrus's arm64 route and remains unproven here.
+
+## Milestone conclusion
+
+- M1: achieved (full Apple arm64 library set loads; trivial functions callable).
+- M2: achieved (converted cached session resumes; real FairPlay license contexts created).
+- M3: not achieved. `/key` x86-compatible template capture is blocked by architecture-dependent stack-state layout; direct native per-sample decrypt executed but did not validate against the golden plaintext.
+- M4-M6: not reached. Stability already shows intermittent SIGSEGV in account/token/lease paths under repeated probes.
+
+Recommended product direction: prioritize arm64 native route for macOS because M1/M2 are real, but do not promise unchanged `/key` template semantics without a new arm64-specific reverse-engineering effort. A pragmatic productization path is to add a native per-sample decrypt backend behind wrapperhost, while keeping wrapper-lite/x86 template mode for existing consumers. If exact consumer API parity is mandatory, Rosetta/x86 remains theoretically attractive because it preserves the known template format, but it is unproven and needs both Rosetta availability and a Linux-syscall translation layer.
