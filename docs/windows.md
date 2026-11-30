@@ -323,3 +323,113 @@ Run it with `runtime/auth-fake-sdk-tests.exe` (exit 0 = pass). No real account i
 touched: the manager-facing `native-lite-server.exe --login user:pass
 [--code-from-file]` path is unchanged and still the only way to do a real
 sign-in, which this phase did not exercise.
+
+## Phase 2 — goal 4: 30-minute soak (M6)
+
+`windows/groundtruth -soak` is the driver: it prepares nine warm key lanes —
+two songs (`1720704575`, `535824738`) × ALAC and AAC variants × two media
+segments each (segment 1 and a mid-playlist segment, i.e. seeks) — plus the
+shared prefetch lane, and then cycles at a light rate: one `/m3u8`, one `/key`
+and three `/decrypt-sample` per round. Every decrypted sample is compared
+byte-for-byte against pure-Go Temari with the template `/key` returned *in that
+round*, so a rotated license cannot make the soak vacuous.
+
+Run (1900 s target, 1500 ms between rounds):
+
+```sh
+powershell -File nl-soak.ps1 -Port 12345 -Seconds 1900 \
+  -Songs '1720704575,535824738' -Tag m6 -SleepMs 1500
+```
+
+Result:
+
+```json
+{"soak":"prepared","lanes":9,"laneNames":"1720-alac-s1,1720-alac-s7,1720-aac-s1,
+ 1720-aac-s7,prefetch,5358-alac-s1,5358-alac-s9,5358-aac-s1,5358-aac-s9"}
+{"soak":"summary","iterations":553,"lanes":9,"samples":1659,"mismatches":0,
+ "errors":0,"keyCalls":553,"m3u8Calls":553,"lyricsCalls":97,"webCalls":97,
+ "catalogMisses":26,"wallSeconds":1910,"maxRequestMs":1717}
+SOAK rc=0 wallSeconds=1910.7 alive=True
+RSS startKb=252532 endKb=269728 peakKb=348040 threads=17
+CPU seconds=139.67 percentOfWall=7.31
+[threads] guest total=7680 live=6 peak=9
+```
+
+So: **31 min 50 s, 553 rounds, 1659 verified samples, 0 plaintext mismatches, 0
+request errors, 0 crashes** (the process was still serving at the end and was
+stopped deliberately). Slowest request 1.72 s. Guest thread creation stayed
+bounded for the whole run: 6 live / 9 peak while 7680 were created in total.
+
+`catalogMisses=26` are Apple-side 404s for the second song's syllable lyrics and
+for its web playback ("item no longer available"): the track is licensed for
+playback but not offered for those web endpoints. They are counted separately
+from errors on purpose.
+
+### Compared with the macOS numbers (docs/macos.md phase 3)
+
+| | macOS arm64 (45 min) | Windows x64 (32 min) |
+| --- | --- | --- |
+| startup | 2.69 s | 7.16 s |
+| RSS | 85 MB (peak 85.5 MB) | 252 → 270 MB, peak 348 MB |
+| CPU | 20.6 s, 0.76 % of wall | 139.7 s, 7.31 % of wall |
+| work | 2651 iterations, 21208 samples | 553 iterations, 1659 samples |
+| mismatches / crashes | 0 / 0 | 0 / 0 |
+
+Windows is heavier on every axis, for reasons visible in the design rather than
+in a leak: a startup that loads ~20 PE-hosted Android images and installs 51 575
+TLS stubs, a bionic heap plus libcurl/libicu/libLLVM images resident (~237 MB
+before any request), and a per-round cost that includes a `/key` license capture
+and an `/m3u8` lease call (`maxRequestMs=1717`). RSS did creep 17 MB over 32 min
+while handles grew to ~15 k; worth watching on a multi-day run, but it is not
+unbounded over this window (the earlier 200-second runs ended at 260 MB, this one
+at 270 MB).
+
+## Phase 2 — goal 5: self-contained package
+
+`windows/scripts/package-windows-amd64.sh` assembles a folder from the build and
+runtime trees:
+
+```
+native-lite-server.exe          the supervised process
+native-helper.exe               diagnostics/resume helper
+key-capture-harness.exe m3u8-url-harness.exe decrypt-sample-harness.exe
+auth-fake-sdk-tests.exe         research/test executables
+libdrm_client.dll libhybris-core.dll
+hybris-linker/q.so
+libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll
+rootfs/system/lib64/*.so        99 Android libraries (runtime inputs)
+notices/                        10 third-party licence/notice files + Dobby pin
+SHA256SUMS VERSION.txt README.md
+```
+
+It fails instead of producing a partial package when a build output, a MinGW
+runtime DLL, the Android library set, or the notices are missing. 125 files,
+142.5 MB.
+
+Verified on a "clean profile" path with spaces and no toolchain on `PATH`:
+
+```powershell
+$env:PATH = 'C:\Windows\system32;C:\Windows;C:\Windows\system32\Wbem'   # no MSYS2
+# working directory C:\Windows, session outside the package
+C:\Users\LYJW\nl-clean-test\payload v1\native-lite-server.exe --serve <session-dir> 12355
+```
+
+```text
+ready=True exited=False
+status code=0 regions=cn
+token code=0 tokenLen=244
+m3u8 code=0 urlLen=129
+rssKb=236392 threads=20
+```
+
+The supervisor contract is `native-lite-server.exe --serve <session-dir>
+<loopback-port>`: the runtime directory defaults to the executable's own folder,
+so no `--runtime-dir` is needed from a package checkout. `README.md` in the
+package documents the environment knobs, the endpoint list, the exit-code 124
+watchdog convention and the readiness rule (`GET /status`, not process start).
+
+An earlier package test reported `m3u8 code=404`; that run happened while the
+soak was also serving the same account, and Apple answered the second session
+with a credential re-prompt. Re-running against an idle account gives the clean
+numbers above — a reminder that account contention, not the package, is the
+first thing to suspect.

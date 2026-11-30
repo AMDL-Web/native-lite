@@ -67,6 +67,10 @@ func main() {
 	doWeb := flag.Bool("web", true, "verify /lyrics and /webplayback")
 	order := flag.String("order", "key-first", "key-first|native-first: which license acquisition happens first")
 	dumpCT := flag.String("dumpct", "", "write the first encrypted sample of each lane here (ciphertext only, for the decrypt harness)")
+	soakSeconds := flag.Int("soak", 0, "run the M6 soak for this many seconds instead of the one-pass check")
+	soakSongs := flag.String("soaksongs", "", "comma-separated adam IDs for the soak (default: -adam)")
+	soakSleepMS := flag.Int("soaksleep", 1500, "milliseconds between soak rounds")
+	soakBatch := flag.Int("soakbatch", 3, "samples decrypted per soak round")
 	flag.Parse()
 	if *work == "" {
 		fatal(errors.New("-work is required (private directory)"))
@@ -75,6 +79,17 @@ func main() {
 		fatal(err)
 	}
 	client := &http.Client{Timeout: 45 * time.Second}
+	if *soakSeconds > 0 {
+		songs := []string{*adam}
+		if *soakSongs != "" {
+			songs = strings.Split(*soakSongs, ",")
+		}
+		if err := runSoak(*base, *work, songs, *soakSeconds, *soakSleepMS, *soakBatch); err != nil {
+			fmt.Printf("{\"result\":\"fail\",\"error\":%q}\n", err.Error())
+			os.Exit(1)
+		}
+		return
+	}
 	ok := true
 
 	status := checkStatus(client, *base)
