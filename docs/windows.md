@@ -433,3 +433,45 @@ soak was also serving the same account, and Apple answered the second session
 with a credential re-prompt. Re-running against an idle account gives the clean
 numbers above — a reminder that account contention, not the package, is the
 first thing to suspect.
+
+## Phase 2 — milestone status and remaining risks
+
+| milestone | state | evidence |
+| --- | --- | --- |
+| M1 load + init Android libs in a native PE | done | 21 guest images load, `/status` answers |
+| M2 resume copied session to RUNNING | done | `[INFO] wrapper state: RUNNING`, region `cn` |
+| M3 real x86 `/key` template | done | 161/161 ALAC samples verified with Go Temari (`f5def69`) |
+| M4 wrapper-lite HTTP parity | done | `/status` `/token` `/m3u8` `/lyrics` `/webplayback` `/key` `/license` `/decrypt-sample`; decrypt byte-exact on both lanes, license verified end to end |
+| M5 login + 2FA | design/test hook done | `auth-fake-sdk-tests.exe` (6 scenarios + code-file path); a real sign-in was not attempted, by design |
+| M6 soak | done | 32 min, 553 rounds, 1659 samples, 0 mismatches, 0 crashes |
+| packaging | done | self-contained folder verified from a clean profile path |
+
+Risks worth carrying forward:
+
+- **RSS creep.** ~17 MB over 32 minutes with handles at ~15 k. Not a crash and not
+  obviously unbounded, but a multi-day run needs a supervisor RSS ceiling and a
+  restart policy. The biggest single contributor is the resident guest image set
+  (~237 MB before the first request), not the key cache (2–3 contexts live).
+- **Prefetch lane ownership.** adamId 0 is intentionally not cached by the LRU;
+  it lives in Apple's global prefetch owner, which every `/key` capture resets.
+  Any future caching of that lane must respect that reset or it will decrypt
+  through a context nobody owns.
+- **`/key` performs a license round trip per call.** `maxRequestMs=1717` in the
+  soak. A client that re-captures templates for every track pays that cost;
+  cache templates on the client side (as amcore-go does) rather than tightening
+  the watchdog.
+- **Account contention.** One live session per account. A second process on the
+  same session makes Apple answer with a credential re-prompt and `/m3u8` 404s
+  (seen once here, on a package test that overlapped the soak).
+- **Guest runtime teardown.** There is still no clean shutdown: the process
+  either exits 124 after a timeout or is killed by the supervisor. That is the
+  documented contract, not an oversight.
+- `mp4ff` for `windows/groundtruth` must be pinned to a version in the host's
+  module cache when the host is offline (`go mod edit -replace
+  github.com/Eyevinn/mp4ff=github.com/Eyevinn/mp4ff@v0.61.0` worked on z16 with
+  Go 1.26.5 from the module cache).
+
+Test-area hygiene after this phase: the copied session directory, the probe
+directory (key templates, status/token bodies, ciphertext/plaintext samples) and
+the package test copy were moved to the Windows Recycle Bin; no server process is
+left running on z16; WSL-side build scratch was removed.
