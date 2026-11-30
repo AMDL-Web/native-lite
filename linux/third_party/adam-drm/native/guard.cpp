@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <csignal>
+#include <ctime>
 #include <exception>
 #include <pthread.h>
 
@@ -152,6 +153,20 @@ extern "C" int aml_recover_refresh_guarded(void)
 extern pthread_mutex_t g_fp_call_mutex;
 extern "C" void drm_lib_schedule_recovery(int code);
 
+/* A stale key context is the only condition that needs a lease refresh, but the
+ * guard cannot read the SVError message (bionic prints it itself).  Throttle the
+ * request instead, so a client that repeats a bad key URI cannot turn into a
+ * stream of lease reacquisitions against Apple. */
+static void schedule_recovery_throttled()
+{
+    static time_t last_request = 0;
+    time_t now = time(nullptr);
+    if (last_request != 0 && now - last_request < 30)
+        return;
+    last_request = now;
+    drm_lib_schedule_recovery(-1);
+}
+
 static void unlock_after_recovery()
 {
     /* drm_lib takes g_fp_call_mutex before any Apple call, and only the thread
@@ -179,7 +194,7 @@ extern "C" int aml_decrypt_sample_guarded(const char *adam, const char *uri,
         fprintf(stderr, "[guard] decrypt: SVError escaped (stale key context), scheduling "
                         "lease recovery\n");
         fflush(stderr);
-        drm_lib_schedule_recovery(-1);
+        schedule_recovery_throttled();
         sigaction(SIGABRT, &old_sa, nullptr);
         return -1;
     }
@@ -219,7 +234,7 @@ extern "C" char *aml_get_m3u8_guarded(unsigned long adam_id)
         fprintf(stderr, "[guard] m3u8: SVError escaped (stale lease context), scheduling "
                         "lease recovery\n");
         fflush(stderr);
-        drm_lib_schedule_recovery(-1);
+        schedule_recovery_throttled();
         sigaction(SIGABRT, &old_sa, nullptr);
         return nullptr;
     }
@@ -257,7 +272,7 @@ extern "C" int aml_key_capture_guarded(const char *adam, const char *uri,
         fprintf(stderr, "[guard] key capture: SVError escaped (stale key context), scheduling "
                         "lease recovery\n");
         fflush(stderr);
-        drm_lib_schedule_recovery(-1);
+        schedule_recovery_throttled();
         sigaction(SIGABRT, &old_sa, nullptr);
         return -1;
     }

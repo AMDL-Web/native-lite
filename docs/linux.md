@@ -644,8 +644,32 @@ three errors in that run were the triggering `/key` (500) and the two concurrent
 `/decrypt-sample` calls (503) before the retry existed; the harness reports
 `result: fail` for those three, not for any plaintext.
 
-Final verification run (same rate, 23 min, with the retry in place): appended
-below.
+Final verification run (same rate, 23.2 min, 188 rounds, retry in place):
+
+```text
+{"catalogMisses":74,"errors":0,"iterations":188,"keyCalls":188,"lanes":5,
+ "lyricsCalls":0,"m3u8Calls":188,"maxRequestMs":1665,"mismatches":0,
+ "samples":376,"soak":"summary","wallSeconds":1392,"webCalls":0}
+```
+
+376/376 samples byte-exact, 0 request errors, worst request 1.7 s, server RSS
+63 → 75 MB. That run did not happen to cross a lease rotation, so the retry path
+was exercised separately with a deliberately invalid key URI, which makes the
+guest throw the same `SVError` on demand:
+
+```text
+[guard] SIGABRT in Android library; recovering via siglongjmp
+[guard] key capture: SVError escaped (stale key context), scheduling lease recovery
+[recovery] RECOVERY_SCHEDULED attempt=1 backoff=1s
+[INFO] guest call key skipped: lease recovery in progress
+[recovery] STATE=Refreshing — calling refresh_decrypt_ctx()
+[recovery] STATE=Running — REFRESH_SUCCESS, decrypt context ready
+[INFO] guest call key retried after lease recovery
+```
+
+Recovery requests are throttled to one per 30 s, so a client repeating a bad key
+URI cannot turn into a stream of lease reacquisitions; `/key` for a real lane
+answered normally right after that probe.
 
 - The guest's own log is available through `queue_trace_harness`'s hooks; treat
   its output as secret (device GUIDs, ADI material, tokens).

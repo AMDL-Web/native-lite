@@ -144,21 +144,26 @@ static bool guest_call_bounded(const char *what, Fn fn, int timeout_ms = -1)
 }
 
 /* A rotated playback lease invalidates every content key context, and the guest
- * reports that by throwing; the guard turns it into a failure and schedules a
- * lease recovery.  Waiting for that recovery and running the call once more makes
- * the rotation invisible to the client instead of a one-off 500/503 (measured
- * once per lease period in the M6 soak). */
+ * reports that by throwing; the guard turns it into a failure return and schedules
+ * a lease recovery.  Waiting for that recovery and running the call once more makes
+ * the rotation invisible to the client instead of a one-off 500/503 (measured once
+ * per lease period in the M6 soak).  The predicate returns whether the guest call
+ * itself succeeded, so a completed-but-failed call is retried too. */
 template <typename Fn>
-static bool guest_call_retrying_recovery(const char *what, Fn fn, int timeout_ms = -1)
+static bool guest_call_with_recovery_retry(const char *what, Fn fn, int timeout_ms = -1)
 {
-    if (guest_call_bounded(what, fn, timeout_ms)) return true;
+    bool ok = false;
+    bool ran = guest_call_bounded(what, [&]() { ok = fn(); }, timeout_ms);
+    if (ran && ok) return true;
     if (!p_recovery_active || !p_recovery_active()) return false;
     int wait_ms = getenv("NATIVE_RECOVERY_WAIT_MS") ? atoi(getenv("NATIVE_RECOVERY_WAIT_MS")) : 20000;
     long long deadline = monotonic_ms() + wait_ms;
     while (p_recovery_active() && monotonic_ms() < deadline) usleep(50000);
     if (p_recovery_active()) return false;
     fprintf(stderr, "[INFO] guest call %s retried after lease recovery\n", what);
-    return guest_call_bounded(what, fn, timeout_ms);
+    ok = false;
+    ran = guest_call_bounded(what, [&]() { ok = fn(); }, timeout_ms);
+    return ran && ok;
 }
 
 #include "storefront_ids.inc"
@@ -324,7 +329,11 @@ static void handle_m3u8(const httplib::Request &req, httplib::Response &res) {
     unsigned long adam = strtoul(adamId.c_str(), &end, 10);
     if (!end || *end) { res.set_content(json_error(400, "invalid adamId"), "application/json"); return; }
     auto m3u8_out = std::make_shared<char *>(nullptr);
-    if (!guest_call_retrying_recovery("m3u8", [adam, m3u8_out]() { *m3u8_out = p_get_m3u8(adam); })) {
+    bool m3u8_ok = guest_call_with_recovery_retry("m3u8", [adam, m3u8_out]() {
+        *m3u8_out = p_get_m3u8(adam);
+        return *m3u8_out && **m3u8_out;
+    });
+    if (!m3u8_ok && g_guest_stuck.load()) {
         res.status = 504;
         res.set_content(json_error(504, "guest backend unavailable (call timed out)"), "application/json");
         return;
@@ -356,9 +365,11 @@ static void handle_key(const httplib::Request &req, httplib::Response &res) {
     auto cap_holder = std::make_shared<drm_key_capture_t>();
     drm_key_capture_t &cap = *cap_holder;
     auto capture_rc = std::make_shared<int>(-1);
-    if (!guest_call_retrying_recovery("key", [adamId, uri, cap_holder, capture_rc]() {
-            *capture_rc = p_key_capture(adamId.c_str(), uri.c_str(), cap_holder.get());
-        })) {
+    bool key_ok = guest_call_with_recovery_retry("key", [adamId, uri, cap_holder, capture_rc]() {
+        *capture_rc = p_key_capture(adamId.c_str(), uri.c_str(), cap_holder.get());
+        return *capture_rc == 0 && cap_holder->content_key && *cap_holder->content_key;
+    });
+    if (!key_ok && g_guest_stuck.load()) {
         res.status = 504;
         res.set_content(json_error(504, "guest backend unavailable (call timed out)"), "application/json");
         return;
@@ -486,9 +497,11 @@ static void handle_decrypt_sample(const httplib::Request &req, httplib::Response
         return;
     }
     int rc = -1;
-    if (!guest_call_retrying_recovery("decrypt-sample", [&]() {
-            rc = p_decrypt_sample(adamId.c_str(), uri.c_str(), sample.data(), (uint32_t)aligned);
-        })) {
+    bool decrypt_ok = guest_call_with_recovery_retry("decrypt-sample", [&]() {
+        rc = p_decrypt_sample(adamId.c_str(), uri.c_str(), sample.data(), (uint32_t)aligned);
+        return rc == 0;
+    });
+    if (!decrypt_ok && g_guest_stuck.load()) {
         res.status = 503;
         res.set_content(json_error(503, "guest decrypt timed out"), "application/json");
         return;
