@@ -867,3 +867,31 @@ the second block on, even though the register file and the frame image at each b
 boundary match the capture exactly. Until that is understood, `/status` reports
 `capabilities.key: false` and clients use `/decrypt-sample`; `MACOS_KEY_ARM64=1`
 turns the arm64 `/key` back on for experiments.
+
+## arm64 `/key` loop fixed: wrong frame + a racy capture-site read (2026-12-01)
+
+The 46-block divergence was two independent bugs, both now fixed:
+
+1. **The template frame was block 1's, not block 0's.** `CAPTURE_TRACE_MEMORY`
+   dumps `<prefix>.<k>.frame` at the tracer's k-th revisit of the capture site, so
+   `<prefix>.0.frame` is block 1's frame. `gen.py` used it as the starting frame.
+   The capture's own `hit0.stack` is block 0's frame at the capture site — the
+   capture-site `ldrb` between it and the trace's first entry does not write the
+   frame — so it is the correct start. With it, block 0 decrypts byte-exactly and
+   the post-block frame matches the runtime dump word for word (0 diffs, all 4417
+   register snapshots agree).
+
+2. **The capture-site `ldrb` emulation raced.** `ldrb w9,[x13,x9]` reads
+   `ctx[0x2fb1]` (x9 = frame[0x2030] = 0xd1, x13 = ctxBase+0x2ee0). The captured
+   table holds 0x1f there and all 5663 *native* ldrb reads across the 46 blocks
+   agree with the captured table, but the tracer's emulated read recorded 0x9b — a
+   concurrent guest thread rewrote that byte between the table dump and the
+   emulation. `readCaptureByte` now reads from the captured table, so the trace and
+   the native (unhooked) read agree.
+
+`/status` now reports `capabilities.key: true` by default (`MACOS_KEY_ARM64=0`
+turns it off), `/decrypt-sample` stays as the fallback. The lifted chain decrypts
+at ~84 MB/s single-core (was ~15 MB/s) after dropping the load/store bounds
+checks via `unsafe` (alignment matches the original ldrb/ldrh/ldr/strb/strh/str
+encodings). The long-sample `/decrypt-sample` ground-truth run is still pending a
+free account window (the app holds the single-account lock).
