@@ -94,8 +94,13 @@ With that, two things are proven and one is left:
 * the lifted block reproduces **every register at every one of its 4417 instructions**
   (`LIFT_SNAP=1` plus a harness that compares each checkpoint against the trace) —
   with every optimization switched off as well as on;
-* the frame after a block matches the runtime's own dump in all but **four bytes**,
-  at offsets `0x2610`, `0x2628`, `0x2630`, `0x2638`, one byte wrong in each.
+* the frame after a block matches the runtime's own dump in all but **28 words**
+  with every mask kept and every optimization off, so the discrepancy is in the base
+  lift, not in the optimizations. (An earlier count of four came from comparing
+  against a template whose registers were one instruction out of step with its frame:
+  the generator used to drop masks at emission time, which is unsound — it changes a
+  register's high bits without knowing where the value flows — so masks are now
+  emitted unconditionally and only the fixpoint pass removes them.)
 
 So the remaining error is not arithmetic and not the loop: it is those four stores.
 The next step is a mechanical diff of the store sequence — address, width and value

@@ -141,9 +141,14 @@ def noteAssignment(s):
         known32[r] = value <= 0xffffffff
         return
     knownConst[r] = None
-    known32[r] = mnemonic in NATURALLY_32 and ('& 0xffffffff' in rhs or 'load' in rhs or True)
-    # A w-form op whose operands are all 32-bit is still 32-bit only for the ops
-    # listed above; everything else keeps its mask and is treated as wide.
+    # Whether the register is now clean above bit 31 decides whether a later 32-bit
+    # operation needs its own mask, so it is derived from the expression that was
+    # actually emitted — never from the mnemonic alone, which would mark a move of a
+    # dirty value as clean.
+    if rhs.strip().endswith('& 0xffffffff'):
+        known32[r] = True
+    else:
+        known32[r] = exprIs32(rhs, True)
 
 def exprIs32(text, w32=False):
     """Whether an emitted right-hand side provably fits in 32 bits."""
@@ -247,22 +252,11 @@ def deadCode(statements):
     return [st for st, k in zip(statements, keep) if k]
 
 def emit(s):
-    comment = ''
-    body = s
-    if ' //' in body:
-        body, comment = body.split(' //', 1)
-        comment = ' //' + comment
-    if ' = ' in body:
-        head, tail = body.split(' = ', 1)
-        tail = tail.strip()
-        mnemonic = comment.strip().split()[0] if comment.strip() else ''
-        w32 = False
-        if mnemonic:
-            operands = comment.strip().split(None, 1)
-            if len(operands) > 1:
-                w32 = operands[1].lstrip().startswith('w')
-        if tail.endswith('& 0xffffffff') and exprIs32(tail, w32) and not os.environ.get('LIFT_ALL_MASKS'):
-            s = head + ' = ' + tail[:tail.rfind('& 0xffffffff')].strip() + comment
+    """Append one statement, folding constants through known-constant registers.
+
+    Masks are always emitted here: dropping one changes a register's high bits, and
+    only prune_masks knows enough about the uses to do that safely.
+    """
     if not os.environ.get('LIFT_NO_FOLD'):
         s = foldConstants(s)
     lines.append('    ' + s)
@@ -279,10 +273,9 @@ for idx, step in enumerate(trace):
         r = reg_num(name)
         return ('x%d' % r) if r < 31 else None
     def widen(expr, name):
+        # Always mask a w-form result here: prune_masks removes the ones no use can
+        # observe, and doing it anywhere else loses the information that decides it.
         if not is32(name):
-            return expr
-        r = reg_num(name)
-        if r < 31 and known32[r]:
             return expr
         return '(%s) & 0xffffffff' % expr
 
