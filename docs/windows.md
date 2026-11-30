@@ -475,3 +475,365 @@ Test-area hygiene after this phase: the copied session directory, the probe
 directory (key templates, status/token bodies, ciphertext/plaintext samples) and
 the package test copy were moved to the Windows Recycle Bin; no server process is
 left running on z16; WSL-side build scratch was removed.
+
+## Phase 3 — 2026-11-30 (lease rotation: the failure Windows never hit)
+
+Phase 2 ended with a clean 32-minute soak and one open question: the run never
+crossed a playback-lease rotation, and the phase-5 Linux work
+(`docs/linux.md`, `a3366e2`..`274dc2b`) had just shown what a rotation does to a
+native backend — every content-key context goes stale, the guest reports it by
+throwing `SVError: Invalid CKC error`, and without a recovery point the process
+dies about eleven minutes into a stream.  This phase reproduced that on Windows
+and ported the fix.
+
+### 1. The session directory: same argument, a worse accident
+
+Linux's root cause was one argument: a *relative* `base_dir`.  The Linux worker
+found `AccountStore::init()` refusing `/session` and the lease then blocking
+forever.  Windows passes the directory through `drm_posix_path()`
+(`third_party/adam-drm/native/main.c`), which turns `C:\a\b` into `/C:/a/b` and
+relies on the libhybris path shim to strip that one slash again
+(`_winpath()` in `windows_hook_table.c`).  A relative path survives that
+function unchanged — `session` becomes `/session` — and the shim only strips the
+slash when a drive letter follows it, so the guest's own file calls then hit a
+*drive-rooted* path.
+
+Measured, rather than assumed (`probe6.c`, a two-line MSVCRT probe on z16):
+
+```text
+_mkdir("/session-rel2-Probe")                               -> 0     (created C:\session-rel2-Probe)
+_mkdir("/C:/Users/LYJW/native-lite-test/session-rel2-Probe") -> -1 EINVAL (needs _winpath to strip the slash)
+```
+
+So where Linux failed loudly with `Permission denied` and then blocked, Windows
+would have **silently created the account store outside the account directory**,
+in `C:\<name>\mpl_db`: wrong place, shared between accounts that use the same
+relative name, and outside the 0700-equivalent per-account directory the wrapper
+promises.  It never happened in practice only because every launcher so far
+passed an absolute path (the package test and `nl-*.ps1` scripts all do).
+
+Fix (`addfc90`):
+
+- `drm_lib_init()` resolves `cfg->base_dir` to an absolute Windows path
+  (`base_dir_absolute()` → `_fullpath`), so every entry point — server,
+  harnesses, future consumers — hands the guest a path the shim can translate;
+- the server resolves `--base-dir` the same way and refuses a directory it
+  cannot write, instead of starting into a session with no account store;
+- `/status`-adjacent log lines now print the resolved `base_dir`, so a
+  misconfigured launcher is visible in the first ten lines of the log.
+
+Verified with a deliberately relative `--base-dir session-rel2` (working
+directory = the test root, session copied without `mpl_db`):
+
+```text
+[INFO] native-lite ready region=cn (base_dir=C:\Users\LYJW\native-lite-test\session-rel2)
+```
+
+and the guest then created the whole account store inside it — `accounts`,
+`cookies`, `httpcache`, `kvs` sqlite databases plus their WAL files; the 865 KB
+`httpcache.sqlitedb-wal` is the URL bag cache whose absence caused the Linux
+self-deadlock.  `/m3u8` and `/key` answered 200 afterwards.
+
+### 2. A stale key context must not kill the process
+
+Phase 2's Windows half of `guard.cpp` was a plain try/catch: it caught host C++
+exceptions, which is not what the guest throws.  A guest `SVError` reaches
+bionic's libc++ terminate handler, which prints its message and calls
+`abort()`; there was no recovery point, so that abort ended the process.
+
+Which mechanism can catch it is not obvious on this port, because the guest
+frames have **no Windows unwind information** (libhybris maps the Android ELF
+images itself, so there is no PE pdata for them).  `native/x64/abort_recovery_tests.cpp`
+decides it with an RWX page standing in for a guest frame — a frame with no
+unwind info of its own:
+
+| mechanism | first abort | second abort | why |
+| --- | --- | --- | --- |
+| MSVCRT `setjmp`/`longjmp` from a `SIGABRT` handler | dies (0xC00000FF) | — | x64 `longjmp` unwinds with `RtlUnwindEx`; it cannot cross a frame without pdata |
+| CRT signal handler + `__builtin_longjmp` | recovers | dies (0xC0000409) | the CRT marks a signal "being handled" until its handler *returns*; a second `abort()` skips the handler and takes the fastfail path |
+| **hook-table abort hook + `__builtin_longjmp`** (chosen) | recovers | recovers (measured 3×, main + worker thread) | `__builtin_setjmp` saves rbp/rsp/rip and jumps; the hook is stateless |
+
+The chosen mechanism (`b244e88`):
+
+- `windows_hook_table.c` maps the guest's `abort()` to the host and now exposes
+  `hybris_set_guest_abort_hook()`; guard.cpp installs one handler per process.
+  GCC treats `__builtin_setjmp` as returns-twice, so live values are spilled
+  around the jump; it does **not** save XMM6-15 (callee-saved in the Windows
+  ABI, caller-saved in the SysV ABI the guest follows) — but guest calls can
+  clobber those on the normal return path too, so this is a pre-existing
+  property of the port, not something the recovery point introduces;
+- a thread with no armed recovery point still dies (the hook falls through to
+  `abort()`), and the supervisor restart stays the documented fallback;
+- the jump skips `drm_lib`'s FairPlay call unlock, so the mutex records its
+  owner (`InterlockedExchange` of the thread id) and
+  `fp_call_release_after_abort()` releases it only when this thread really
+  holds it — winpthread's `pthread_mutex_unlock` does not check ownership, so
+  unlocking blind could release another thread's lock;
+- the mutex is now taken with a deadline (`NATIVE_FP_LOCK_TIMEOUT_MS`, default
+  15 s): an abandoned guest call costs one failed request instead of parking all
+  eight HTTP workers — the Linux symptom that reached clients as
+  `ECONNREFUSED`;
+- the recovery worker's own `refresh_decrypt_ctx()` is guarded too (its lease
+  request calls Apple code), and recovery requests are throttled to one per
+  30 s so a client repeating a bad key URI cannot become a stream of lease
+  reacquisitions.
+
+Triggered on demand with a deliberately unlicensed key URI
+(`skd://itunes.apple.com/p9999999999/c0`) against the real runtime:
+
+```text
+[guest-libc] abort message: terminating with uncaught exception of type SVError: Invalid CKC error.
+[guard] guest abort() intercepted; recovering via __builtin_longjmp
+[guard] released the FairPlay call lock on the recovery path
+[guard] key capture: SVError escaped (stale key context), scheduling lease recovery
+[recovery] STATE=Scheduled — 1 event(s) coalesced: PLAYBACK_ERROR
+[recovery] RECOVERY_SCHEDULED attempt=1 backoff=1s
+[recovery] STATE=Refreshing — calling refresh_decrypt_ctx()
+[recovery] STATE=Running — REFRESH_SUCCESS, decrypt context ready, HTTP servers resuming normal operation
+[INFO] guest call key retried after lease recovery
+[guard] lease recovery already requested 2 s ago; not repeating      (second bad URI: throttled)
+```
+
+A valid `/key` answered 55 778 bytes immediately afterwards, and a second
+bad-URI request did **not** start a second recovery (throttle).
+
+### 3. Making the rotation invisible to clients
+
+The abort recovery point turns a throw into a failure return, but the client
+still saw that failure.  The Linux client-invisible fix (`a10aeb1`, `7b229d9`)
+is ported in `0c6e389`:
+
+- guest calls are deferred while a refresh runs, with a bounded wait
+  (`NATIVE_RECOVERY_WAIT_MS`, default 20 s) and `503 {"code":503,"msg":"lease
+  recovery in progress"}` if it does not finish;
+- a call that completed but whose context the refresh invalidated is retried
+  once after the refresh (the worker signals before it flips its state, so a
+  500 ms poll avoids losing that race and answering 500);
+- `NATIVE_ROTATE_LEASE_MS` forces a rotation on demand (research knob; a real
+  rotation and this knob run the same `refresh_decrypt_ctx()` cycle), so a soak
+  does not have to wait ~11 minutes for the event.
+
+### 4. Rotation correctness is not silent corruption (a false alarm, settled)
+
+With rotations every 20 s, a short soak reported **3 plaintext mismatches**.  For
+a backend whose whole point is byte-exact decryption that had to be settled, not
+excused.  `-rotationcheck` was added for it: decrypt the same ciphertext twice
+with a rotation window in between, then compare against a template captured
+*after* the window.  Three runs, five rotations:
+
+```text
+{"lane":"alac-track","waitSeconds":20,"samples":4,"sameAcrossRotation":true,
+ "matchesTemariAfterRotation":true,"beforeSha":"cbcf30b3a67edae4",
+ "afterSha":"cbcf30b3a67edae4","temariSha":"cbcf30b3a67edae4",
+ "plausibleNative":4,"plausibleTemari":4}
+```
+
+The same ciphertext decrypts to the same plaintext before and after rotations,
+and matches a template captured afterwards: the endpoint is correct across
+rotations.  What broke the soak's pairing was the *template*: it captures state
+tied to a key context the rotation released, so Temari decrypting with a
+pre-rotation template produces garbage while the runtime (which rebuilt its
+context) stays correct.  The harness now re-captures `/key` once on a mismatch
+and counts a `rotation-race` separately from a real mismatch (`2e6e52c`); a
+plaintext defect still fails the run.
+
+### 5. The harness now shares `common/groundtruth`
+
+`macos/groundtruth` extracted the platform-neutral harness code into
+`common/groundtruth` (envelope/HTTP, HLS lane discovery, sample extraction,
+`/license`), and `windows/groundtruth` now imports it as
+`gt "native-lite/common/groundtruth"` instead of carrying its own copy:
+
+```text
+main.go      status/token/lyrics/m3u8 checks, /key template + Temari comparison,
+             lane result record (the Windows proof: byte-exactness)
+rotation.go  -rotationcheck
+soak.go      M6 soak, now with rotation-race accounting
+go.mod       require + replace native-lite/common/groundtruth => ../../common/groundtruth
+```
+
+`go 1.26.0` is required by the shared module, and z16's WSL has Go 1.22.2, so the
+harness is cross-compiled on the Mac and copied over (the z16 module cache has
+no `mp4ff` version new enough for `amcore-go`'s `AddFullSamples`):
+
+```sh
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o verifygo-win-nlverify.exe .
+```
+
+Lane names change with the shared implementation (`alac-track`,
+`aac-prefetch`, … instead of `track`/`prefetch`).
+
+### 6. M6 soak, third attempt: 8 lanes, a rotation every 5 minutes
+
+Driver: `p3-soak.ps1` (starts the server with `NATIVE_ROTATE_LEASE_MS=300000`
+and `NATIVE_STATS_INTERVAL_MS=20000`, then runs the harness soak).  Rate is the
+same as phase 2 — one `/m3u8`, one `/key` and three `/decrypt-sample` per round,
+1.5 s between rounds, 1.5 s of Temari verification per sample.
+
+```text
+SOAK rc=<rc> wallSeconds=<wall> alive=<alive>
+RSS startKb=<rss0> endKb=<rss1> peakKb=<rsspeak> handlesStart=<h0> handlesEnd=<h1> threads=<threads>
+CPU seconds=<cpu> percentOfWall=<pct>
+LOG forcedRotations=<rot> refreshOk=<ok> refreshFail=<fail> guardAborts=<aborts> deferrals=<def> retries=<retries>
+```
+
+```json
+{"soak":"summary","iterations":278,"lanes":8,"samples":800,"mismatches":0,
+ "rotationRaces":1,"errors":0,"keyCalls":278,"m3u8Calls":278,"lyricsCalls":55,
+ "webCalls":55,"catalogMisses":0,"wallSeconds":1911,"maxRequestMs":5281}
+SOAK rc=0 wallSeconds=1911.5 alive=True
+RSS startKb=236096 endKb=326664 peakKb=405308 handlesStart=4654 handlesEnd=10776 threads=18
+CPU seconds=106.19 percentOfWall=5.56
+LOG forcedRotations=6 refreshOk=6 refreshFail=0 guardAborts=0 deferrals=0 retries=5
+```
+
+**31 min 51 s, 278 rounds, 800 verified samples, 0 mismatches, 0 request errors,
+0 crashes**, process still serving at the end.  Six forced rotations, all six
+refreshes succeeded, and five guest calls were retried after a recovery — the
+rotation cost the client nothing.  The single `rotationRaces=1` is the settle
+path from section 4 doing its job (a rotation landed inside a round; the fresh
+template matched).  `guardAborts=0` is the expected shape of *this* rotation path: the refresh bumps
+the epoch, so the cache drops its stale contexts instead of decrypting through
+them, and nothing throws.  The abort recovery point exists for the case that
+does not go through our refresh — a lease the guest rotates on its own after
+Apple-side expiry, with no epoch change to invalidate the cache.  The bogus-URI
+test in section 2 exercises exactly that throw, and the mechanism is what makes
+it survivable; this soak did not happen to observe a guest-side rotation (no
+`LEASE_END` events in the log).
+
+The run used the pre-`b658c0c` binary, which paid a 500 ms poll per guest call
+(see below); the same workload afterwards runs at **4.0 s per round instead of
+6.9 s**, `maxRequestMs` 2966 instead of 5281, with the same 0-mismatch result
+(306 s / 77 rounds / 222 samples, 2 rotations, 2 calls deferred to a refresh and
+still answered 200).
+
+### 7. What creeps: RSS and handles
+
+`drm_lib_is_recovery_active()` and the guest-call watchdog make the process
+report `[stats] rss_kb=… threads=… handles=… key_ctx=… kd_epoch=…` every 20 s,
+so the soak leaves a trace instead of a single start/end number.  Phase 2 saw
++17 MB and ~15 k handles in 32 minutes and could not say whether that was a leak.
+This phase separates the three phases of the process's life (`p3-handles.ps1`,
+same server, no rotations):
+
+| phase | requests | handles | RSS |
+| --- | --- | --- | --- |
+| idle 90 s | — | 4654 → 4654 (**0**) | 236.1 → 236.1 MB (0) |
+| `/status` × 200 (host only) | 200 | 4654 → 4657 (**+3**, 0.015/req) | 236.1 → 236.1 MB |
+| `/key` × 30 (licence + capture) | 30 | 4657 → 4879 (**+222**, 7.4/req) | 236.1 → 239.2 MB |
+| settle 60 s after that | — | 4877 → 4876 (**releases nothing**) | 239.1 MB |
+| `/m3u8` × 60 (guest lease call) | 60 | 4651 → 5132 (**+481**, 8.0/req) | 236.1 → 243.3 MB |
+
+So the growth is not a background leak and not the HTTP layer: every *guest
+network call* leaves about 7–8 OS handles and ~100 KB behind, and they are never
+released (the idle phase afterwards is flat).  Over the 32-minute soak that is
+the whole +6043 handles, linear at 191/min with no plateau (`[stats]`, 95
+samples):
+
+```text
+t= 0.0 min rss=237708 handles= 4734 threads=21
+t= 9.0 min rss=279604 handles= 6394 threads=18
+t=18.0 min rss=297948 handles= 8108 threads=18
+t=27.0 min rss=317028 handles= 9895 threads=18
+t=30.0 min rss=323972 handles=10527 threads=19   (handles slope 191/min)
+```
+
+Phase 2 saw the same shape (+15 k handles in 553 rounds, 27/round — same
+per-round cost) and could only call it "worth watching"; it is a leak in the
+guest's licence/URLRequest path, not in the host wrapper (`/status` costs 0.015
+handles, an idle process is flat).  At 22 handles per round a busy server needs
+about a million rounds to reach the 16 M handle limit, so it is a
+supervision/scaling problem rather than a crash risk: cap RSS and handle count in
+wrapper-manager and restart the process on the ceiling, which is already the
+documented restart contract for a wedged guest.
+
+Interpretation:
+
+Both numbers are per unit of *guest* work, not per unit of time, and neither is
+released when the process goes idle.
+
+### 8. Status after this phase
+
+| capability | state | evidence |
+| --- | --- | --- |
+| M1 load + init in a native PE | unchanged | 21 guest images, `/status` 200 |
+| M2 resume copied session | unchanged | `wrapper state: RUNNING`, region `cn` |
+| M3 real x86 `/key` template | unchanged | Temari 4/4 per lane, 604/624-byte key |
+| M4 HTTP parity | unchanged | one pass after the refactor: 4 lanes 4/4 byte-exact, `/license` 717 B `kidMatches=true`, `{"result":"pass"}` |
+| M5 login + 2FA | unchanged | `auth-fake-sdk-tests.exe` |
+| M6 soak across rotations | **reached** | 31 min 51 s, 278 rounds, 800 samples, 0 mismatches, 6 rotations, 0 crashes |
+| rotation robustness | **reached** | abort recovery point + bounded lock + deferral/retry; `abort-recovery-tests.exe` proves the mechanism and why the two obvious alternatives fail |
+
+Environment knobs added in this phase (all optional, all documented in the
+package README):
+
+```text
+NATIVE_FP_LOCK_TIMEOUT_MS    15000  bounded wait for the FairPlay call lock
+NATIVE_RECOVERY_WAIT_MS      20000  how long a request waits for a refresh to finish
+NATIVE_ROTATE_LEASE_MS       off    research knob: force a rotation every N ms (>= 5000)
+```
+
+Risks worth carrying forward:
+
+- **Handles and RSS grow per guest network call** (section 7).  Not a crash,
+  but a supervisor must bound both and restart on the ceiling; a multi-day run
+  without one will keep growing.
+- **A `/key` template is only valid until the lease rotates.**  The template
+  captures state tied to a key context the rotation releases: decrypting with an
+  old template yields garbage even though the runtime is correct (section 4).
+  The soak handles this by re-capturing; a client that caches templates across
+  rotations does not, and `docs/native-backend.md`'s advice to "cache templates
+  client-side" needs that caveat.  The server already tracks the epoch
+  (`drm_lib_key_context_epoch()`), so exposing it in `/status` (and/or in the
+  `/key` payload) is the cheap way to let clients invalidate their caches — a
+  contract change, so it is a recommendation here, not a unilateral edit.
+- **A guest abort on a thread without a recovery point still kills the process**
+  (exit 3 / 0xC0000409).  That is deliberate: the process is the only unit the
+  guest's non-reentrant state can be abandoned at.
+- **The recovery point does not restore XMM6-15** across the jump; guest calls can
+  clobber them on the normal return path as well.  A future port that does
+  floating-point work in host frames around guest calls needs an assembly
+  trampoline rather than `__builtin_setjmp`.
+- **`/key` performs a licence round trip per call** (`maxRequestMs` ~1.2 s for a
+  warm lane) and leaks ~7 handles with it.
+- **Account contention** is unchanged: one live session per account; a second
+  process makes Apple answer with a credential re-prompt.
+- **No clean guest teardown**; the watchdog still exits 124 after a wedged call.
+- **The harness must be cross-compiled** (go 1.26 + `mp4ff` new enough for
+  `amcore-go`), so z16 alone cannot rebuild `windows/groundtruth`.
+
+### Reusable artifacts added in this phase
+
+- `native/x64/abort_recovery_tests.cpp` (+ `abort-recovery-tests.exe`) — the three
+  abort-recovery mechanisms on this port, with an RWX page standing in for a guest
+  frame; the msvcrt/crtsignal modes are run as child processes because they are
+  expected to die.
+- `windows/groundtruth/rotation.go` — `-rotationcheck <seconds>`.
+- `windows/scripts/soak-windows.ps1` — the soak driver (rotation + stats knobs).
+- `windows/scripts/handle-budget.ps1` — the idle / host-only / guest-work handle
+  attribution above.
+- `hybris/common/windows_hook_table.c` — `hybris_set_guest_abort_hook()`.
+
+### Commands used (shape only; the session directory is never printed)
+
+```sh
+# build (MSYS2 UCRT64, see phase 1)
+bash scripts/build-windows-amd64.sh <work> <runtime>
+
+# verification and research runs
+verifygo-win-nlverify.exe -base http://127.0.0.1:12345 -work <private> -samples 4
+verifygo-win-nlverify.exe -base http://127.0.0.1:12349 -work <private> -rotationcheck 20 -samples 4
+powershell -File soak-windows.ps1 -Port 12354 -Seconds 1900 -RotateMs 300000 -Tag m6b
+powershell -File handle-budget.ps1 -Port 12356 -Tag h
+abort-recovery-tests.exe            # exit 0 = the three mechanisms behave as documented
+
+# forced stale-context abort (an unlicensed key URI), then a good one
+Invoke-WebRequest "http://127.0.0.1:12345/key?adamId=1720704575&uri=skd%3A%2F%2Fitunes.apple.com%2Fp9999999999%2Fc0"
+Invoke-WebRequest "http://127.0.0.1:12345/key?adamId=1720704575&uri=skd%3A%2F%2Fitunes.apple.com%2Fp1494587610%2Fc6"
+```
+
+Test-area hygiene: the copied session directories (`session`, `session-rel2`), the
+probe directory (key templates, ciphertext/plaintext, licence bodies), all harness
+logs and the forced-rotation scripts' output were moved to the Windows Recycle Bin;
+no server process is left running on z16 and the WSL scratch under `/tmp` was
+removed.
