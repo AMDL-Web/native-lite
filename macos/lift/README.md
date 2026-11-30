@@ -62,6 +62,25 @@ trace, which is how the lifter was debugged (`LIFT_DEBUG=1`).
   buffer, 1 is a jump table in the library image (folded), and nothing else — the
   template needs no heap beyond the frame image and the ctx table.
 
+## Where the loop stands
+
+A template's frame and registers are captured at one block's entry, and the lifted
+body runs one block. Verified: taking each captured block's *own* state and ciphertext
+decrypts that block correctly — eight captured blocks in a row, byte for byte — so
+the lift itself is right. What is not right is the step from one block to the next:
+after the first body the frame matches the capture's next-block frame word for word
+and the registers match the trace entry for entry, yet the second block's plaintext
+differs. Starting the body *at* the capture site instead (so a block re-enters by
+running its byte load) fixes the first block and leaves the same second-block
+divergence, so the missing piece is neither the window nor the state snapshot.
+
+Instrumentation used, all in this directory or the build tree:
+
+* `macos/blk/*`-style per-block templates: one template per capture hit, so a single
+  block can be verified in isolation.
+* the harness's `LIFT_SNAP`/`LIFT_DEBUG` checkpoints for a statement-level trace.
+* a comparison of the loop's post-block state against the capture of the next block.
+
 ## Not done yet
 
 * Wiring into `amcore-go/fairplay` and the macOS backend's `/key`, `/status`

@@ -14,9 +14,13 @@ cap = load_capture(CAP)[0]
 base = full[0]['pc'] - 0x1e9a98
 # One block body runs from just after the capture site back to it: everything up
 # to and including the next visit is the loop body.
+# One block body runs from just after the capture site back to it. (Starting the
+# body *at* the capture site was tried too: it decrypts block 0 correctly and then
+# diverges from block 1 on, so the window is not the whole story — see README.)
 cut = next((i for i, st in enumerate(full) if st['pc'] - base == 0x1e9a94), None)
 trace = full if cut is None else full[:cut + 1]
-print('trace body:', len(trace), 'instructions of', len(full))
+entry = trace[0]
+print('trace body:', len(trace), 'instructions of', len(full), 'starting at', hex(entry['pc'] - base))
 spBase = cap['sp']; ctxBase = cap['ctxBase']
 FRAME = 0x20000
 
@@ -88,6 +92,7 @@ def classify(ea):
 
 lines = []
 keyAddrs = {}
+blkBases = []
 # What is known about each register at this point: whether its value fits in 32
 # bits (so the 32-bit mask is redundant) and, when it holds a constant, its value.
 known32 = [False] * 32
@@ -247,7 +252,8 @@ def emit(s):
                 w32 = operands[1].lstrip().startswith('w')
         if tail.endswith('& 0xffffffff') and exprIs32(tail, w32):
             s = head + ' = ' + tail[:tail.rfind('& 0xffffffff')].strip() + comment
-    s = foldConstants(s)
+    if not os.environ.get('LIFT_NO_FOLD'):
+        s = foldConstants(s)
     lines.append('    ' + s)
     noteAssignment(s)
 
@@ -462,7 +468,10 @@ for idx, step in enumerate(trace):
         else:
             emit('st%d(%s, %s, x%d)%s' % (width, buf, index_src, reg_num(dname), src))
         if region == 'blk':
+            # The buffer base is the access address minus its index, so a body that
+            # starts at a later block still lands on the sample's start.
             keyAddrs[ea_obs] = (ea_obs, width)
+            blkBases.append(ea_obs - (0 if idxexpr is None else (iv if index is not None else 0)))
     elif mn == 'adrp':
         # A page address inside the library: only used to reach a jump table
         # whose value is folded, so take the observed address.
@@ -475,7 +484,7 @@ for idx, step in enumerate(trace):
     else:
         raise SystemExit('unsupported instruction: %s %s' % (mn, ops))
 
-blkBase = (min(keyAddrs) // 16) * 16 if keyAddrs else 0
+blkBase = min(blkBases) if blkBases else 0
 # NOTE: key region base is the observed pointer; record it for the template.
 print('instructions lifted:', len(trace), 'block accesses:', len(keyAddrs), 'blkBase', hex(blkBase))
 print('initial regs captured at pc', hex(trace[0]['pc']), 'sp', hex(trace[0]['sp']))
@@ -692,8 +701,8 @@ spec = {
     'snapEvery': SNAP_EVERY,
     'traceSnaps': [{'idx': idx, 'regs': [int(v) for v in trace[idx]['x']]} for idx in range(0, len(trace), SNAP_EVERY)] if SNAP_EVERY else [],
     'spBase': spBase, 'ctxBase': ctxBase, 'blkBase': blkBase,
-    'entryRegs': [int(v) for v in trace[0]['x']],
-    'entryPC': trace[0]['pc'],
+    'entryRegs': [int(v) for v in entry['x']],
+    'entryPC': entry['pc'],
     'capturePC': cap['pc'],
     'ctxLen': len(cap['ctx']), 'frameLen': len(cap['stack']),
 }
@@ -706,7 +715,8 @@ tmpl = {
     'arch': 'arm64',
     'ctx': base64.b64encode(cap['ctx']).decode().rstrip('='),
     'frame': base64.b64encode(cap['stack']).decode().rstrip('='),
-    'x': ['0x%x' % (int(v) & 0xffffffffffffffff) for v in trace[0]['x']],
+    # the template is the state at the capture site, which is where the body starts
+    'x': ['0x%x' % (int(v) & 0xffffffffffffffff) for v in entry['x']],
     'spBase': '0x%x' % spBase,
     'ctxBase': '0x%x' % ctxBase,
     'blkBase': '0x%x' % blkBase,
