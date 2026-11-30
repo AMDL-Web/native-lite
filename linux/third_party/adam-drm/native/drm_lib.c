@@ -661,6 +661,31 @@ int drm_lib_decrypt(void *kd_ctx, uint8_t *sample, uint32_t size)
     return 0;
 }
 
+/* ── drm_lib_decrypt_sample ─────────────────────────────────────────────────*/
+
+extern pthread_mutex_t g_fp_call_mutex;
+
+int drm_lib_decrypt_sample(const char *adam_id, const char *uri,
+                           uint8_t *sample, uint32_t size)
+{
+    if (!adam_id || !uri || !sample || !size)
+        return -1;
+    /* Same serialisation the key-capture path uses: one FairPlay call at a
+     * time, so a context cannot be reset underneath a decrypt. */
+    pthread_mutex_lock(&g_fp_call_mutex);
+    void *kd = getKdContext(adam_id, uri);
+    int rc = -1;
+    if (kd) {
+        void *ctx = *(void **)kd;
+        if (ctx) {
+            NfcRKVnxuKZy04KWbdFu71Ou(ctx, (uint32_t)5, sample, sample, (size_t)size);
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_fp_call_mutex);
+    return rc;
+}
+
 /* ── drm_lib_get_key_capture ────────────────────────────────────────────────*/
 
 extern pthread_mutex_t g_fp_call_mutex;

@@ -93,6 +93,12 @@ void *drm_lib_open_kd_ctx(const char *adam_id, const char *uri);
  * Returns 0 on success. */
 int drm_lib_decrypt(void *kd_ctx, uint8_t *sample, uint32_t size);
 
+/* drm_lib_decrypt_sample — open (or reuse) the key context for (adam_id, uri)
+ * and decrypt one encrypted sample in place.  Serialised with every other
+ * FairPlay call; returns 0 on success.  This is the /decrypt-sample backend. */
+int drm_lib_decrypt_sample(const char *adam_id, const char *uri,
+                           uint8_t *sample, uint32_t size);
+
 /* Key-template capture for wrapper-lite /key parity.  content_key is malloc'd
  * and owned by the caller when non-NULL.  has_template is set only when the
  * Dobby R1 instrumentation captured ctx/state/registers successfully. */

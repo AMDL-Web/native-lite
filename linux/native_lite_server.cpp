@@ -40,6 +40,7 @@ typedef char *(*get_m3u8_fn)(unsigned long);
 typedef char *(*get_account_fn)(void);
 typedef int (*key_capture_fn)(const char *, const char *, drm_key_capture_t *);
 typedef void (*key_capture_free_fn)(drm_key_capture_t *);
+typedef int (*decrypt_sample_fn)(const char *, const char *, uint8_t *, uint32_t);
 typedef const char *(*last_error_fn)(void);
 
 static backend_init_fn p_backend_init;
@@ -48,6 +49,7 @@ static get_m3u8_fn p_get_m3u8;
 static get_account_fn p_get_account;
 static key_capture_fn p_key_capture;
 static key_capture_free_fn p_key_capture_free;
+static decrypt_sample_fn p_decrypt_sample;
 static last_error_fn p_last_error;
 
 static std::string g_runtime_dir;
@@ -145,6 +147,33 @@ static std::string read_trimmed(const std::string &path) {
     std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
     return s;
+}
+
+/* /decrypt-sample carries ciphertext as base64 in JSON, like wrapper-lite. */
+static int b64_value(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+
+static bool b64_decode(const std::string &in, std::vector<uint8_t> &out) {
+    out.clear();
+    int val = 0, bits = -8;
+    for (char c : in) {
+        if (c == '=' || c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
+        int v = b64_value(c);
+        if (v < 0) return false;
+        val = (val << 6) | v;
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back((uint8_t)((val >> bits) & 0xff));
+            bits -= 8;
+        }
+    }
+    return true;
 }
 
 static std::string json_dump(cJSON *root) {
@@ -408,6 +437,53 @@ static void handle_license(const httplib::Request &req, httplib::Response &res) 
     res.set_content(json_success(data), "application/json");
 }
 
+/* POST /decrypt-sample {"adamId","uri","sample":<base64>} → decrypted sample.
+ * Linux has a verified /key, but the portability contract in
+ * docs/native-backend.md requires this endpoint on every platform: clients that
+ * cannot consume an x86 Temari template decrypt through the guest instead. */
+static void handle_decrypt_sample(const httplib::Request &req, httplib::Response &res) {
+    cJSON *root = cJSON_ParseWithLength(req.body.data(), req.body.size());
+    if (!root) { res.set_content(json_error(400, "invalid JSON body"), "application/json"); return; }
+    const char *adam_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "adamId"));
+    const char *uri_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "uri"));
+    const char *sample_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "sample"));
+    std::string adamId = adam_s ? adam_s : "";
+    std::string uri = uri_s ? uri_s : "";
+    std::vector<uint8_t> sample;
+    bool valid = !adamId.empty() && !uri.empty() && sample_s && b64_decode(sample_s, sample) && !sample.empty();
+    cJSON_Delete(root);
+    if (!valid) {
+        res.set_content(json_error(400, "missing adamId, uri, or sample"), "application/json");
+        return;
+    }
+    /* FairPlay decrypts whole blocks; leave the unaligned tail untouched, which
+     * is what wrapper-lite and the other native backends report. */
+    size_t aligned = sample.size() & ~size_t(15);
+    if (!aligned) {
+        res.set_content(json_error(400, "sample too short"), "application/json");
+        return;
+    }
+    int rc = -1;
+    if (!guest_call_bounded("decrypt-sample", [&]() {
+            rc = p_decrypt_sample(adamId.c_str(), uri.c_str(), sample.data(), (uint32_t)aligned);
+        })) {
+        res.status = 503;
+        res.set_content(json_error(503, "guest decrypt timed out"), "application/json");
+        return;
+    }
+    if (rc != 0) {
+        res.set_content(json_error(500, "key context creation failed"), "application/json");
+        return;
+    }
+    cJSON *data = cJSON_CreateObject();
+    cJSON_AddStringToObject(data, "adamId", adamId.c_str());
+    cJSON_AddStringToObject(data, "keyUri", uri.c_str());
+    cJSON_AddNumberToObject(data, "decryptedBytes", (double)aligned);
+    std::string encoded = b64_encode(sample.data(), sample.size());
+    cJSON_AddStringToObject(data, "sample", encoded.c_str());
+    res.set_content(json_success(data), "application/json");
+}
+
 static void handle_token(const httplib::Request &, httplib::Response &res) {
     std::string region, music_token;
     {
@@ -530,6 +606,7 @@ int main(int argc, char **argv) {
     p_get_account = (get_account_fn)must_sym(lib, "drm_lib_get_account");
     p_key_capture = (key_capture_fn)must_sym(lib, "drm_lib_get_key_capture");
     p_key_capture_free = (key_capture_free_fn)must_sym(lib, "drm_lib_key_capture_free");
+    p_decrypt_sample = (decrypt_sample_fn)must_sym(lib, "drm_lib_decrypt_sample");
     p_last_error = (last_error_fn)must_sym(lib, "drm_lib_last_error");
 
     if (p_backend_init(linker.c_str(), lib64.c_str(), core.c_str()) != 0) {
@@ -635,6 +712,7 @@ int main(int argc, char **argv) {
     svr.Get("/webplayback", handle_webplayback);
     svr.Get("/token", handle_token);
     svr.Post("/license", handle_license);
+    svr.Post("/decrypt-sample", handle_decrypt_sample);
     svr.Get("/status", [](const httplib::Request &, httplib::Response &res) {
         cJSON *data = cJSON_CreateObject();
         cJSON *regions = cJSON_CreateArray();

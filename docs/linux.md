@@ -533,10 +533,62 @@ cached 244-byte music token.
   the calling thread instead of the watchdog helper thread (kept for comparison;
   it changes nothing about this bug).
 
+### `/decrypt-sample` — missing on Linux, now implemented and verified
+
+The Linux backend never had this endpoint (macOS and Windows did), although
+`docs/native-backend.md` requires it on every platform. Added:
+
+- `drm_lib_decrypt_sample(adam_id, uri, sample, size)` in
+  `third_party/adam-drm/native/drm_lib.c`: opens (or reuses) the key context for
+  the lane, then decrypts in place, all under the existing `g_fp_call_mutex` so a
+  context reset cannot race a decrypt.
+- `POST /decrypt-sample` in `linux/native_lite_server.cpp`, with the same JSON
+  shape as the other platforms (`adamId`, `uri`, `sample` base64 in; `adamId`,
+  `keyUri`, `decryptedBytes`, `sample` base64 out), the same 16-byte alignment rule
+  (the unaligned tail is left untouched) and the same watchdog treatment as every
+  other guest call.
+
+### M4 parity, measured
+
+`linux/groundtruth/` is the Windows harness adapted to Linux (same checks, same
+light rate; `soak.go` is shared source). Build it in the host's Go environment
+after pointing the placeholder replace at a local `amcore-go` checkout:
+
+```sh
+go mod edit -replace github.com/AMDL-Web/amcore-go=$HOME/Developer/amcore-go
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o gt-linux .
+```
+
+It runs as a *verifier* on `rog-ts` against the running server, work dir private
+0700 (it fetches real ciphertext from the signed playlist and a real Widevine
+challenge, so it is also the only Linux test that exercises licence acquisition):
+
+```text
+{"check":"status","code":0,"regions":[cn],"nameLen":18}
+{"check":"token","musicTokenLen":244,"region":"cn"}
+{"check":"lyrics","bytes":5250}
+{"check":"m3u8","urlLen":129,"https":true}
+{"check":"webplayback","urlLen":138,"https":true}
+{"check":"decrypt-sample","lane":"prefetch","codec":"alac","segment":0,"keyBytes":624,
+ "templateBytes":54956,"samples":4,"verified":4,"mismatches":0,"repeatStable":true}
+{"check":"decrypt-sample","lane":"track","codec":"alac","segment":1,"keyBytes":604,
+ "templateBytes":54956,"samples":4,"verified":4,"mismatches":0,"repeatStable":true}
+{"check":"license","ok":true,"licenseBytes":717,"renew":780,"keyCount":2,
+ "contentKeys":1,"kidMatches":true}
+{"result":"pass"}
+```
+
+That is the full M4 contract: the GET endpoints plus `/license` and
+`/decrypt-sample`, with `/decrypt-sample` byte-exact against pure-Go Temari using
+the `/key` template for the same lane, and a Widevine L3 license whose KID matches
+the `/webplayback` playlist.
+
 ### Status after this phase
 
-- M4 guest endpoints work: `/status` 200, `/token` 200, `/m3u8` 200,
-  `/lyrics` 200 (5669 B), `/webplayback` 200, `/key` 200 (55 786 B template,
-  both lanes). `/decrypt-sample` was not implemented on Linux at all; it is added in the next
-  section.
-- Watchdogs from phase 4 are unchanged and still bound every guest call.
+- M1/M2/M3 unchanged; M4 **reached** (results above).
+- Watchdogs from phase 4 are unchanged and still bound every guest call; the
+  initialisation timeout is now only a safety net, not the normal path.
+- M6 soak: `linux/groundtruth` `-soak` mode, ~31 minutes, `-soaksleep 5000
+  -soakbatch 2` (one lane per round) — results appended when the run ends.
+- The guest's own log is available through `queue_trace_harness`'s hooks; treat
+  its output as secret (device GUIDs, ADI material, tokens).
