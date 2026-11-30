@@ -1,0 +1,542 @@
+// native_lite_server.cpp — host-native wrapper-lite compatible HTTP server.
+// Loads libdrm_client.so in-process and exposes wrapper-lite's HTTP envelope.
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <vector>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+#include "third_party/cJSON.h"
+#include "third_party/adam-drm/native/drm_lib.h"
+#include "native_apple_api.h"
+#include "logger.h"
+#include "platform_dl.h"
+
+#ifndef CPPHTTPLIB_THREAD_POOL_COUNT
+#define CPPHTTPLIB_THREAD_POOL_COUNT 8
+#endif
+#include "httplib.h"
+
+typedef int (*backend_init_fn)(const char *, const char *, const char *);
+typedef int (*drm_init_fn)(const drm_lib_config_t *);
+typedef char *(*get_m3u8_fn)(unsigned long);
+typedef char *(*get_account_fn)(void);
+typedef int (*key_capture_fn)(const char *, const char *, drm_key_capture_t *);
+typedef void (*key_capture_free_fn)(drm_key_capture_t *);
+typedef const char *(*last_error_fn)(void);
+
+
+#ifdef _WIN32
+static void portable_sleep_seconds(int seconds) { Sleep((DWORD)seconds * 1000); }
+static int portable_setenv(const char *name, const char *value, int overwrite) {
+    if (!overwrite && getenv(name) != nullptr) return 0;
+    return _putenv_s(name, value ? value : "");
+}
+#define portable_unlink _unlink
+#else
+static void portable_sleep_seconds(int seconds) { sleep((unsigned int)seconds); }
+static int portable_setenv(const char *name, const char *value, int overwrite) {
+    return setenv(name, value, overwrite);
+}
+#define portable_unlink unlink
+#endif
+
+static backend_init_fn p_backend_init;
+static drm_init_fn p_drm_init;
+static get_m3u8_fn p_get_m3u8;
+static get_account_fn p_get_account;
+static key_capture_fn p_key_capture;
+static key_capture_free_fn p_key_capture_free;
+static last_error_fn p_last_error;
+
+static std::string g_runtime_dir;
+static std::string g_session_dir;
+static std::string g_apple_id;
+static std::string g_region;
+static std::string g_android_dev_token;
+static std::string g_web_dev_token;
+static std::mutex g_tokens_mutex;
+static std::atomic<time_t> g_music_token_refreshed_at{0};
+static std::atomic<time_t> g_next_token_refresh_at{0};
+
+#include "storefront_ids.inc"
+
+static std::string read_trimmed(const std::string &path) {
+    std::ifstream f(path);
+    if (!f) return "";
+    std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    return s;
+}
+
+static std::string json_dump(cJSON *root) {
+    char *p = cJSON_PrintUnformatted(root);
+    if (!p) return "{}";
+    std::string s(p);
+    cJSON_free(p);
+    return s;
+}
+
+static std::string json_success(cJSON *data) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "code", 0);
+    cJSON_AddStringToObject(root, "msg", "SUCCESS");
+    if (data) cJSON_AddItemToObject(root, "data", data);
+    else cJSON_AddNullToObject(root, "data");
+    std::string s = json_dump(root);
+    cJSON_Delete(root);
+    return s;
+}
+
+static std::string json_error(int code, const std::string &msg) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "code", code);
+    cJSON_AddStringToObject(root, "msg", msg.c_str());
+    std::string s = json_dump(root);
+    cJSON_Delete(root);
+    return s;
+}
+
+static std::string b64_encode(const uint8_t *data, size_t len) {
+    static const char *tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t n = uint32_t(data[i]) << 16;
+        if (i + 1 < len) n |= uint32_t(data[i + 1]) << 8;
+        if (i + 2 < len) n |= data[i + 2];
+        out += tbl[(n >> 18) & 63];
+        out += tbl[(n >> 12) & 63];
+        out += (i + 1 < len) ? tbl[(n >> 6) & 63] : '=';
+        out += (i + 2 < len) ? tbl[n & 63] : '=';
+    }
+    return out;
+}
+
+static std::string normalize_storefront_id(const std::string &raw) {
+    if (raw.empty()) return "";
+    if (raw.size() == 2 && std::isalpha((unsigned char)raw[0]) && std::isalpha((unsigned char)raw[1])) {
+        std::string s = raw;
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c){ return char(std::tolower(c)); });
+        return s;
+    }
+    std::string digits;
+    for (char c : raw) {
+        if (std::isdigit((unsigned char)c)) digits += c;
+        else if (!digits.empty()) break;
+    }
+    return builtin_storefront_region(digits);
+}
+
+struct WebTokens {
+    std::string dev_token;
+    std::string music_token;
+    std::string storefront_id;
+    bool valid() const { return !dev_token.empty() && !music_token.empty(); }
+};
+
+static WebTokens get_web_tokens() {
+    std::lock_guard<std::mutex> lock(g_tokens_mutex);
+    static std::chrono::steady_clock::time_point last_attempt;
+    if (g_web_dev_token.empty() &&
+        std::chrono::steady_clock::now() - last_attempt > std::chrono::seconds(60)) {
+        last_attempt = std::chrono::steady_clock::now();
+        std::string fresh = AppleApi::getDevToken();
+        if (!fresh.empty()) g_web_dev_token = fresh;
+    }
+    WebTokens out;
+    out.dev_token = !g_web_dev_token.empty() ? g_web_dev_token : g_android_dev_token;
+    out.music_token = g_tokens.music_token;
+    out.storefront_id = g_tokens.storefront_id;
+    return out;
+}
+
+static bool load_account_tokens() {
+    char *json = p_get_account();
+    if (!json) return false;
+    cJSON *root = cJSON_Parse(json);
+    free(json);
+    if (!root) return false;
+    const char *sf = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "storefront_id"));
+    const char *dev = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "dev_token"));
+    const char *music = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "music_token"));
+    {
+        std::lock_guard<std::mutex> lock(g_tokens_mutex);
+        g_android_dev_token = dev ? dev : "";
+        g_tokens.dev_token = g_android_dev_token;
+        g_tokens.music_token = music ? music : "";
+        g_tokens.storefront_id = normalize_storefront_id(sf ? sf : "");
+        g_region = g_tokens.storefront_id;
+        g_tokens.base_dir = g_session_dir;
+    }
+    cJSON_Delete(root);
+    bool ok = !g_tokens.music_token.empty();
+    if (ok) {
+        g_music_token_refreshed_at = time(nullptr);
+        g_next_token_refresh_at = time(nullptr) + 1800;
+        g_tokens.save();
+    }
+    return ok;
+}
+
+static void *must_sym(void *lib, const char *name) {
+    void *p = platform_dlsym(lib, name);
+    if (!p) {
+        fprintf(stderr, "missing symbol %s\n", name);
+        exit(1);
+    }
+    return p;
+}
+
+static void handle_m3u8(const httplib::Request &req, httplib::Response &res) {
+    std::string adamId = req.get_param_value("adamId");
+    if (adamId.empty()) { res.set_content(json_error(400, "missing adamId"), "application/json"); return; }
+    char *end = nullptr;
+    unsigned long adam = strtoul(adamId.c_str(), &end, 10);
+    if (!end || *end) { res.set_content(json_error(400, "invalid adamId"), "application/json"); return; }
+    char *m3u8 = p_get_m3u8(adam);
+    if (!m3u8 || !*m3u8) {
+        if (m3u8) free(m3u8);
+        res.set_content(json_error(404, "failed to get m3u8"), "application/json");
+        return;
+    }
+    cJSON *data = cJSON_CreateObject();
+    cJSON_AddStringToObject(data, "adamId", adamId.c_str());
+    cJSON_AddStringToObject(data, "m3u8", m3u8);
+    free(m3u8);
+    res.set_content(json_success(data), "application/json");
+}
+
+static void handle_key(const httplib::Request &req, httplib::Response &res) {
+    std::string adamId = req.get_param_value("adamId");
+    std::string uri = req.get_param_value("uri");
+    if (adamId.empty()) { res.set_content(json_error(400, "missing adamId"), "application/json"); return; }
+    if (uri.empty()) { res.set_content(json_error(400, "missing uri"), "application/json"); return; }
+    static const char *kPrefetchUri = "skd://itunes.apple.com/P000000000/s1/e1";
+    if (adamId != "0" && uri == kPrefetchUri) {
+        res.set_content(json_error(400, "invalid uri for adamId"), "application/json");
+        return;
+    }
+
+    drm_key_capture_t cap;
+    int rc = p_key_capture(adamId.c_str(), uri.c_str(), &cap);
+    if (rc != 0 || !cap.content_key || !*cap.content_key) {
+        if (rc == 0) p_key_capture_free(&cap);
+        res.set_content(json_error(500, "key retrieval failed"), "application/json");
+        return;
+    }
+
+    cJSON *data = cJSON_CreateObject();
+    cJSON_AddStringToObject(data, "adamId", adamId.c_str());
+    cJSON_AddStringToObject(data, "keyUri", uri.c_str());
+    cJSON_AddStringToObject(data, "contentKey", cap.content_key);
+    if (cap.has_template) {
+        std::string ctx = b64_encode(cap.ctx, sizeof(cap.ctx));
+        std::string state = b64_encode(cap.state, sizeof(cap.state));
+        cJSON_AddStringToObject(data, "ctx", ctx.c_str());
+        cJSON_AddStringToObject(data, "state", state.c_str());
+        char tmp[64];
+        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)cap.rcx); cJSON_AddStringToObject(data, "rcx", tmp);
+        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)cap.rax); cJSON_AddStringToObject(data, "rax", tmp);
+        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)cap.rdx); cJSON_AddStringToObject(data, "rdx", tmp);
+        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)cap.r9);  cJSON_AddStringToObject(data, "r9", tmp);
+        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)cap.rbp); cJSON_AddStringToObject(data, "rbp", tmp);
+    }
+    p_key_capture_free(&cap);
+    res.set_content(json_success(data), "application/json");
+}
+
+static void handle_lyrics(const httplib::Request &req, httplib::Response &res) {
+    std::string adamId = req.get_param_value("adamId");
+    std::string language = req.get_param_value("language");
+    std::string syllable = req.get_param_value("syllable");
+    std::string script = req.get_param_value("script");
+    if (adamId.empty()) { res.set_content(json_error(400, "missing adamId"), "application/json"); return; }
+    if (language.empty()) language = "en";
+    bool use_syllable = true;
+    if (!syllable.empty()) {
+        std::string s = syllable;
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c){ return char(std::tolower(c)); });
+        if (s == "0" || s == "false" || s == "no" || s == "off") use_syllable = false;
+    }
+    WebTokens tokens = get_web_tokens();
+    if (!tokens.valid()) { res.set_content(json_error(500, "missing music/dev token, run --login first"), "application/json"); return; }
+    std::string lyrics = AppleApi::getLyrics(adamId, tokens.storefront_id, language, use_syllable, script,
+                                             tokens.dev_token, tokens.music_token);
+    if (lyrics.empty()) { res.set_content(json_error(404, "lyrics not found"), "application/json"); return; }
+    cJSON *data = cJSON_CreateObject();
+    cJSON_AddStringToObject(data, "adamId", adamId.c_str());
+    cJSON_AddStringToObject(data, "syllable", use_syllable ? "true" : "false");
+    cJSON_AddStringToObject(data, "lyrics", lyrics.c_str());
+    res.set_content(json_success(data), "application/json");
+}
+
+static void handle_webplayback(const httplib::Request &req, httplib::Response &res) {
+    std::string adamId = req.get_param_value("adamId");
+    if (adamId.empty()) { res.set_content(json_error(400, "missing adamId"), "application/json"); return; }
+    WebTokens tokens = get_web_tokens();
+    if (!tokens.valid()) { res.set_content(json_error(500, "missing music/dev token, run --login first"), "application/json"); return; }
+    std::string m3u8 = AppleApi::getWebPlayback(adamId, tokens.dev_token, tokens.music_token);
+    if (m3u8.empty()) { res.set_content(json_error(404, "webplayback not available"), "application/json"); return; }
+    cJSON *data = cJSON_CreateObject();
+    cJSON_AddStringToObject(data, "adamId", adamId.c_str());
+    cJSON_AddStringToObject(data, "m3u8", m3u8.c_str());
+    res.set_content(json_success(data), "application/json");
+}
+
+static void handle_license(const httplib::Request &req, httplib::Response &res) {
+    cJSON *req_json = cJSON_Parse(req.body.c_str());
+    if (!req_json) { res.set_content(json_error(400, "invalid JSON body"), "application/json"); return; }
+    const char *adam_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(req_json, "adamId"));
+    const char *challenge_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(req_json, "challenge"));
+    const char *uri_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(req_json, "uri"));
+    const char *drm_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(req_json, "drm-type"));
+    std::string adamId = adam_s ? adam_s : "", challenge = challenge_s ? challenge_s : "";
+    std::string uri = uri_s ? uri_s : "", drmType = drm_s ? drm_s : "";
+    cJSON_Delete(req_json);
+    if (adamId.empty() || challenge.empty() || uri.empty()) {
+        res.set_content(json_error(400, "missing adamId, challenge, or uri"), "application/json"); return;
+    }
+    if (drmType.empty()) drmType = "wv";
+    if (drmType != "wv" && drmType != "pr") {
+        res.set_content(json_error(400, "drm-type must be wv or pr"), "application/json"); return;
+    }
+    WebTokens tokens = get_web_tokens();
+    if (!tokens.valid()) { res.set_content(json_error(500, "missing music/dev token, run --login first"), "application/json"); return; }
+    std::string license;
+    int renew = 0;
+    if (!AppleApi::getLicense(adamId, challenge, uri, tokens.dev_token, tokens.music_token, drmType, license, renew)) {
+        res.set_content(json_error(500, "license acquisition failed"), "application/json"); return;
+    }
+    cJSON *data = cJSON_CreateObject();
+    cJSON_AddStringToObject(data, "adamId", adamId.c_str());
+    cJSON_AddStringToObject(data, "license", license.c_str());
+    cJSON_AddNumberToObject(data, "renew", renew);
+    res.set_content(json_success(data), "application/json");
+}
+
+static void handle_token(const httplib::Request &, httplib::Response &res) {
+    std::string region, music_token;
+    {
+        std::lock_guard<std::mutex> lock(g_tokens_mutex);
+        region = g_tokens.storefront_id;
+        music_token = g_tokens.music_token;
+    }
+    if (music_token.empty()) {
+        res.status = 503;
+        res.set_content(json_error(503, "music token not available"), "application/json");
+        return;
+    }
+    cJSON *data = cJSON_CreateObject();
+    cJSON_AddStringToObject(data, "region", region.c_str());
+    cJSON_AddStringToObject(data, "music_token", music_token.c_str());
+    cJSON_AddNumberToObject(data, "refreshed_at", (double)g_music_token_refreshed_at.load());
+    cJSON_AddNumberToObject(data, "next_refresh_at", (double)g_next_token_refresh_at.load());
+    res.set_content(json_success(data), "application/json");
+}
+
+struct LoginState {
+    std::string base_dir;
+    bool code_from_file = false;
+};
+
+static void native_state_cb(const char *state, void *) {
+    fprintf(stderr, "[INFO] wrapper state: %s\n", state ? state : "");
+}
+
+static void native_auth_cb(const char *type, char *out_buf, int out_size, void *userdata) {
+    LoginState *login = (LoginState *)userdata;
+    if (!type || !out_buf || out_size <= 0 || !login) return;
+    if (strcmp(type, "2fa") != 0) return;
+
+    std::string path = login->base_dir + "/2fa.txt";
+    if (login->code_from_file) {
+        /* wrapper-manager detects this exact phrase and then writes 2fa.txt. */
+        fprintf(stderr, "[!] Enter your 2FA code into %s\n", path.c_str());
+        fprintf(stderr, "[!] Waiting for input...\n");
+        for (int i = 0; i < 90; i++) {
+            std::ifstream f(path);
+            if (f) {
+                std::string code;
+                f >> code;
+                if (!code.empty()) {
+                    portable_unlink(path.c_str());
+                    fprintf(stderr, "[!] Code file detected! Logging in...\n");
+                    snprintf(out_buf, (size_t)out_size, "%s", code.c_str());
+                    return;
+                }
+            }
+            portable_sleep_seconds(1);
+        }
+        fprintf(stderr, "[!] Failed to get 2FA Code in 90s. Cancelling sign-in...\n");
+        return;
+    }
+
+    /* Non-interactive native service mode never prompts on stdin.  Leaving the
+     * answer empty makes the DRM layer cancel rather than submit a bad password. */
+    fprintf(stderr, "[!] 2FA code required but no code source is configured\n");
+}
+
+static void usage(const char *argv0) {
+    fprintf(stderr,
+            "usage: %s RUNTIME_DIR SESSION_DIR [--host HOST] [--port PORT]\n"
+            "   or: %s --runtime-dir RUNTIME_DIR --base-dir SESSION_DIR [--host HOST] [--port PORT]\n"
+            "       [--login user:pass] [--code-from-file] [--proxy URL]\n",
+            argv0, argv0);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) { usage(argv[0]); return 2; }
+    std::string host = "127.0.0.1";
+    int port = 12340;
+    std::string login_credentials;
+    std::string proxy;
+    bool code_from_file = false;
+    if (argv[1][0] != '-') {
+        g_runtime_dir = argv[1];
+        g_session_dir = argv[2];
+    }
+    for (int i = (argv[1][0] != '-' ? 3 : 1); i < argc; i++) {
+        std::string a = argv[i];
+        auto need_value = [&](const char *name) -> const char * {
+            if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", name); exit(2); }
+            return argv[++i];
+        };
+        if (a == "--host") host = need_value("--host");
+        else if (a == "--port") port = atoi(need_value("--port"));
+        else if (a == "--runtime-dir") g_runtime_dir = need_value("--runtime-dir");
+        else if (a == "--base-dir") g_session_dir = need_value("--base-dir");
+        else if (a == "--login") login_credentials = need_value("--login");
+        else if (a == "--code-from-file") code_from_file = true;
+        else if (a == "--proxy") proxy = need_value("--proxy");
+        else { usage(argv[0]); return 2; }
+    }
+    if (g_runtime_dir.empty() || g_session_dir.empty()) { usage(argv[0]); return 2; }
+    if (!proxy.empty()) portable_setenv("all_proxy", proxy.c_str(), 1);
+
+    std::string lib64 = g_runtime_dir + "/rootfs/system/lib64";
+    std::string linker = g_runtime_dir + "/hybris-linker";
+    std::string core = g_runtime_dir + "/" + PLATFORM_CORE_LIBRARY;
+    std::string client = g_runtime_dir + "/" + PLATFORM_CLIENT_LIBRARY;
+    void *lib = platform_dlopen(client.c_str());
+    if (!lib) { fprintf(stderr, "load client failed: %s\n", platform_dlerror()); return 1; }
+    p_backend_init = (backend_init_fn)must_sym(lib, "hybris_backend_init");
+    p_drm_init = (drm_init_fn)must_sym(lib, "drm_lib_init");
+    p_get_m3u8 = (get_m3u8_fn)must_sym(lib, "drm_lib_get_m3u8");
+    p_get_account = (get_account_fn)must_sym(lib, "drm_lib_get_account");
+    p_key_capture = (key_capture_fn)must_sym(lib, "drm_lib_get_key_capture");
+    p_key_capture_free = (key_capture_free_fn)must_sym(lib, "drm_lib_key_capture_free");
+    p_last_error = (last_error_fn)must_sym(lib, "drm_lib_last_error");
+
+    if (p_backend_init(linker.c_str(), lib64.c_str(), core.c_str()) != 0) {
+        fprintf(stderr, "backend init failed\n"); return 1;
+    }
+    std::string android_id = read_trimmed(g_session_dir + "/ANDROID_ID");
+    std::string login_user, login_pass;
+    bool login_mode = !login_credentials.empty();
+    if (login_mode) {
+        size_t colon = login_credentials.find(':');
+        if (colon == std::string::npos) { fprintf(stderr, "--login must be user:pass\n"); return 2; }
+        login_user = login_credentials.substr(0, colon);
+        login_pass = login_credentials.substr(colon + 1);
+        /* A fresh login starts from the account directory the caller supplied;
+         * wrapper-manager has already cleared it.  Keep a stable device identity
+         * per account, as wrapper-lite does. */
+        if (android_id.empty()) {
+            uint64_t h = 1469598103934665603ULL;
+            for (unsigned char c : login_user) { h ^= c; h *= 1099511628211ULL; }
+            char idbuf[17];
+            snprintf(idbuf, sizeof(idbuf), "%016llx", (unsigned long long)h);
+            android_id = idbuf;
+            std::ofstream idf(g_session_dir + "/ANDROID_ID");
+            idf << android_id << "\n";
+        }
+    }
+    if (android_id.empty()) { fprintf(stderr, "session has no ANDROID_ID\n"); return 2; }
+    std::string device = "Music/5.0.2/Android/10/Pixel 8/7663314/en-US/en-US/" + android_id;
+    LoginState login_state{g_session_dir, code_from_file};
+    drm_lib_config_t cfg = {};
+    cfg.base_dir = g_session_dir.c_str();
+    cfg.lib64_dir = lib64.c_str();
+    cfg.device_info = device.c_str();
+    cfg.offline_only = 0;
+    if (login_mode) {
+        cfg.username = login_user.c_str();
+        cfg.password = login_pass.c_str();
+        cfg.auth_cb = native_auth_cb;
+        cfg.auth_ud = &login_state;
+        fprintf(stderr, "[INFO] wrapper-lite login mode\n");
+    }
+    cfg.state_cb = native_state_cb;
+    fprintf(stderr, "[INFO] native-lite initializing FairPlay/session\n");
+    if (p_drm_init(&cfg) != 0) {
+        fprintf(stderr, "[ERROR] native-lite init failed: %s\n", p_last_error());
+        return 1;
+    }
+    if (!load_account_tokens()) {
+        fprintf(stderr, "[ERROR] native-lite init produced no music token\n");
+        return 1;
+    }
+    if (login_mode) {
+        std::ofstream apple_id_file(g_session_dir + "/APPLE_ID");
+        apple_id_file << login_user << "\n";
+        fprintf(stderr, "[INFO] native-lite login cached tokens\n");
+        _exit(0);
+    }
+    g_apple_id = read_trimmed(g_session_dir + "/APPLE_ID");
+    fprintf(stderr, "[INFO] native-lite ready region=%s\n", g_region.c_str());
+
+    httplib::Server svr;
+    svr.set_read_timeout(10, 0);
+    svr.set_write_timeout(30, 0);
+    svr.set_keep_alive_max_count(256);
+    svr.set_keep_alive_timeout(30);
+    svr.set_payload_max_length(1 << 20);
+    svr.set_tcp_nodelay(true);
+    svr.Get("/m3u8", handle_m3u8);
+    svr.Get("/key", handle_key);
+    svr.Get("/lyrics", handle_lyrics);
+    svr.Get("/webplayback", handle_webplayback);
+    svr.Get("/token", handle_token);
+    svr.Post("/license", handle_license);
+    svr.Get("/status", [](const httplib::Request &, httplib::Response &res) {
+        cJSON *data = cJSON_CreateObject();
+        cJSON *regions = cJSON_CreateArray();
+        std::string sf;
+        {
+            std::lock_guard<std::mutex> lock(g_tokens_mutex);
+            sf = g_tokens.storefront_id;
+        }
+        if (!sf.empty()) cJSON_AddItemToArray(regions, cJSON_CreateString(sf.c_str()));
+        cJSON_AddItemToObject(data, "regions", regions);
+        cJSON_AddStringToObject(data, "name", g_apple_id.c_str());
+        res.set_content(json_success(data), "application/json");
+    });
+    svr.set_error_handler([](const httplib::Request &, httplib::Response &res) {
+        if (res.status == 404) res.set_content(json_error(404, "not found"), "application/json");
+    });
+    fprintf(stderr, "[INFO] native-lite listening on %s:%d\n", host.c_str(), port);
+    if (!svr.listen(host.c_str(), port)) {
+        fprintf(stderr, "[ERROR] listen failed on %s:%d\n", host.c_str(), port);
+        return 1;
+    }
+    return 0;
+}
