@@ -16,3 +16,74 @@ Scope: load the x86_64 Android libraries from `wrapper/rootfs/system/lib64` in a
 
 - `ssh rog-ts bash -s` verified: `Linux 7.2.15-1-omarchy x86_64`, user `lyjw`, glibc 2.44, 24 cores, bash.
 - The InkCitrus Linux path already has the shape needed for M1/M2: `libhybris-core.so` + `hybris-linker/q.so` load Android ELF libraries; `libdrm_client.so` initializes FairPlay; `native-helper` exposes probe/session/decrypt operations. The missing wrapper-lite piece is the real Dobby-backed `/key` template capture and the cpp-httplib API surface.
+
+### 2026-11-30 — real Dobby integration and `/key` template validation (M3)
+
+**Dobby blocker removed.** The vendored adam-drm tree carried a `native/dobby.h` stub whose `DobbyHook`/`DobbyInstrument` always failed, so the R1 capture path could never fire. I vendored a real x86_64-capable Dobby source tree at `linux/third_party/dobby` (`BepInEx/Dobby.git`, commit `9d271803881f467aabfc24593c7dcaeb710fe861`, Apache-2.0; see `VERSION.native-lite` and `LICENSE`) and replaced the stub header with the real ABI. `linux/scripts/build-linux-amd64.sh` now configures it with:
+
+```sh
+cmake -S linux/third_party/dobby -B build/dobby \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
+  -DDOBBY_GENERATE_SHARED=OFF -DDOBBY_DEBUG=OFF
+cmake --build build/dobby -j$(getconf _NPROCESSORS_ONLN)
+```
+
+and links `libdobby.a` plus its `symbol_resolver`, `xnucxx`, `logging`, and `misc-helper` static archives into `libdrm_client.so`. A plain `libdobby.a` link is not sufficient: those support archives contain referenced objects.
+
+**Library-mode capture API.** Added `drm_lib_get_key_capture()` / `drm_lib_key_capture_free()` to `native/drm_lib.h` and `native/drm_lib.c`, with small non-static bridges in `native/main.c` to the existing key-server internals. The returned struct carries `content_key`, `ctx[0x8000]`, `state[0x2100]`, and `rcx/rax/rdx/r9/rbp`; secret material is never printed by the harnesses. The current bridge intentionally preserves adam-drm behavior and assumes the caller serializes FairPlay use; wrapper-lite's persistent-key reuse and context-release fixes still need to be ported before production.
+
+**Research harnesses.** Added:
+
+- `linux/key_capture_harness.cpp` — initializes the hybris backend and cached session, captures one `(adamId, keyUri)` template, writes the wrapper-lite-style data object to a caller-selected `0600` JSON file, and prints only status/sizes.
+- `linux/m3u8_url_harness.cpp` — same initialization, writes the signed HLS URL to a `0600` file, and prints only its byte count.
+
+Both call `_exit(0)` after a successful one-shot operation because the guest runtime has no clean shutdown API and otherwise leaves service threads alive (before this fix the operation succeeded but `timeout` reported 124). After the fix a prefetch-key smoke capture exits with status 0 in under 30 seconds.
+
+**Real HLS key URI discovery.** On `rog-ts`:
+
+```sh
+timeout 90s runtime/m3u8-url-harness \
+  "$HOME/native-lite-test/runtime" "$HOME/native-lite-test/session" \
+  1720704575 "$HOME/native-lite-test/build/track-1720704575.url"
+```
+
+succeeded (`ok url_bytes=129`, then one-shot exit fixed separately). Fetching that URL produced a 4-variant master playlist. Selecting the ALAC variant and fetching its media playlist produced 14 segments and two non-secret key URIs:
+
+```text
+skd://itunes.apple.com/P000000000/s1/e1
+skd://itunes.apple.com/p1494587610/c6
+```
+
+The whole encrypted ALAC fragmented MP4 was fetched through the signed media URL into a private `0600` file (`24154706` bytes). Signed URLs were not printed or committed.
+
+**Template capture.** Captures succeeded for both keys, for example:
+
+```sh
+runtime/key-capture-harness runtime session 0 \
+  'skd://itunes.apple.com/P000000000/s1/e1' build/key-prefetch.json
+# ok has_template=1 json_bytes≈55764
+
+runtime/key-capture-harness runtime session 1720704575 \
+  'skd://itunes.apple.com/p1494587610/c6' build/key-1720704575.json
+# ok has_template=1 json_bytes≈55752
+```
+
+One false lead: the historical Temari golden vector `track_1720704575_s1` does not match either currently captured key. Also, the old test URI `skd://itunes.apple.com/1720704575/c23` now makes Apple's library throw `SVError: Invalid CKC` and abort; that URI is no longer accepted for this account/track. Do not treat that crash as a loader regression.
+
+**Independent Go/Temari verification.** The first single-key stream validation failed because the enhanced-HLS fmp4 uses two sample-description/key lanes: the first lane is the universal prefetch key and the second is the track key. Supplying the track template for both lanes fails the ALAC plausibility check immediately. A local Go harness using `amcore-go/fairplay.ParseTemplate` and `amcore-go/mp4.DecryptStream` tried both mappings over the real 24 MiB encrypted stream. Result:
+
+```text
+pre-track verified output_bytes=24135674 flushes=15
+track-pre error: fresh requested
+```
+
+`pre-track` means sample description 1 used the captured prefetch template and all other descriptions used the captured track template. The ALAC plausibility checker (`PlausibilityChecker("alac")`) accepted the decrypted batches; the output size differs from input because encryption metadata boxes are stripped and fragment headers are adjusted. This is end-to-end evidence that the native loader, real Dobby R1 hook, captured ctx/state/registers, and pure-Go Temari decryptor agree on real Apple Music samples.
+
+**Milestone status.** M1/M2 had already been reached (Android runtime loads and cached-session initialization reaches `RUNNING` / `nativeSignInVerified`). With the above real-stream decrypt validation, **M3 is reached** on Linux x86_64 without chroot, user namespaces, proot, VM, or QEMU.
+
+**Remaining caveats before M4/productization.**
+
+- No wrapper-lite HTTP envelope yet (`{code,msg,data}`, `/key` query behavior, `/m3u8`, `/token`, `/lyrics`, `/webplayback`, `/license`, `/status`).
+- adam-drm still refetches the persistent key inside capture instead of reusing the one whose `contentKey` is returned, and it does not port wrapper-lite's context-release/reset-all-contexts fixes. This is acceptable for a few research captures but will leak FairPlay contexts under sustained `/key` load.
+- FairPlay capture/decrypt serialization needs a careful design: `refresh_decrypt_ctx()` already takes `g_fp_call_mutex`, so naively locking around the retry path would deadlock.
+- The runtime leaves guest service threads running; one-shot harnesses use `_exit`, while a long-lived server does not need a clean shutdown for M4 but eventually needs a bounded teardown story.

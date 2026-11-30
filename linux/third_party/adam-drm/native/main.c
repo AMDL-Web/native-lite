@@ -1421,7 +1421,8 @@ static uint64_t g_cap_rcx, g_cap_rax, g_cap_rdx, g_cap_r9, g_cap_rbp;
 static int g_r1_hooked = 0;                  /* R1 hook 是否已安装 */
 
 /* R1 入口 Dobby hook 回调: 捕获 block0 的 ctx/state/寄存器到全局缓冲 */
-static void r1_capture_cb(void *address, DobbyRegisterContext *ctx) {
+static void r1_capture_cb(RegisterContext *ctx, const HookEntryInfo *info) {
+    (void)info;
     uint64_t r9 = ctx->general.regs.r9;
     if (!g_cap_armed || g_cap_done) return;
     if ((ctx->general.regs.rsi & 0xff) != 8) return;  /* 只捕获 block 0 (rsi==8) */
@@ -1504,6 +1505,21 @@ static int capture_content_template(const char *adam, const char *uri,
     *r9 = g_cap_r9; *rbp = g_cap_rbp;
     return 0;
 }
+
+/* Library-mode bridges to the key-server internals.  They intentionally keep
+ * the same behaviour as the original 40020 service; callers serialise access. */
+char *native_get_content_key(const char *adam, const char *uri) {
+    return get_content_key(adam, uri);
+}
+
+int native_capture_content_template(const char *adam, const char *uri,
+                                    uint8_t *ctx_out, uint8_t *state_out,
+                                    uint64_t *rcx, uint64_t *rax, uint64_t *rdx,
+                                    uint64_t *r9, uint64_t *rbp, int with_refresh) {
+    return capture_content_template(adam, uri, ctx_out, state_out,
+                                    rcx, rax, rdx, r9, rbp, with_refresh);
+}
+
 
 /* 极简 base64 编码 (无第三方依赖, 用于 JSON 响应中编码 ctx/state 二进制) */
 static void b64encode(const uint8_t *in, size_t len, char *out) {

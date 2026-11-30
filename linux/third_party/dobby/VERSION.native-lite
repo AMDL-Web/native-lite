@@ -1,0 +1,4 @@
+upstream: https://github.com/BepInEx/Dobby.git
+commit: 9d271803881f467aabfc24593c7dcaeb710fe861
+license: Apache-2.0 (see LICENSE)
+vendored: 2026-11-30 for native-lite Linux x86_64 research

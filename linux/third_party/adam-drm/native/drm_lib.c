@@ -601,6 +601,43 @@ int drm_lib_decrypt(void *kd_ctx, uint8_t *sample, uint32_t size)
     return 0;
 }
 
+/* ── drm_lib_get_key_capture ────────────────────────────────────────────────*/
+
+extern char *native_get_content_key(const char *adam, const char *uri);
+extern int native_capture_content_template(const char *adam, const char *uri,
+                                           uint8_t *ctx_out, uint8_t *state_out,
+                                           uint64_t *rcx, uint64_t *rax, uint64_t *rdx,
+                                           uint64_t *r9, uint64_t *rbp, int with_refresh);
+
+int drm_lib_get_key_capture(const char *adam_id, const char *uri,
+                            drm_key_capture_t *out)
+{
+    if (!adam_id || !uri || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->content_key = native_get_content_key(adam_id, uri);
+    if (!out->content_key) return -1;
+
+    int rc = native_capture_content_template(adam_id, uri, out->ctx, out->state,
+                                             &out->rcx, &out->rax, &out->rdx,
+                                             &out->r9, &out->rbp, 0);
+    if (rc != 0) {
+        fprintf(stderr, "[drm_lib] capture without refresh failed, retry with refresh\n");
+        rc = native_capture_content_template(adam_id, uri, out->ctx, out->state,
+                                             &out->rcx, &out->rax, &out->rdx,
+                                             &out->r9, &out->rbp, 1);
+    }
+    out->has_template = (rc == 0);
+    return 0;
+}
+
+void drm_lib_key_capture_free(drm_key_capture_t *capture)
+{
+    if (!capture) return;
+    free(capture->content_key);
+    capture->content_key = NULL;
+    capture->has_template = 0;
+}
+
 /* ── drm_lib_decrypt_itun ───────────────────────────────────────────────────*/
 
 int drm_lib_decrypt_itun(unsigned long adam_id, uint8_t *sample,

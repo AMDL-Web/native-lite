@@ -93,6 +93,21 @@ void *drm_lib_open_kd_ctx(const char *adam_id, const char *uri);
  * Returns 0 on success. */
 int drm_lib_decrypt(void *kd_ctx, uint8_t *sample, uint32_t size);
 
+/* Key-template capture for wrapper-lite /key parity.  content_key is malloc'd
+ * and owned by the caller when non-NULL.  has_template is set only when the
+ * Dobby R1 instrumentation captured ctx/state/registers successfully. */
+typedef struct {
+    char *content_key;
+    int has_template;
+    uint8_t ctx[0x8000];
+    uint8_t state[0x2100];
+    uint64_t rcx, rax, rdx, r9, rbp;
+} drm_key_capture_t;
+
+int drm_lib_get_key_capture(const char *adam_id, const char *uri,
+                            drm_key_capture_t *out);
+void drm_lib_key_capture_free(drm_key_capture_t *capture);
+
 /* drm_lib_decrypt_itun — decrypt one itun-encrypted sample in-place.
  * Must call drm_lib_get_mv first (creates the itun decryptor).
  * out_size: number of output bytes (may differ from in_size).
