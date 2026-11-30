@@ -274,3 +274,67 @@ Rosetta 2 is absent/unusable on this machine (`Bad CPU type in executable`; `/Li
 - M4-M6: not reached. Stability already shows intermittent SIGSEGV in account/token/lease paths under repeated probes.
 
 Recommended product direction: prioritize arm64 native route for macOS because M1/M2 are real, but do not promise unchanged `/key` template semantics without a new arm64-specific reverse-engineering effort. A pragmatic productization path is to add a native per-sample decrypt backend behind wrapperhost, while keeping wrapper-lite/x86 template mode for existing consumers. If exact consumer API parity is mandatory, Rosetta/x86 remains theoretically attractive because it preserves the known template format, but it is unproven and needs both Rosetta availability and a Linux-syscall translation layer.
+
+## Phase 2 checkpoint: decrypt ground truth is now byte-exact (2026-11-30)
+
+### Fixture identification
+
+`amcore-go/fairplay/testdata/track_1720704575_s1.pt` is the plaintext of **ALAC sample 0 in media segment 1** of the current CN device-HLS stream for adamId `1720704575` (the first segment encrypted with the track content key; segment byte range `1645699@1516796`). Evidence from the extraction harness:
+
+- sample size 9354 bytes, exactly the fixture size;
+- extracted plaintext SHA-256 equals the fixture plaintext SHA-256 (`d899b6eb…83a3f6f6`);
+- the extracted ciphertext SHA-256 does **not** equal the fixture ciphertext. This is expected: the fixture carries Temari's old captured ciphertext/template, while today's stream is encrypted under the current license key. Therefore phase 1's direct comparison against the old `.ct`/`.pt` pair was not apples-to-apples when using a newly fetched license.
+
+The current CN playlist for this track has four audio variants (`mp4a.40.2` 256k, `alac` 44.1k/16-bit stereo, `mp4a.40.2` 128k, `mp4a.40.5` HE). In this playlist all variants use the same two key URIs:
+
+- media segment 0: `skd://itunes.apple.com/P000000000/s1/e1` (adamId `0`);
+- media segment 1 onward: `skd://itunes.apple.com/p1494587610/c6` (adamId `1720704575`).
+
+The earlier phase-1 `p1494587641/c22|c23` pair was not the key pair of the stream being tested here.
+
+### Actual CBCS sample shape measured
+
+Using `macos/groundtruth` (a Go harness consuming the local amcore-go `mp4`/`fairplay` packages, without modifying amcore-go):
+
+- ALAC content segment: 161 samples, all plaintexts plausible after Temari decrypt;
+- AAC 256k content segment: 646 samples, all plaintexts plausible;
+- scheme `cbcs`;
+- `defaultPerSampleIVSize=0`;
+- tenc constant IV length 16;
+- `cryptByteBlock=0`, `skipByteBlock=0`;
+- no per-sample IV entries and no subsample clear/protected tables were present in the tested fragments.
+
+So for these Apple Music audio streams the correct native input is the encrypted sample bytes themselves; there are no subsample ranges to strip. The CBC-like operation covers the 16-byte-aligned prefix and the short unaligned tail is left unchanged. Both modes were probed:
+
+- sending only the aligned prefix and reattaching the tail in the driver: byte-exact;
+- sending the full unaligned sample length through upstream `handle`: also byte-exact on the tested sample, so `NfcRKVnxuKZy04KWbdFu71Ou` leaves/handles the tail compatibly. The driver still uses the aligned-prefix form because that is the proven InkCitrus protocol.
+
+### Independent x86 ground truth
+
+A separate `amdl-vz` instance was started from `~/Developer/wrapper/vz/dist` with a copied accounts tree (never the app's running instance). It served current `/key` templates for the prefetch and content keys. The harness decrypted the extracted encrypted samples with amcore-go Temari and recorded cipher/plaintext pairs privately under `/tmp/native-lite-phase2-work/groundtruth/`; no templates, tokens, signed URLs, or media bytes are in the repository.
+
+One session-copy detail corrected from phase 1: “flatten `mpl_db`” must copy **all** `mpl_db/*.sqlitedb*` files (`accounts`, `cookies`, `httpcache`, `kvs`, plus shm/wal) into the native session root. Copying only names beginning `mpl_db.sqlitedb` produces empty root databases and `cachedAccountPresent:false`.
+
+### Native decrypt verification
+
+`macos/native_decrypt.py` drives the existing arm64 `core-loader … wrapper-main --decrypt-fd` socket protocol. Results against independent Temari plaintext:
+
+```text
+ALAC content key c6, samples 0-7:  8/8 byte-exact
+AAC  content key c6, samples 0-7:  8/8 byte-exact
+ALAC prefetch key, samples 0-3:    4/4 byte-exact
+AAC  prefetch key, samples 0-3:    4/4 byte-exact
+```
+
+Representative command shape (private paths elided here; full commands are in shell history/logs of the experiment, not the repo):
+
+```sh
+python3 macos/native_decrypt.py \
+  --session /tmp/native-lite-phase2-work/native-session2 \
+  --pairs /tmp/native-lite-phase2-work/groundtruth/alac-c6-seg1 \
+  --adam 1720704575 \
+  --uri skd://itunes.apple.com/p1494587610/c6 \
+  --limit 8 --mode aligned-tail
+```
+
+This completes the phase-2 goal-1 core result: native per-sample decrypt is verified byte-exact for multiple ALAC and AAC samples, for both the shared prefetch key and the track content key.
