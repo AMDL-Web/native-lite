@@ -743,6 +743,29 @@ void _ZNSt6__ndk110shared_ptrI18SVFootHillPContextED2Ev(struct shared_ptr *sp) {
     fn(sp);
 }
 
+void _ZNSt6__ndk119__shared_weak_count16__release_sharedEv(void *cb) {
+    static void (__attribute__((sysv_abi)) *fn)(void *) = NULL;
+    static int resolved = 0;
+    if (!resolved) {
+        resolved = 1;
+        if (have_export("_ZNSt6__ndk119__shared_weak_count16__release_sharedEv"))
+            fn = sym("_ZNSt6__ndk119__shared_weak_count16__release_sharedEv");
+    }
+    if (fn) { fn(cb); return; }
+    /* Some Apple builds inline the libc++ shared_ptr machinery instead of
+     * re-exporting it.  Mirror the fallback used by the PContext destructor:
+     * drop one strong owner, destroy on zero, then drop the control block's
+     * weak reference. */
+    if (!cb) return;
+    void **cbv = (void **)cb;
+    if (__atomic_fetch_add((long *)&cbv[1], -1, __ATOMIC_ACQ_REL) == 0) {
+        ((void (__attribute__((sysv_abi)) *)(void *))((void **)cbv[0])[2])(cb);
+        static void (__attribute__((sysv_abi)) *release_weak)(void *) = NULL;
+        if (!release_weak) release_weak = sym("_ZNSt6__ndk119__shared_weak_count14__release_weakEv");
+        release_weak(cb);
+    }
+}
+
 void **_ZNK18SVFootHillPContext9kdContextEv(void *obj) {
     static void **(__attribute__((sysv_abi)) *fn)(void*) = NULL;
     if (!fn) fn = sym("_ZNK18SVFootHillPContext9kdContextEv");

@@ -87,3 +87,63 @@ track-pre error: fresh requested
 - adam-drm still refetches the persistent key inside capture instead of reusing the one whose `contentKey` is returned, and it does not port wrapper-lite's context-release/reset-all-contexts fixes. This is acceptable for a few research captures but will leak FairPlay contexts under sustained `/key` load.
 - FairPlay capture/decrypt serialization needs a careful design: `refresh_decrypt_ctx()` already takes `g_fp_call_mutex`, so naively locking around the retry path would deadlock.
 - The runtime leaves guest service threads running; one-shot harnesses use `_exit`, while a long-lived server does not need a clean shutdown for M4 but eventually needs a bounded teardown story.
+
+## Phase 2 continuation — 2026-11-30 (M4 blocked)
+
+### Work completed
+
+- Resumed the previous worker's uncommitted tree rather than restarting. The HTTP server (`linux/native_lite_server.cpp`, `linux/native_apple_api.cpp`) already implemented wrapper-lite-like `/m3u8`, `/key`, `/lyrics`, `/webplayback`, `/token`, `/license`, `/status` plus a manager-compatible `--login user:pass --code-from-file` mode.
+- Ported additional wrapper-lite runtime hardening into `linux/third_party/adam-drm/native/main.c`:
+  - persistent `shared_ptr` keys are explicitly released;
+  - owning `SVFootHillPContext` references are retained/released correctly;
+  - `/key` reuses the persistent key already fetched for the content key instead of doing a second license round trip;
+  - FairPlay capture/decrypt/recovery operations are serialized with `g_fp_call_mutex`, with a locked refresh variant to avoid self-deadlock;
+  - cached prefetch context ownership is tracked.
+- Ported wrapper-lite's refcounted `shared_ptr<HTTPMessage>` control-block layout. The original adam-drm code left libc++ refcounts zero, which explains the earlier `createMusicToken` core dumps when `URLRequest` copied/released the message.
+- Corrected host-side libc++ string encoding in `import.h`: short strings now use libc++ short-string mode and long strings encode a nonzero capacity. The old `cap=1` representation meant “long string with zero capacity”.
+- Added wrapper-manager compatibility to the native server: `--log-level` is accepted and playback/key calls are serialized at the HTTP boundary.
+- Added `linux/manager-native/`, a prototype copy of wrapper-manager with a new `-launcher native -native-runtime DIR` backend. It starts `DIR/native-lite-server` directly, keeps accounts in `data/instances`, passes host paths rather than `/data/instances/...` chroot paths, and skips payload/rootfs installation. `go test ./...` passes (`ok ... 11.985s`).
+
+### Current blocking result
+
+M4 is still **not reached**. Web/token endpoints can work when initialization reaches the HTTP listener, but native `/m3u8` and `/key` time out in the Android playback/lease path. A fresh copy of the signed-in x86_64 session did not change the result.
+
+Reproduced on rog-ts:
+
+- committed `61dafcd` baseline harness: reaches `PHASE_ACCOUNT_TOKENS`, then hangs before a live storefront response;
+- current harness: live dev token succeeds, cached music token loads, then `createMusicToken` enters the Android `URLRequest::run` POST path and never returns;
+- `requestAsset` never returns when createMusicToken is skipped, so playback lease acquisition is independently affected;
+- direct host Python HTTPS POST to `createMusicToken` with the same endpoint shape returns HTTP 200 in ~0.43 s (error JSON because a dummy guid was used), proving the host network and Apple endpoint are reachable;
+- running the harness under gdb showed continuous guest thread creation/exit churn (over 100 short-lived threads in seconds), suggesting the guest network/event machinery is retrying or failing to complete rather than a simple slow Apple response.
+
+Therefore the root cause is not the copied session and not basic outbound networking. The most likely defect is still in the host emulation boundary for Android threading/synchronization, curl/mediaplatform POST state, or C++ object lifetime. It is *not* proven to be caused by the new capture/release fixes: the clean `61dafcd` baseline also hangs with the same session/runtime.
+
+### API status observed before the stricter token refresh change
+
+With cached-token fallback the server reached RUNNING and listened on `127.0.0.1:12340`:
+
+- `/status`: HTTP 200, region present;
+- `/token`: HTTP 200, cached music token present;
+- `/lyrics`: HTTP 200 in ~0.49 s;
+- `/webplayback`: HTTP 200 in ~0.59 s;
+- `/m3u8`: timed out;
+- `/key`: timed out;
+- `/license`: not yet validated.
+
+After making fresh `createMusicToken` mandatory-preferred, initialization can itself hang before the HTTP listener. Productionizing needs either a correct fix for guest POST/lease completion or a bounded worker timeout/detach fallback.
+
+### Windows readiness note
+
+The Linux experiment confirms that Windows needs more than basic libhybris loading:
+
+1. correct SysV→MS ABI thunks for every guest callback/function object (already partly present in `third_party/libhybris-win`);
+2. correct guest TLS decoding and 16 MiB stacks;
+3. exact libc++ object layouts (`std::string`, `std::shared_ptr`, `std::function`) — the Linux POST/token failures show how subtle zero-capacity/refcount mistakes become hangs or crashes;
+4. a host-side watchdog around every guest network/lease call, because a guest synchronous call currently has no cancellation primitive;
+5. a thread-spawn audit: guest thread churn must be bounded before a Windows port can be stable.
+
+Concrete next Linux debugging steps before Windows work: attach gdb from the harness's own parent or run under gdbserver; break in `URLRequest::run`, curl callbacks, `pthread_create`, condition-variable waits; determine whether POST threads fail in TLS setup, DNS, socket connect, or response notification. Then re-run the clean/current matrix.
+
+### Recommendation
+
+Do not productize native Linux yet. Keep vz/chroot wrapper-lite as production. The native manager backend is a useful prototype, but native lite cannot be supervised as a replacement until lease acquisition and `/key` return reliably. If resumed, prioritize the guest threading/network root cause over more HTTP polish.

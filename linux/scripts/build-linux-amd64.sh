@@ -144,9 +144,14 @@ ${CXX:-c++} -O2 -std=c++17 -I"$SRC_ROOT" \
 ${CXX:-c++} -O2 -std=c++17 \
   "$SRC_ROOT/m3u8_url_harness.cpp" -ldl -lpthread \
   -o "$RUNTIME_ROOT/m3u8-url-harness"
+${CXX:-c++} -O2 -std=c++17 -I"$SRC_ROOT" -I"$SRC_ROOT/third_party" \
+  "$SRC_ROOT/native_lite_server.cpp" "$SRC_ROOT/native_apple_api.cpp" \
+  "$WORK_ROOT/helper/cjson.o" -ldl -lpthread \
+  -o "$RUNTIME_ROOT/native-lite-server"
 
 echo "[build] complete"
 ls -l "$RUNTIME_ROOT/libhybris-core.so" \
       "$RUNTIME_ROOT/hybris-linker/q.so" \
       "$RUNTIME_ROOT/libdrm_client.so" \
-      "$RUNTIME_ROOT/native-helper"
+      "$RUNTIME_ROOT/native-helper" \
+      "$RUNTIME_ROOT/native-lite-server"

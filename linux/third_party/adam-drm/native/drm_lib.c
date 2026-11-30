@@ -137,17 +137,57 @@ void mygo_native_diagnostic(const char *kind, int code)
 
 /* ── drm_lib_init ───────────────────────────────────────────────────────────*/
 
+static char *read_cached_token(const char *base_dir, const char *name)
+{
+    if (!base_dir || !name) return NULL;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s", base_dir, name);
+    FILE *f = fopen(path, "r");
+    if (!f) return NULL;
+    char buf[8192];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    while (n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r' || buf[n-1] == ' ' || buf[n-1] == '\t'))
+        buf[--n] = '\0';
+    return n > 0 ? strdup(buf) : NULL;
+}
+
 /* Fetch the storefront, developer and music tokens for the signed-in account (0 on success). */
 static int fetch_account_tokens(const drm_lib_config_t *cfg, struct shared_ptr reqCtx)
 {
     g_storefront_id = get_account_storefront_id(reqCtx);
-    if (!g_storefront_id) {
+    if ((!g_storefront_id || !g_storefront_id[0]) && cfg->base_dir) {
+        free(g_storefront_id);
+        g_storefront_id = read_cached_token(cfg->base_dir, "STOREFRONT_ID");
+        if (g_storefront_id)
+            fprintf(stderr, "[drm_lib] storefront ID unavailable live; using cached STOREFRONT_ID\n");
+    }
+    if (!g_storefront_id || !g_storefront_id[0]) {
         fprintf(stderr, "[drm_lib] failed to get storefront ID\n");
         snprintf(g_last_auth_error, 256, "Signed in, but Apple returned no storefront ID");
         return -1;
     }
     DRM_DEBUG("[drm_lib] storefront_id=%s, get_dev_token\n", g_storefront_id);
     g_dev_token = get_dev_token(reqCtx);
+
+    /* Session-reuse init must not depend on createMusicToken succeeding (or
+     * even returning) inside the Android networking stack.  A copied wrapper
+     * session already carries MUSIC_TOKEN; use it as the initial token and let
+     * explicit login/refresh paths replace it.  This also mirrors the Windows
+     * fallback and avoids crashing in createMusicToken before the old fallback
+     * after the call can run. */
+    if (!(cfg->username && cfg->password)) {
+        if (!g_dev_token)
+            g_dev_token = read_cached_token(cfg->base_dir, "DEV_TOKEN");
+        if (!g_music_token)
+            g_music_token = read_cached_token(cfg->base_dir, "MUSIC_TOKEN");
+    }
+    if (g_dev_token)
+        fprintf(stderr, "[drm_lib] dev token available (%zu bytes)\n", strlen(g_dev_token));
+    if (g_music_token)
+        fprintf(stderr, "[drm_lib] using cached MUSIC_TOKEN (%zu bytes)\n", strlen(g_music_token));
+
 #ifdef _WIN32
     if (!g_dev_token && cfg->base_dir && !g_music_token) {
         /* The device-token endpoint can be unavailable while an authenticated
@@ -173,18 +213,33 @@ static int fetch_account_tokens(const drm_lib_config_t *cfg, struct shared_ptr r
         snprintf(g_last_auth_error, 256, "Signed in, but Apple returned no dev token");
         return -1;
     }
-    if (g_dev_token) {
+    if (g_dev_token && !g_music_token) {
         DRM_DEBUG("[drm_lib] dev_token ok, get_music_token\n");
         g_music_token = get_music_user_token(get_guid(), g_dev_token, reqCtx);
     }
 #else
-    if (!g_dev_token) {
-        fprintf(stderr, "[drm_lib] failed to get dev token\n");
+    if (!g_dev_token && !g_music_token) {
+        fprintf(stderr, "[drm_lib] failed to get dev token and no cached MUSIC_TOKEN is available\n");
         snprintf(g_last_auth_error, 256, "Signed in, but Apple returned no dev token");
         return -1;
     }
-    DRM_DEBUG("[drm_lib] dev_token ok, get_music_token\n");
-    g_music_token = get_music_user_token(get_guid(), g_dev_token, reqCtx);
+    if (g_dev_token) {
+        /* createMusicToken is not just a cosmetic refresh: it is the Android
+         * session proof the playback lease path expects.  Always prefer a
+         * fresh token; keep the copied MUSIC_TOKEN only as a fallback when
+         * Apple or the network refuses the refresh. */
+        DRM_DEBUG("[drm_lib] dev_token ok, get_music_token\n");
+        char *fresh_music = get_music_user_token(get_guid(), g_dev_token, reqCtx);
+        if (fresh_music) {
+            free(g_music_token);
+            g_music_token = fresh_music;
+            fprintf(stderr, "[drm_lib] refreshed MUSIC_TOKEN (%zu bytes)\n", strlen(fresh_music));
+        } else if (g_music_token) {
+            fprintf(stderr, "[drm_lib] createMusicToken failed; using cached MUSIC_TOKEN\n");
+        }
+    } else {
+        fprintf(stderr, "[drm_lib] live dev token unavailable; continuing with cached MUSIC_TOKEN\n");
+    }
 #endif
     if (!g_music_token && cfg->base_dir) {
         /* createMusicToken failed (session may be expired) — fall back to the
@@ -603,29 +658,51 @@ int drm_lib_decrypt(void *kd_ctx, uint8_t *sample, uint32_t size)
 
 /* ── drm_lib_get_key_capture ────────────────────────────────────────────────*/
 
-extern char *native_get_content_key(const char *adam, const char *uri);
-extern int native_capture_content_template(const char *adam, const char *uri,
-                                           uint8_t *ctx_out, uint8_t *state_out,
-                                           uint64_t *rcx, uint64_t *rax, uint64_t *rdx,
-                                           uint64_t *r9, uint64_t *rbp, int with_refresh);
+extern pthread_mutex_t g_fp_call_mutex;
+extern char *native_get_content_key_persistent(const char *adam, const char *uri,
+                                               struct shared_ptr *persistK);
+extern void native_release_persistent_key(struct shared_ptr *persistK);
+extern int native_capture_content_template_with_key(const char *adam, const char *uri,
+                                                    uint8_t *ctx_out, uint8_t *state_out,
+                                                    uint64_t *rcx, uint64_t *rax, uint64_t *rdx,
+                                                    uint64_t *r9, uint64_t *rbp,
+                                                    const struct shared_ptr *known,
+                                                    int with_refresh);
 
 int drm_lib_get_key_capture(const char *adam_id, const char *uri,
                             drm_key_capture_t *out)
 {
     if (!adam_id || !uri || !out) return -1;
     memset(out, 0, sizeof(*out));
-    out->content_key = native_get_content_key(adam_id, uri);
-    if (!out->content_key) return -1;
 
-    int rc = native_capture_content_template(adam_id, uri, out->ctx, out->state,
-                                             &out->rcx, &out->rax, &out->rdx,
-                                             &out->r9, &out->rbp, 0);
+    /* Serialize the whole license+capture sequence with sample decryption and
+     * recovery.  capture_content_template() may refresh the session; because
+     * this thread already owns g_fp_call_mutex, main.c uses the explicit
+     * locked refresh variant rather than taking the mutex again. */
+    pthread_mutex_lock(&g_fp_call_mutex);
+    struct shared_ptr persistK = {.obj = NULL, .ctrl_blk = NULL};
+    out->content_key = native_get_content_key_persistent(adam_id, uri, &persistK);
+    if (!out->content_key) {
+        native_release_persistent_key(&persistK);
+        pthread_mutex_unlock(&g_fp_call_mutex);
+        return -1;
+    }
+
+    /* Reuse the persistent key just fetched above: this saves the second
+     * license round trip the original adam-drm capture made. */
+    int rc = native_capture_content_template_with_key(adam_id, uri, out->ctx, out->state,
+                                                      &out->rcx, &out->rax, &out->rdx,
+                                                      &out->r9, &out->rbp,
+                                                      &persistK, 0);
     if (rc != 0) {
         fprintf(stderr, "[drm_lib] capture without refresh failed, retry with refresh\n");
-        rc = native_capture_content_template(adam_id, uri, out->ctx, out->state,
-                                             &out->rcx, &out->rax, &out->rdx,
-                                             &out->r9, &out->rbp, 1);
+        rc = native_capture_content_template_with_key(adam_id, uri, out->ctx, out->state,
+                                                      &out->rcx, &out->rax, &out->rdx,
+                                                      &out->r9, &out->rbp,
+                                                      NULL, 1);
     }
+    native_release_persistent_key(&persistK);
+    pthread_mutex_unlock(&g_fp_call_mutex);
     out->has_template = (rc == 0);
     return 0;
 }

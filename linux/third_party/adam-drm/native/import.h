@@ -52,11 +52,20 @@ static inline union std_string new_std_string(const char *s) {
 	}
 	return str;
 #else
-	union std_string str = {
-		.cap = 1,
-		.size = strlen(s),
-		.data = s,
-	};
+	/* Use a valid libc++ string on the host too: cap=1 otherwise says "long
+	 * string with zero capacity", which makes guest string copies read/write
+	 * invalid storage or spin inside URLRequest. */
+	size_t n = strlen(s);
+	union std_string str = {0};
+	if (n <= 22) {
+		str.mark = (uint8_t)(n << 1);
+		memcpy(str.str, s, n);
+		str.str[n] = '\0';
+	} else {
+		str.cap = ((n + 1) & ~(size_t)1) | (size_t)1;
+		str.size = n;
+		str.data = s;
+	}
 	return str;
 #endif
 }
@@ -253,6 +262,7 @@ extern void
 _ZN21SVFootHillSessionCtrl14decryptContextERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEERKN11SVDecryptor15SVDecryptorTypeERKb(
 	struct shared_ptr *ret, void *sessCtrlInstance, union std_string *ckc);
 extern void _ZNSt6__ndk110shared_ptrI18SVFootHillPContextED2Ev(struct shared_ptr *);
+extern void _ZNSt6__ndk119__shared_weak_count16__release_sharedEv(void *);
 extern void **_ZNK18SVFootHillPContext9kdContextEv(void *);
 extern long NfcRKVnxuKZy04KWbdFu71Ou(void *, uint32_t, void *, void *, size_t);
 

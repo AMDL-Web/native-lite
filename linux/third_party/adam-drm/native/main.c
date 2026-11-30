@@ -711,14 +711,58 @@ void *preshareCtx = NULL;  /* prefetch 上下文缓存 (adam=="0" 时复用) */
  *   - 每次调用都会重新 getPersistentKey (contentKey 每次会话会变),
  *     但 decryptContext 派生的 kdContext 是 per-track 稳定的。
  */
-void *getKdContext(const char *const adam,
-                                 const char *const uri) {
+/* getPersistentKey() returns an owning shared_ptr, and nothing in the library
+ * drops that reference for us.  wrapper-lite's runtime fixes apply the same
+ * rule here: every fetched persistent key must be released explicitly. */
+static void release_persistent_key(struct shared_ptr *key) {
+    if (!key) return;
+    if (key->ctrl_blk) _ZNSt6__ndk119__shared_weak_count16__release_sharedEv(key->ctrl_blk);
+    key->obj = NULL;
+    key->ctrl_blk = NULL;
+}
+
+static void release_context_owner(struct shared_ptr *owner) {
+    if (!owner) return;
+    if (owner->obj) _ZNSt6__ndk110shared_ptrI18SVFootHillPContextED2Ev(owner);
+    owner->obj = NULL;
+    owner->ctrl_blk = NULL;
+}
+
+/* The prefetch context is cached, so its owning PContext shared_ptr (and the
+ * persistent key it was derived from, when this path fetched it) must remain
+ * alive until the next reset.  Non-prefetch owners are returned through the
+ * caller's owner argument and are released after capture/use. */
+static struct shared_ptr preshareOwner = {.obj = NULL, .ctrl_blk = NULL};
+static struct shared_ptr preshareKey = {.obj = NULL, .ctrl_blk = NULL};
+
+/* Drop both references every decryptContext() result is held by: the returned
+ * shared_ptr and the session controller's context map.  resetAllContexts()
+ * empties the latter.  A captured template is a copy, so this is safe once the
+ * capture has finished; doing it on every reset keeps the FairPlay context
+ * count bounded instead of failing after about 1024 /key captures. */
+static void release_decrypt_ctxs(struct shared_ptr *owner) {
+    release_context_owner(owner);
+    release_context_owner(&preshareOwner);
+    pthread_mutex_lock(&g_ctx_mutex);
+    preshareCtx = NULL;
+    pthread_mutex_unlock(&g_ctx_mutex);
+    _ZN21SVFootHillSessionCtrl16resetAllContextsEv(FHinstance);
+    release_persistent_key(&preshareKey);
+}
+
+/* Extended form of getKdContext.  known, when supplied, is the persistent key
+ * the caller already fetched for this adam/uri; reusing it avoids a second
+ * license round trip inside /key.  Otherwise the key is fetched into fetched,
+ * whose previous contents are released first.  The caller owns *owner and
+ * *fetched on return, except that prefetch ownership is moved into the static
+ * preshareOwner/preshareKey pair. */
+static void *getKdContext_with_owner(const char *const adam,
+                                     const char *const uri,
+                                     struct shared_ptr *owner,
+                                     const struct shared_ptr *known,
+                                     struct shared_ptr *fetched) {
     uint8_t isPreshare = (strcmp("0", adam) == 0);
 
-    /* Fast-path: return cached preshare context if available.
-     * Lock only long enough to read the pointer — the long FairPlay
-     * network operations below must NOT be performed under this lock,
-     * or the recovery worker would block all decryption during reacquisition. */
     if (isPreshare) {
         pthread_mutex_lock(&g_ctx_mutex);
         void *cached = preshareCtx;
@@ -728,17 +772,10 @@ void *getKdContext(const char *const adam,
     }
 
 #ifdef _WIN32
-    /* The Android key-session path assumes a device token exists. If token
-     * acquisition failed, it can throw from the guest library while trying
-     * to negotiate a key. Fail the request cleanly and let auth recover. */
     if (g_dev_token == NULL || g_dev_token[0] == '\0') {
         fprintf(stderr, "[drm] key context unavailable: device token is missing\n");
         return NULL;
     }
-    /* Do not enter the Android key-session path until Windows has a live
-     * FairPlay subscription status. On an empty status vector the guest
-     * library throws while processing the placeholder startup key and its
-     * unwinder crashes the host process. */
     if (!offlineFlag) {
         fprintf(stderr, "[drm] key context unavailable: Windows FairPlay subscription is not active\n");
         return NULL;
@@ -756,33 +793,74 @@ void *getKdContext(const char *const adam,
     union std_string protocolType = new_std_string("simplified");
     union std_string fpsCert = new_std_string(fairplayCert);
 
-    struct shared_ptr persistK = {.obj = NULL};
-    _ZN21SVFootHillSessionCtrl16getPersistentKeyERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEES8_S8_S8_S8_S8_S8_S8_(
-        &persistK, FHinstance, &defaultId, &defaultId, &keyUri, &keyFormat,
-        &keyFormatVer, &serverUri, &protocolType, &fpsCert);
+    const struct shared_ptr *persistK = known;
+    struct shared_ptr fetchedKey = {.obj = NULL, .ctrl_blk = NULL};
+    if ((!persistK || persistK->obj == NULL) && fetched) {
+        release_persistent_key(fetched);
+        _ZN21SVFootHillSessionCtrl16getPersistentKeyERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEES8_S8_S8_S8_S8_S8_S8_(
+            fetched, FHinstance, &defaultId, &defaultId, &keyUri, &keyFormat,
+            &keyFormatVer, &serverUri, &protocolType, &fpsCert);
+        persistK = fetched;
+    } else if (!persistK || persistK->obj == NULL) {
+        _ZN21SVFootHillSessionCtrl16getPersistentKeyERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEES8_S8_S8_S8_S8_S8_S8_(
+            &fetchedKey, FHinstance, &defaultId, &defaultId, &keyUri, &keyFormat,
+            &keyFormatVer, &serverUri, &protocolType, &fpsCert);
+        persistK = &fetchedKey;
+    }
 
-    if (persistK.obj == NULL)
+    if (!persistK || persistK->obj == NULL) {
+        release_persistent_key(&fetchedKey);
         return NULL;
+    }
 
-    struct shared_ptr SVFootHillPContext;
+    struct shared_ptr SVFootHillPContext = {.obj = NULL, .ctrl_blk = NULL};
     _ZN21SVFootHillSessionCtrl14decryptContextERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEERKN11SVDecryptor15SVDecryptorTypeERKb(
-        &SVFootHillPContext, FHinstance, persistK.obj);
+        &SVFootHillPContext, FHinstance, persistK->obj);
 
+    release_persistent_key(&fetchedKey);
     if (SVFootHillPContext.obj == NULL)
         return NULL;
 
     void *kdContext =
         *_ZNK18SVFootHillPContext9kdContextEv(SVFootHillPContext.obj);
 
-    /* Store result under lock so the recovery worker sees a consistent value
-     * if it concurrently resets preshareCtx to NULL. */
     if (kdContext != NULL && isPreshare) {
         pthread_mutex_lock(&g_ctx_mutex);
         preshareCtx = kdContext;
         pthread_mutex_unlock(&g_ctx_mutex);
+        release_context_owner(&preshareOwner);
+        preshareOwner = SVFootHillPContext;
+        if (fetched && fetched->obj) {
+            release_persistent_key(&preshareKey);
+            preshareKey = *fetched;
+            fetched->obj = NULL;
+            fetched->ctrl_blk = NULL;
+        }
+    } else if (owner) {
+        *owner = SVFootHillPContext;
+    } else {
+        /* Legacy callers did not retain the owner.  The session controller's
+         * context map still holds the context; dropping only this returned
+         * reference avoids the extra leak without weakening that map. */
+        release_context_owner(&SVFootHillPContext);
     }
 
     return kdContext;
+}
+
+/*
+ * 派生某 (adam, uri) 的 kdContext (解密上下文)。  This compatibility wrapper
+ * keeps the original two-argument API for the raw decrypt service while using
+ * the owning/shared_ptr-aware implementation above.
+ */
+void *getKdContext(const char *const adam,
+                                 const char *const uri) {
+    struct shared_ptr owner = {.obj = NULL, .ctrl_blk = NULL};
+    struct shared_ptr fetched = {.obj = NULL, .ctrl_blk = NULL};
+    void *kd = getKdContext_with_owner(adam, uri, &owner, NULL, &fetched);
+    release_context_owner(&owner);
+    release_persistent_key(&fetched);
+    return kd;
 }
 
 /*
@@ -798,28 +876,32 @@ volatile unsigned g_decrypt_epoch = 0;
  * here also means no decrypt can run on a context resetAllContexts() is freeing. */
 pthread_mutex_t g_fp_call_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-void refresh_decrypt_ctx(void) {
+/* Caller must hold g_fp_call_mutex.  Having a locked variant lets /key retry
+ * with a refresh while already serialised; calling the public locking wrapper
+ * there would deadlock. */
+static void refresh_decrypt_ctx_locked(void) {
     uint8_t autom = 1;
-    pthread_mutex_lock(&g_fp_call_mutex);
     __atomic_add_fetch(&g_decrypt_epoch, 1, __ATOMIC_SEQ_CST);
 
     /* Request a new playback lease from Apple. */
     _ZN22SVPlaybackLeaseManager12requestLeaseERKb(leaseMgr, &autom);
 
-    /* Tear down all cached FairPlay key contexts so fresh keys are derived. */
-    _ZN21SVFootHillSessionCtrl16resetAllContextsEv(FHinstance);
+    struct shared_ptr none = {.obj = NULL, .ctrl_blk = NULL};
+    release_decrypt_ctxs(&none);
 
-    /* Invalidate the preshare cache under lock before rebuilding it.
-     * Any concurrent getKdContext() call will miss the cache and fall through
-     * to a full key derivation — correct behaviour during recovery. */
-    pthread_mutex_lock(&g_ctx_mutex);
-    preshareCtx = NULL;
-    pthread_mutex_unlock(&g_ctx_mutex);
+    /* Rebuild the prefetch context.  Ownership of its PContext/key moves into
+     * preshareOwner/preshareKey inside getKdContext_with_owner(). */
+    struct shared_ptr owner = {.obj = NULL, .ctrl_blk = NULL};
+    struct shared_ptr fetched = {.obj = NULL, .ctrl_blk = NULL};
+    getKdContext_with_owner("0", "skd://itunes.apple.com/P000000000/s1/e1",
+                            &owner, NULL, &fetched);
+    release_context_owner(&owner);
+    release_persistent_key(&fetched);
+}
 
-    /* Rebuild the preshare context.  getKdContext() will write the new pointer
-     * under g_ctx_mutex internally. */
-    getKdContext("0", "skd://itunes.apple.com/P000000000/s1/e1");
-
+void refresh_decrypt_ctx(void) {
+    pthread_mutex_lock(&g_fp_call_mutex);
+    refresh_decrypt_ctx_locked();
     pthread_mutex_unlock(&g_fp_call_mutex);
     fprintf(stderr, "[!] refreshed context\n");
 }
@@ -1356,7 +1438,12 @@ static char *url_decode(const char *src) {
     return dst;
 }
 
-static char *get_content_key(const char *adamId, const char *keyUri) {
+/* Fetch a persistent key and copy out its content key.  The owning shared_ptr
+ * is handed to the caller so template capture can derive its decrypt context
+ * from the same key instead of making a second license round trip.  The caller
+ * must release_persistent_key() it. */
+static char *get_content_key_persistent(const char *adamId, const char *keyUri,
+                                        struct shared_ptr *persistK) {
     union std_string defaultId = new_std_string(adamId);
     union std_string keyUriStr = new_std_string(keyUri);
     union std_string keyFormat = new_std_string("com.apple.streamingkeydelivery");
@@ -1365,19 +1452,29 @@ static char *get_content_key(const char *adamId, const char *keyUri) {
     union std_string protocolType = new_std_string("simplified");
     union std_string fpsCertStr = new_std_string(fairplayCert);
 
-    struct shared_ptr persistK = {.obj = NULL};
+    release_persistent_key(persistK);
     _ZN21SVFootHillSessionCtrl16getPersistentKeyERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEES8_S8_S8_S8_S8_S8_S8_(
-        &persistK, FHinstance, &defaultId, &defaultId, &keyUriStr, &keyFormat,
+        persistK, FHinstance, &defaultId, &defaultId, &keyUriStr, &keyFormat,
         &keyFormatVer, &serverUri, &protocolType, &fpsCertStr);
 
-    if (persistK.obj == NULL)
+    if (persistK->obj == NULL)
         return NULL;
 
     /* SVFootHillPKey: first field is std::string ckc (= contentKey when offline) */
-    union std_string *pkey = (union std_string *)persistK.obj;
+    union std_string *pkey = (union std_string *)persistK->obj;
     const char *data = std_string_data(pkey);
-    if (!data || !*data) return NULL;
+    if (!data || !*data) {
+        release_persistent_key(persistK);
+        return NULL;
+    }
     return strdup(data);
+}
+
+static char *get_content_key(const char *adamId, const char *keyUri) {
+    struct shared_ptr persistK = {.obj = NULL, .ctrl_blk = NULL};
+    char *ret = get_content_key_persistent(adamId, keyUri, &persistK);
+    release_persistent_key(&persistK);
+    return ret;
 }
 
 static void key_json_error(const int connfd, const char *code, const char *msg) {
@@ -1484,32 +1581,72 @@ static void setup_r1_hook(void) {
 static int capture_content_template(const char *adam, const char *uri,
                                     uint8_t *ctx_out, uint8_t *state_out,
                                     uint64_t *rcx, uint64_t *rax, uint64_t *rdx,
-                                    uint64_t *r9, uint64_t *rbp, int with_refresh) {
-    /* 会话刷新是安全网: 首次尝试不刷新, 失败后带 refresh 重试 */
-    if (with_refresh) refresh_decrypt_ctx();
-    void **kd_ptr = getKdContext(adam, uri);
-    if (!kd_ptr || !*kd_ptr) { fprintf(stderr, "[!] getKdContext failed\n"); return -1; }
+                                    uint64_t *r9, uint64_t *rbp,
+                                    const struct shared_ptr *known,
+                                    int with_refresh) {
+    /* 会话刷新是安全网: 首次尝试不刷新, 失败后带 refresh 重试.  Caller must
+     * hold g_fp_call_mutex; the locked refresh variant avoids self-deadlock. */
+    int rc = -1;
+    struct shared_ptr owner = {.obj = NULL, .ctrl_blk = NULL};
+    struct shared_ptr fetched = {.obj = NULL, .ctrl_blk = NULL};
+
+    if (with_refresh) refresh_decrypt_ctx_locked();
+    void **kd_ptr = (void **)getKdContext_with_owner(adam, uri, &owner, known, &fetched);
+    if (!kd_ptr || !*kd_ptr) {
+        fprintf(stderr, "[!] getKdContext failed\n");
+        goto out;
+    }
     void *kd = *kd_ptr;
     setup_r1_hook();
-    if (!g_r1_hooked) return -1;
+    if (!g_r1_hooked) goto out;
     g_cap_target = kd;
     g_cap_armed = 1;
     g_cap_done = 0;
     uint8_t dummy[64] = {0};
     NfcRKVnxuKZy04KWbdFu71Ou(kd, 5, dummy, dummy, 64);  /* 触发 R1 hook */
     g_cap_armed = 0;
-    if (!g_cap_done) { fprintf(stderr, "[!] R1 capture not triggered\n"); return -1; }
+    if (!g_cap_done) {
+        fprintf(stderr, "[!] R1 capture not triggered\n");
+        goto out;
+    }
     memcpy(ctx_out, g_cap_ctx, 0x8000);
     memcpy(state_out, g_cap_state, 0x2100);
     *rcx = g_cap_rcx; *rax = g_cap_rax; *rdx = g_cap_rdx;
     *r9 = g_cap_r9; *rbp = g_cap_rbp;
-    return 0;
+    rc = 0;
+
+out:
+    /* The template is a copy.  Drop both the caller-visible context reference
+     * and the session controller's context-map reference after every capture
+     * so sustained /key load does not exhaust FairPlay contexts. */
+    release_decrypt_ctxs(&owner);
+    release_persistent_key(&fetched);
+    return rc;
 }
 
-/* Library-mode bridges to the key-server internals.  They intentionally keep
- * the same behaviour as the original 40020 service; callers serialise access. */
+/* Library-mode bridges to the key-server internals.  These functions assume
+ * the caller already holds g_fp_call_mutex. */
+char *native_get_content_key_persistent(const char *adam, const char *uri,
+                                        struct shared_ptr *persistK) {
+    return get_content_key_persistent(adam, uri, persistK);
+}
+
+void native_release_persistent_key(struct shared_ptr *persistK) {
+    release_persistent_key(persistK);
+}
+
 char *native_get_content_key(const char *adam, const char *uri) {
     return get_content_key(adam, uri);
+}
+
+int native_capture_content_template_with_key(const char *adam, const char *uri,
+                                             uint8_t *ctx_out, uint8_t *state_out,
+                                             uint64_t *rcx, uint64_t *rax, uint64_t *rdx,
+                                             uint64_t *r9, uint64_t *rbp,
+                                             const struct shared_ptr *known,
+                                             int with_refresh) {
+    return capture_content_template(adam, uri, ctx_out, state_out,
+                                    rcx, rax, rdx, r9, rbp, known, with_refresh);
 }
 
 int native_capture_content_template(const char *adam, const char *uri,
@@ -1517,7 +1654,7 @@ int native_capture_content_template(const char *adam, const char *uri,
                                     uint64_t *rcx, uint64_t *rax, uint64_t *rdx,
                                     uint64_t *r9, uint64_t *rbp, int with_refresh) {
     return capture_content_template(adam, uri, ctx_out, state_out,
-                                    rcx, rax, rdx, r9, rbp, with_refresh);
+                                    rcx, rax, rdx, r9, rbp, NULL, with_refresh);
 }
 
 
@@ -1592,8 +1729,12 @@ void handle_key_request(const int connfd) {
     }
 
     DRM_DEBUG("[.] key request: adamId=%s uri=%s\n", adamId, uri);
-    char *contentKey = get_content_key(adamId, uri);
+    struct shared_ptr persistK = {.obj = NULL, .ctrl_blk = NULL};
+    pthread_mutex_lock(&g_fp_call_mutex);
+    char *contentKey = get_content_key_persistent(adamId, uri, &persistK);
     if (!contentKey) {
+        release_persistent_key(&persistK);
+        pthread_mutex_unlock(&g_fp_call_mutex);
         free(adamId); free(uri);
         key_json_error(connfd, "500", "key retrieval failed");
         return;
@@ -1607,12 +1748,14 @@ void handle_key_request(const int connfd) {
         uint8_t cap_ctx[0x8000], cap_state[0x2100];
         uint64_t rcx = 0, rax = 0, rdx = 0, r9 = 0, rbp = 0;
         int cap_ok = capture_content_template(adamId, uri, cap_ctx, cap_state,
-                                              &rcx, &rax, &rdx, &r9, &rbp, 0);
+                                              &rcx, &rax, &rdx, &r9, &rbp,
+                                              &persistK, 0);
         if (cap_ok != 0) {
-            /* 首次失败: 带会话刷新重试 */
+            /* 首次失败: 带会话刷新重试; the refresh path fetches a fresh key. */
             fprintf(stderr, "[.] capture without refresh failed, retry with refresh\n");
             cap_ok = capture_content_template(adamId, uri, cap_ctx, cap_state,
-                                              &rcx, &rax, &rdx, &r9, &rbp, 1);
+                                              &rcx, &rax, &rdx, &r9, &rbp,
+                                              NULL, 1);
         }
         if (cap_ok == 0) {
             char ctx_b64[0x8000 * 4 / 3 + 8];
@@ -1635,6 +1778,8 @@ void handle_key_request(const int connfd) {
             DRM_DEBUG("[.] key response +ctx template (adamId=%s)\n", adamId);
         }
     }
+    release_persistent_key(&persistK);
+    pthread_mutex_unlock(&g_fp_call_mutex);
     char *json_body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!json_body) { free(contentKey); free(adamId); free(uri); return; }
@@ -1978,6 +2123,8 @@ static inline void *new_socket_account(void *args)
 
 char* get_account_storefront_id(struct shared_ptr reqCtx) {
     union std_string *region = malloc(sizeof(union std_string));
+    if (!region) return NULL;
+    memset(region, 0, sizeof(union std_string));
     struct shared_ptr urlbag = {.obj = 0x0, .ctrl_blk = 0x0};
     _ZNK17storeservicescore14RequestContext20storeFrontIdentifierERKNSt6__ndk110shared_ptrINS_6URLBagEEE(region, reqCtx.obj, &urlbag);
     const char *region_str = std_string_data(region);
@@ -2016,16 +2163,32 @@ long long getCurrentTimeMillis() {
 }
 
 
-char *get_music_user_token(char *guid, char *authToken, struct shared_ptr reqCtx){
-    uint8_t *ptr = (uint8_t *)calloc(1, 2048);
-    if (!ptr) return NULL;
+/* Build a shared_ptr<HTTPMessage> whose control block is valid enough for
+ * the Android library's internal copy/release cycles.  The original adam-drm
+ * code left both libc++ refcounts at zero; when URLRequest copied and then
+ * released the message, __on_zero_shared() could run while the request was
+ * still using it.  wrapper-lite initializes both counts to one and heap
+ * allocates the block; port that fix here.  The block intentionally stays
+ * allocated, as in wrapper-lite, because the guest may retain references. */
+static struct shared_ptr make_http_message_refcounted(const char *urlstr, const char *methodstr) {
+    uint8_t *ptr = (uint8_t *)calloc(1, 512);
+    if (!ptr) return (struct shared_ptr){.obj = NULL, .ctrl_blk = NULL};
     *(void **)(ptr) =
         &_ZTVNSt6__ndk120__shared_ptr_emplaceIN13mediaplatform11HTTPMessageENS_9allocatorIS2_EEEE +
         2;
+    *(size_t*)(ptr + 8) = 1;   /* __shared_owners_ */
+    *(size_t*)(ptr + 16) = 1;  /* __shared_weak_owners_ */
     struct shared_ptr httpMessage = {.obj = ptr + 32, .ctrl_blk = ptr};
-    union std_string url = new_std_string("https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/createMusicToken");
-    union std_string method = new_std_string("POST");
+    union std_string url = new_std_string(urlstr);
+    union std_string method = new_std_string(methodstr);
     _ZN13mediaplatform11HTTPMessageC2ENSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES7_(httpMessage.obj, &url, &method);
+    return httpMessage;
+}
+
+char *get_music_user_token(char *guid, char *authToken, struct shared_ptr reqCtx){
+    struct shared_ptr httpMessage = make_http_message_refcounted(
+        "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/createMusicToken", "POST");
+    if (!httpMessage.obj) return NULL;
     union std_string contentTypeHeader = new_std_string("Content-Type");
     union std_string contentTypeValue = new_std_string("application/json; charset=UTF-8");
     _ZN13mediaplatform11HTTPMessage9setHeaderERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES9_(httpMessage.obj, &contentTypeHeader, &contentTypeValue);
@@ -2047,7 +2210,7 @@ char *get_music_user_token(char *guid, char *authToken, struct shared_ptr reqCtx
     _ZN13mediaplatform11HTTPMessage11setBodyDataEPcm(httpMessage.obj, body, strlen(body));
     /* NOTE: do NOT free body before run() — new hybris stores pointer, not copy */
     uint8_t *urlRequest = (uint8_t *)calloc(1, 2048);
-    if (!urlRequest) { free(ptr); return NULL; }
+    if (!urlRequest) return NULL;
     _ZN17storeservicescore10URLRequestC2ERKNSt6__ndk110shared_ptrIN13mediaplatform11HTTPMessageEEERKNS2_INS_14RequestContextEEE(urlRequest, &httpMessage, &reqCtx);
     _ZN17storeservicescore10URLRequest3runEv(urlRequest);
     struct shared_ptr *err = _ZNK17storeservicescore10URLRequest5errorEv(urlRequest);
@@ -2079,17 +2242,11 @@ char *get_music_user_token(char *guid, char *authToken, struct shared_ptr reqCtx
 
 
 char* get_dev_token(struct shared_ptr reqCtx) {
-    uint8_t *ptr = (uint8_t *)calloc(1, 2048);
-    if (!ptr) return NULL;
-    *(void **)(ptr) =
-        &_ZTVNSt6__ndk120__shared_ptr_emplaceIN13mediaplatform11HTTPMessageENS_9allocatorIS2_EEEE +
-        2;
-    struct shared_ptr httpMessage = {.obj = ptr + 32, .ctrl_blk = ptr};
-    union std_string url = new_std_string("https://sf-api-token-service.itunes.apple.com/apiToken");
-    union std_string method = new_std_string("GET");
-    _ZN13mediaplatform11HTTPMessageC2ENSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES7_(httpMessage.obj, &url, &method);
+    struct shared_ptr httpMessage = make_http_message_refcounted(
+        "https://sf-api-token-service.itunes.apple.com/apiToken", "GET");
+    if (!httpMessage.obj) return NULL;
     uint8_t *urlRequest = (uint8_t *)calloc(1, 2048);
-    if (!urlRequest) { free(ptr); return NULL; }
+    if (!urlRequest) return NULL;
     _ZN17storeservicescore10URLRequestC2ERKNSt6__ndk110shared_ptrIN13mediaplatform11HTTPMessageEEERKNS2_INS_14RequestContextEEE(urlRequest, &httpMessage, &reqCtx);
     union std_string clientIdName = new_std_string("clientId");
     union std_string clientIdValue = new_std_string("musicAndroid");
