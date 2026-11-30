@@ -96,6 +96,7 @@ bool initialized = false;
 // dedicated slot instead, mirroring wrapper-lite's global prefetch owner.
 std::unique_ptr<native_lite::LaneCache<Entry>> lanes;
 Entry prefetch;
+unsigned long long leaseEpoch = 1;
 constexpr size_t defaultLruLimit = 16;
 constexpr const char* prefetchAdam = native_lite::kPrefetchAdam;
 constexpr const char* prefetchUri = native_lite::kPrefetchUri;
@@ -157,6 +158,7 @@ void resetLocked(bool requestLeaseFirst, bool rebuildPrefetch) {
     if (requestLeaseFirst && symbols.request_lease) {
         unsigned char automatic = 1;
         symbols.request_lease(leaseManager(), &automatic);
+        leaseEpoch++;
     }
     releasePrefetchLocked();
     for (Entry& entry : lanes->entries()) releasePContext(&entry.owner);
@@ -347,6 +349,11 @@ void native_key_contexts_refresh() {
 unsigned long long native_key_contexts_epoch() {
     std::lock_guard<std::mutex> lock(fpMutex);
     return lanes ? lanes->generation() : 0;
+}
+
+unsigned long long native_key_contexts_lease_epoch() {
+    std::lock_guard<std::mutex> lock(fpMutex);
+    return leaseEpoch;
 }
 
 int native_key_contexts_count() {

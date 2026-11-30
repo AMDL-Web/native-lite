@@ -4,6 +4,7 @@
 #include "template_capture.h"
 #include "guest_threads.h"
 #include "../../../../common/guest_watchdog.hpp"
+#include "../../../../common/key_lane_cache.hpp"
 #include "../../../../common/process_stats.hpp"
 #include "httplib.h"
 #include "arm-reference/cJSON.h"
@@ -24,6 +25,16 @@ extern "C" void* __loader_dlsym(void*, const char*, const void*);
 
 namespace {
 std::mutex playbackMutex;
+
+struct PrefetchTemplateCache {
+    std::mutex mu;
+    bool valid = false;
+    unsigned long long leaseEpoch = 0;
+    std::chrono::steady_clock::time_point capturedAt{};
+    NativeArm64Template tmpl;
+};
+PrefetchTemplateCache prefetchTemplateCache;
+constexpr auto prefetchTemplateTTL = std::chrono::hours(6);
 
 std::string jsonString(cJSON* root) {
     char* text = cJSON_PrintUnformatted(root);
@@ -217,7 +228,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
         cJSON_AddItemToObject(data, "capabilities", capabilities);
         /* A lease refresh invalidates every key template, the arm64 ones included:
          * clients cache a template only while this epoch stays the same. */
-        cJSON_AddNumberToObject(data, "keyEpoch", double(native_key_contexts_epoch()));
+        cJSON_AddNumberToObject(data, "keyEpoch", double(native_key_contexts_lease_epoch()));
         res.set_content(jsonSuccess(data), "application/json");
     });
 
@@ -312,14 +323,41 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
             return;
         }
         const int timeout = native_lite::guest_timeout_ms("NATIVE_GUEST_KEY_TIMEOUT_MS", 30000);
+        const bool isPrefetch = native_lite::isPrefetchLane(adamId.c_str()) &&
+                                keyUri == native_lite::kPrefetchUri;
         NativeArm64Template tmpl;
         std::string failure;
         bool ok = false;
-        bool finished = native_lite::run_guest_bounded<int>("key", timeout,
-            [&]() { ok = native_capture_arm64_template(library, base, runtime_dir.c_str(),
-                                                      adamId.c_str(), keyUri.c_str(), &tmpl, &failure);
-                    return 0; },
-            nullptr);
+        bool finished = true;
+        if (isPrefetch) {
+            std::lock_guard<std::mutex> lock(prefetchTemplateCache.mu);
+            const auto now = std::chrono::steady_clock::now();
+            const unsigned long long curLease = native_key_contexts_lease_epoch();
+            if (prefetchTemplateCache.valid &&
+                prefetchTemplateCache.leaseEpoch == curLease &&
+                (now - prefetchTemplateCache.capturedAt) < prefetchTemplateTTL) {
+                tmpl = prefetchTemplateCache.tmpl;
+                ok = true;
+            } else {
+                finished = native_lite::run_guest_bounded<int>("key", timeout,
+                    [&]() { ok = native_capture_arm64_template(library, base, runtime_dir.c_str(),
+                                                              adamId.c_str(), keyUri.c_str(), &tmpl, &failure);
+                            return 0; },
+                    nullptr);
+                if (finished && ok) {
+                    prefetchTemplateCache.tmpl = tmpl;
+                    prefetchTemplateCache.leaseEpoch = native_key_contexts_lease_epoch();
+                    prefetchTemplateCache.capturedAt = std::chrono::steady_clock::now();
+                    prefetchTemplateCache.valid = true;
+                }
+            }
+        } else {
+            finished = native_lite::run_guest_bounded<int>("key", timeout,
+                [&]() { ok = native_capture_arm64_template(library, base, runtime_dir.c_str(),
+                                                          adamId.c_str(), keyUri.c_str(), &tmpl, &failure);
+                        return 0; },
+                nullptr);
+        }
         if (!finished) {
             res.status = 503;
             res.set_content(jsonError(503, "guest key capture timed out"), "application/json");

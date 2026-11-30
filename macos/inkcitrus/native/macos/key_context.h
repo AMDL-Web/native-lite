@@ -8,6 +8,9 @@ int native_key_context_decrypt(const char* adam_id, const char* key_uri,
 void native_key_contexts_reset();
 void native_key_contexts_refresh();
 unsigned long long native_key_contexts_epoch();
+/* Lease refresh epoch: increments only when a new Apple lease is requested,
+ * unlike native_key_contexts_epoch() which also bumps on local map resets. */
+unsigned long long native_key_contexts_lease_epoch();
 int native_key_contexts_count();
 /* 1 when the shared prefetch lane currently holds a live owner+context. */
 int native_key_contexts_prefetch_cached();
