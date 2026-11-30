@@ -56,11 +56,14 @@ for dll in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll; do
   cp -f "$src" "$OUT_DIR/$dll"
 done
 
-# Android libraries: inputs, copied verbatim.
+# Android libraries: inputs, copied verbatim (generating libdl.so stub if missing).
 shopt -s nullglob
 android_libs=("$RUNTIME_ROOT/rootfs/system/lib64"/*.so)
 [ ${#android_libs[@]} -gt 0 ] || { echo "no Android .so files to package" >&2; exit 2; }
 cp -f "${android_libs[@]}" "$OUT_DIR/rootfs/system/lib64/"
+if [ ! -f "$OUT_DIR/rootfs/system/lib64/libdl.so" ] && command -v python3 >/dev/null 2>&1; then
+  python3 "$SRC_ROOT/scripts/make-libdl-stub.py" "$OUT_DIR/rootfs/system/lib64/libdl.so"
+fi
 if [ -d "$RUNTIME_ROOT/rootfs/data" ]; then
   mkdir -p "$OUT_DIR/rootfs/data"
   cp -a "$RUNTIME_ROOT/rootfs/data/." "$OUT_DIR/rootfs/data/" 2>/dev/null || true
