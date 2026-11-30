@@ -123,19 +123,27 @@ NATURALLY_32 = {  # w-form operations whose result cannot exceed 32 bits
 def evalConst(rhs):
     """Fold an emitted right-hand side that is built only from constants."""
     text = rhs.replace('&^', '& ~')
-    if re.search(r'[A-Za-z_]', text.replace('0x', '')):
+    # Only arithmetic over literals is allowed: eval with no builtins, so any
+    # surviving identifier (a register like x5) raises NameError and returns
+    # None. Do not reject hex digits a-f as identifiers.
+    if re.search(r'\b(?!0x)[a-zA-Z_][a-zA-Z0-9_]*\b', text):
         return None
     try:
         value = eval(text, {'__builtins__': {}}, {})
     except Exception:
         return None
+    if isinstance(value, bool):
+        return None
     return int(value) & 0xffffffffffffffff
 
 def noteAssignment(s):
-    m = re.match(r'(x\d+) = (.*?)(?:\s*//\s*(\w+))?$', s)
+    # The trailing // mnemonic comment can hold several words (movk w9, #0x9e, lsl #16),
+    # so split it off before parsing instead of trying to match it as one word.
+    body = s.split(' //', 1)[0].strip()
+    m = re.match(r'(x\d+) = (.*)$', body)
     if not m:
         return
-    dst, rhs, mnemonic = m.group(1), m.group(2), m.group(3) or ''
+    dst, rhs = m.group(1), m.group(2)
     r = int(dst[1:])
     if r >= 31:
         return
@@ -452,9 +460,10 @@ for idx, step in enumerate(trace):
                 # sp never moves in a block, so its slot is a constant offset
                 index_src = '0x%x' % ((bval + disp) - rbase)
             else:
-                # any other base is a value the block computes: keep the
-                # subtraction, or the offset baked from one run would be wrong
-                # for every other one
+                # any other base is a value the block computes (a table-slice
+                # pointer): keep the subtraction against the template base, or the
+                # offset baked from one capture would be wrong for every other one
+                # (ctxBase-spBase is not fixed across licenses).
                 index_src = 'uint64(x%d + %d - m.%sBase)' % (reg_num(basereg), disp, region)
         else:
             if region == 'blk':
