@@ -113,7 +113,7 @@ int main(int argc,char**argv){if(argc<2)return 2;linker::init();std::unordered_m
  if(parse(4,args,(void*)(base+0x22d68))!=0)return 1;
  std::string identity;std::string idPath=std::string(argv[4])+"/device-id";{std::ifstream f(idPath);f>>identity;}
  if(identity.size()!=16 || identity[0]=='0' || identity.find_first_not_of("0123456789abcdef")!=std::string::npos){unsigned char bytes[8];do{arc4random_buf(bytes,8);}while(bytes[0]<16);char hex[17];for(int i=0;i<8;i++)std::snprintf(hex+2*i,3,"%02x",bytes[i]);identity=hex;std::ofstream(idPath)<<identity;chmod(idPath.c_str(),0600);}
- const char* device[]={"Music","4.9","Android","10","MyGo Desktop","7663313","en-US","en-US",identity.c_str()};
+ const char* device[]={"Music","5.0.2","Android","10","Pixel 8","7663314","en-US","en-US",identity.c_str()};
  std::memcpy((void*)(base+0x22e88),device,sizeof(device));
  auto init=(void(*)())(base+0x10a90);init();
  struct Context{void* obj;void* control;};
@@ -154,7 +154,7 @@ int main(int argc,char**argv){if(argc<2)return 2;linker::init();std::unordered_m
  }
  clear_memory(password.data(),password.size());clear_memory(username.data(),username.size());
  native_auth_finish();native_auth_result(outcome,ok,lastStage,argv[4]);
- if(ok && std::string(argv[3])=="--license-probe"){
+ if((ok||outcome.accepted) && std::string(argv[3])=="--license-probe"){
   char line[8192]{};if(!std::cin.getline(line,sizeof(line)))return 1;auto plan=cJSON_Parse(line);if(!plan)return 1;
   auto id=cJSON_GetObjectItemCaseSensitive(plan,"trackID"),uris=cJSON_GetObjectItemCaseSensitive(plan,"uris");if(!cJSON_IsString(id)||strlen(id->valuestring)>20||strspn(id->valuestring,"0123456789")!=strlen(id->valuestring)||!cJSON_IsArray(uris)||cJSON_GetArraySize(uris)>4){cJSON_Delete(plan);return 1;}
   auto open=(void*(*)(const char*,const char*))(base+61628);bool all=true;

@@ -87,3 +87,160 @@ core-loader android-arm64 wrapper-main --resume-session /tmp/native-lite-session
 ```
 
 Interpretation: this is strong evidence that the arm64 Android runtime can use the copied x86_64 wrapper session's account database and reach the playback-lease stage on macOS. The failure is after lease return, in InkCitrus's token extraction/persistence path (`native_account_tokens` returns false without saying which step). Next: instrument only boolean/length diagnostics, never token values, to identify whether storefront, dev-token HTTP, GUID, or createMusicToken fails.
+
+## Detailed findings checkpoint (2026-11-30, before further RE)
+
+### Token probe after instrumentation
+
+Instrumented only safe booleans/lengths in `native_tokens.cpp` (no token values). Re-running `--resume-session` on the private merged copy:
+
+- storefront extraction: ok, length 11
+- dev-token HTTP response: body length 320, token field length 282
+- GUID object/data: ok, data length 111
+- createMusicToken HTTP response: body length 89, but no `music_token` field
+- result: still exit 1 at `account_tokens`
+
+Interpretation: arm64 context can perform authenticated-ish network requests with the copied account DB, but Apple does not issue a fresh music user token in this converted-session setup. Need inspect only response keys/error classification, never body values.
+
+### License probe experiment
+
+Patched local copy so `--license-probe` can run even when music-token refresh fails, because playback license setup may not need that token. Both prefetch and a real-looking test URI fail identically:
+
+```sh
+printf '%s\n' '{"trackID":"0","uris":["skd://itunes.apple.com/P000000000/s1/e1"]}' |
+  core-loader android-arm64 wrapper-main --license-probe /tmp/native-lite-session-test/merged
+printf '%s\n' '{"trackID":"1720704575","uris":["skd://itunes.apple.com/1720704575/c23"]}' |
+  core-loader android-arm64 wrapper-main --license-probe /tmp/native-lite-session-test/merged
+```
+
+Both reach `license_context`, then abort with uncaught `SVError: Invalid CKC error.` Crash frame path includes `wrapper-main` offset `0xe720` (inside/near `getPersistentKey` ASM thunk) and `libandroidappmusic.so` offset `0x20c6f8`. `translatedSyscalls` rises from 6 to 12. This is not a loader crash; it is an Apple/native-library license error.
+
+### wrapper-main layout facts
+
+`wrapper-main` is an arm64 ELF PIE and is **not stripped**. Useful symbols:
+
+- `main` 0x102d0
+- `init_ctx` 0x10bbc
+- `getKdContext` 0xf0bc (the address InkCitrus calls as `base+61628`)
+- `getFootHillInstance` 0xe770
+- `handle` 0xede0 (sample decrypt helper used by InkCitrus)
+- `get_guid` 0xfbc4
+- `get_m3u8_method_download` 0xf310, `get_m3u8_method_play` 0xf4c0
+- `offline_available` 0x10240
+- ASM import thunks around 0xe688-0xec10, including getPersistentKey/decryptContext/requestContext/device GUID.
+
+`init_ctx` disassembly shows upstream uses the configured base directory path directly for `RequestContextConfig.setBaseDirectoryPath` and `setFairPlayDirectoryPath`; unlike AMDL wrapper-lite it does **not** clearly construct `<base>/mpl_db` in the visible flow before `newRequestContext`. This explains why upstream-created sessions put sqlite files at the session root. However string `/mpl_db` exists and the exact path logic still needs confirmation (`strcat_b` at 0xec74 and data references around 0x10c08 must be decoded). Current merged copy flattening was a hypothesis, not proven correct.
+
+## arm64 `/key` template reverse-engineering notes
+
+### x86_64 known capture
+
+AMDL wrapper-lite hooks `libCoreLSKD.so + 0x1d5709` with Dobby. At that instruction:
+
+```asm
+movzbl 0x2ee0(%r9,%rcx), %ecx
+```
+
+This corresponds exactly to Go Temari `round1_mid`:
+
+```go
+rcx_3 := ctxb(ctx, 0x2ee0+uint(rcx_2&255))
+```
+
+The hook captures:
+
+- 0x8000 bytes from `r9` = white-box ctx table
+- 0x2100 bytes from `rbp-0x2000` = raw x86 stack state
+- low bits of rcx/rax/rdx/r9/rbp as round-1 entry values
+
+`fairplay/template.go` treats state slots as `state[off] = littleendian32(captured[0x2000-off])`, confirming that the state blob is raw x86 frame memory with rbp-relative negative offsets.
+
+### arm64 libCoreLSKD static evidence
+
+arm64 exported white-box entry:
+
+- x86_64 `eVUCZ4SeNTKAd2o` at 0x1b08b0
+- arm64 `eVUCZ4SeNTKAd2o` at 0x1c1134
+- `NfcRKVnxuKZy04KWbdFu71Ou` is exported by `libandroidappmusic.so`, not libCoreLSKD: x86 0x427da0, arm64 0x42feec.
+
+In arm64 `eVUC...`, exact table constants appear around 0x1e060c-0x1e0634:
+
+```asm
+1e0608 mov w10, #0x2dd0
+1e060c mov w11, #0x2ee0
+1e0618 mov w12, #0x2ff0
+1e061c mov w15, #0x3410
+1e0620 mov w16, #0x3840
+1e062c mov w17, #0x3950
+1e0630 mov w0,  #0x3d70
+1e0634 mov w3,  #0x4180
+...
+1e0718 add x9, x28, x10 ; x28+0x2dd0 -> sp+0x2760
+1e0720 add x9, x28, x11 ; x28+0x2ee0 -> sp+0x27a8
+1e0728 add x9, x28, x12 ; x28+0x2ff0 -> sp+0x2730
+1e0730 add x9, x28, x15 ; x28+0x3410 -> sp+0x2728
+1e0738 add x9, x28, x16 ; x28+0x3840 -> sp+0x2790
+1e0740 add x9, x28, x17 ; x28+0x3950 -> sp+0x2710
+```
+
+Later `ldr x13, [sp,#0x27a8]` followed by `ldrb` at 0x1e9a78/0x1e9a88 reads the same logical `ctx+0x2ee0+index` table area. Thus the ctx table memory layout is likely the same on arm64 and can be captured as `x13-0x2ee0` at such an instruction (or better by capturing x28/table base earlier).
+
+However raw stack-state layout almost certainly differs across architectures. The x86 template format is not merely a logical serialization; it depends on x86 rbp-relative compiler layout. Therefore an arm64 template compatible byte-for-byte with existing x86 Temari cannot be produced by copying the arm64 stack blindly. Options:
+
+1. map each logical x86 state slot to the corresponding arm64-local variable/storage slot and reserialize into x86 layout (requires careful RE);
+2. write an arm64-native Temari variant whose state layout and round transcription are derived from arm64 instructions (large but principled);
+3. do not use templates on macOS arm64: keep per-sample decryption in-process through `Nfc...` and add a new backend/protocol adaptation upstream (breaks “unchanged consumers” goal unless hidden behind `/key` emulation);
+4. run x86 libs under Rosetta (preserves template format) if Rosetta and syscall emulation/hooking are viable.
+
+### x86 inner function facts
+
+`eVUC...` export is a small obfuscated dispatcher. The real inner white-box routine starts around x86 0x1b0990, allocates `0x1ea28` stack, executes `rdtsc` early, uses rbp-negative slots. arm64 corresponding large routine starts around 0x1c1214, allocates about `0x1fc00` stack. This supports the “different frame layout” concern.
+
+
+## M2 breakthrough: converted x86 session resumes on arm64 (2026-11-30)
+
+Root cause of the earlier `createMusicToken` failure was device identity mismatch. InkCitrus hard-coded upstream `Music/4.9/Android/10/MyGo Desktop/7663313`; the copied AMDL wrapper-lite session was created as `Music/5.0.2/Android/10/Pixel 8/7663314` plus its persisted Android ID. Patch in local `core_loader.cpp`:
+
+```cpp
+const char* device[]={"Music","5.0.2","Android","10","Pixel 8","7663314","en-US","en-US",identity.c_str()};
+```
+
+A fresh private merged copy then resumes successfully:
+
+```sh
+core-loader android-arm64 wrapper-main --resume-session /tmp/native-lite-session-test2/merged
+# exit 0
+# cachedAccountPresent:true
+# leaseReturned, translatedSyscalls:17
+# storefront ok length 11
+# devToken response body length 320, field length 282
+# guid object/data ok, data length 111
+# musicToken response body length 263, field length 244
+# authResult nativeSignInVerified:true, accountAccepted:true
+```
+
+No token values were printed. This is M2 evidence: the arm64 native runtime can use a copied x86_64 wrapper-lite session on macOS once the device identity matches. Layout recipe used for this test:
+
+1. copy the instance root files into a private 0700 directory;
+2. flatten/copy `mpl_db/*.sqlitedb*` into that same directory because upstream `wrapper-main` uses raw base-dir layout differently from AMDL wrapper-lite;
+3. copy `ANDROID_ID` to `device-id` because InkCitrus uses that filename;
+4. patch the device identity array as above.
+
+Open question: which parts of step 2 are strictly required; upstream `init_ctx` uses `<base>/mpl_db` for RequestContext construction but raw `<base>` for config/FairPlay. The successful test used the flattened superset.
+
+## Real-song license context (2026-11-30)
+
+Using cached tokens only inside a local harness (never printed), queried the CN catalog for one song, fetched its enhanced-HLS master/media playlist internally, and extracted only the public `skd://` key URIs. The chosen song was 晴天 / 周杰伦, adamId `535824738`; playlist key URIs included the prefetch URI and `skd://itunes.apple.com/p1410342791/c22`. The earlier hard-coded `1720704575/c23` was simply not a valid CN-storefront key target for this account.
+
+Result of `--license-probe` with the real adamId/URI is recorded below in the command output; if `contextCreated:true`, the arm64 native runtime can create a real FairPlay decrypt context from the converted session.
+
+## Real FairPlay license context result
+
+`--license-probe` with adamId `535824738` and URI `skd://itunes.apple.com/p1410342791/c22` exited 0. Both contexts were created:
+
+```json
+{"event":"licenseContext","prefetch":true,"contextCreated":true,"translatedSyscalls":23}
+{"event":"licenseContext","prefetch":false,"contextCreated":true,"translatedSyscalls":32}
+```
+
+Thus M2 is fully evidenced for session/FairPlay context creation. This does not yet prove `/key` template capture or sample decryption.
