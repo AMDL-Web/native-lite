@@ -779,6 +779,12 @@ int drm_lib_is_recovery_active(void)
     return is_recovery_active();
 }
 
+unsigned drm_lib_key_context_epoch(void)
+{
+    extern volatile unsigned g_decrypt_epoch;
+    return __atomic_load_n(&g_decrypt_epoch, __ATOMIC_SEQ_CST);
+}
+
 /* ── drm_lib_debug_enabled ──────────────────────────────────────────────────*/
 
 int drm_lib_debug_enabled(void)

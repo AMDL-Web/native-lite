@@ -868,8 +868,9 @@ void *getKdContext(const char *const adam,
  * 在 40020 key server 捕获 content 模板前调用, 把 FHinstance 会话归一化到
  * 与真实解密流程一致的状态 (否则 standalone 的 ctx/r1_entry 会不一致)。
  */
-/* Bumped on every recovery refresh so callers can drop cached key contexts. */
-volatile unsigned g_decrypt_epoch = 0;
+/* Bumped on every recovery refresh so callers can drop cached key contexts.
+ * Starts at 1 so /status keyEpoch is always nonzero after init. */
+volatile unsigned g_decrypt_epoch = 1;
 
 /* Serialises every call into Apple's FairPlay code (key opens, sample decrypts,
  * this reset), as handle() does by serving one connection at a time. Holding it
