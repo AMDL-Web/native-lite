@@ -258,7 +258,7 @@ linker::init();std::unordered_map<std::string,void*> libc={
 
  if(ok && std::string(argv[3])=="--serve"){
   int port=argc>5?atoi(argv[5]):10020;
-  return native_server_run(core,base,cachedAccount,argv[4],port);
+  return native_server_run(core,base,cachedAccount,argv[4],argv[1],port);
  }
  if(ok && std::string(argv[3])=="--capture-template"){
   const char* captureAdam=getenv("CAPTURE_ADAM");const char* captureUri=getenv("CAPTURE_URI");const char* captureOut=getenv("CAPTURE_OUT");if(!captureAdam||!captureUri||!captureOut)return 2;

@@ -168,8 +168,18 @@ WebTokenBundle readWebTokens(const std::string& sessionDir) {
 }
 }
 
-int native_server_run(void* library, uintptr_t base, NativeShared, const std::string& sessionDir, int port) {
-    std::string runtime_dir = std::getenv("NATIVE_RUNTIME_DIR") ? std::getenv("NATIVE_RUNTIME_DIR") : "";
+int native_server_run(void* library, uintptr_t base, NativeShared, const std::string& sessionDir,
+                      const std::string& runtimeDir, int port) {
+    /* The runtime directory comes from the command line; the environment variable
+     * is only a fallback for a launcher that cannot pass it. */
+    std::string runtime_dir = runtimeDir;
+    if (runtime_dir.empty()) {
+        const char* env = std::getenv("NATIVE_RUNTIME_DIR");
+        if (env) runtime_dir = env;
+    }
+    if (runtime_dir.empty()) {
+        std::fprintf(stderr, "[WARN] no runtime directory: /key capture will be unavailable\n");
+    }
     auto play = reinterpret_cast<char*(*)(void*, unsigned long)>(base + 0xf4c0);
     auto download = reinterpret_cast<char*(*)(void*, void*, unsigned long)>(base + 0xf310);
     if (!native_key_contexts_init(library, base)) {
