@@ -9,6 +9,8 @@ void native_key_contexts_reset();
 void native_key_contexts_refresh();
 unsigned long long native_key_contexts_epoch();
 int native_key_contexts_count();
+/* 1 when the shared prefetch lane currently holds a live owner+context. */
+int native_key_contexts_prefetch_cached();
 int native_decrypt_fd(void* library, uintptr_t wrapper_main_base, int fd);
 
 struct NativeFreshKeyContext {

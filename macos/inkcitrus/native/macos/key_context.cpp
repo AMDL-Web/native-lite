@@ -1,9 +1,11 @@
 #include "key_context.h"
+#include "../../../../common/key_lane_cache.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -88,12 +90,15 @@ Symbols symbols;
 void* guestLibrary = nullptr;
 uintptr_t wrapperBase = 0;
 bool initialized = false;
-unsigned long long epoch = 0;
-std::list<Entry> lru;
-std::unordered_map<std::string, std::list<Entry>::iterator> lruIndex;
+
+// Ordinary lanes live in a bounded LRU; the prefetch lane does not (see
+// common/key_lane_cache.hpp for why).  Its owner/key are kept in this
+// dedicated slot instead, mirroring wrapper-lite's global prefetch owner.
+std::unique_ptr<native_lite::LaneCache<Entry>> lanes;
+Entry prefetch;
 constexpr size_t defaultLruLimit = 16;
-constexpr const char* prefetchAdam = "0";
-constexpr const char* prefetchUri = "skd://itunes.apple.com/P000000000/s1/e1";
+constexpr const char* prefetchAdam = native_lite::kPrefetchAdam;
+constexpr const char* prefetchUri = native_lite::kPrefetchUri;
 
 size_t lruLimit() {
     const char* raw = getenv("NATIVE_KD_LRU");
@@ -102,13 +107,6 @@ size_t lruLimit() {
     unsigned long v = strtoul(raw, &end, 10);
     if (end == raw || v == 0 || v > 128) return defaultLruLimit;
     return static_cast<size_t>(v);
-}
-
-std::string cacheKey(const char* adam, const char* uri) {
-    std::string key(adam ? adam : "");
-    key.push_back('\n');
-    key += uri ? uri : "";
-    return key;
 }
 
 void* fhInstance() {
@@ -133,51 +131,44 @@ void releasePContext(SharedPtr* owner) {
     owner->ctrl = nullptr;
 }
 
+void* openPrefetchLocked();
+
+void releasePrefetchLocked() {
+    /* Owner before reset, key after it: SVFootHillPContext reads the CKC
+     * through the key object, so the key must outlive the context the
+     * controller map is still holding until resetAllContexts() empties it. */
+    releasePContext(&prefetch.owner);
+    prefetch.kd = nullptr;
+}
+
+void releasePrefetchKeyLocked() {
+    releasePersistentKey(&prefetch.key);
+    prefetch.adam.clear();
+    prefetch.uri.clear();
+}
+
 /* Every decryptContext() is referenced twice: by the returned shared_ptr and
  * by SVFootHillSessionCtrl's context map.  Dropping only one side is what
  * allowed upstream wrapper-main to accumulate hundreds of contexts.  Clearing
  * an entry therefore means dropping our owner/key refs and then resetting the
- * controller map; resetAllContexts() invalidates every kd pointer in lru. */
+ * controller map; resetAllContexts() invalidates every kd pointer, including
+ * the prefetch owner's. */
 void resetLocked(bool requestLeaseFirst, bool rebuildPrefetch) {
     if (requestLeaseFirst && symbols.request_lease) {
         unsigned char automatic = 1;
         symbols.request_lease(leaseManager(), &automatic);
     }
-    for (Entry& entry : lru) releasePContext(&entry.owner);
+    releasePrefetchLocked();
+    for (Entry& entry : lanes->entries()) releasePContext(&entry.owner);
     if (symbols.reset_contexts && fhInstance()) symbols.reset_contexts(fhInstance());
-    for (Entry& entry : lru) releasePersistentKey(&entry.key);
-    lru.clear();
-    lruIndex.clear();
-    ++epoch;
+    releasePrefetchKeyLocked();
+    for (Entry& entry : lanes->entries()) releasePersistentKey(&entry.key);
+    lanes->clear();
+    lanes->bumpGeneration();
     if (rebuildPrefetch) {
         /* A failed open after reset is left empty; callers retry on demand. */
-        Entry entry;
-        entry.adam = prefetchAdam;
-        entry.uri = prefetchUri;
-        StdString adam = androidString(entry.adam.c_str());
-        StdString uri = androidString(entry.uri.c_str());
-        StdString keyFormat = androidString("com.apple.streamingkeydelivery");
-        StdString keyFormatVer = androidString("1");
-        StdString serverUri = androidString("https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps");
-        StdString protocolType = androidString("simplified");
-        StdString fpsCert = androidString(reinterpret_cast<const char*>(wrapperBase + 0x5ab4));
-        symbols.get_persistent_key(&entry.key, fhInstance(), &adam, &adam, &uri,
-                                   &keyFormat, &keyFormatVer, &serverUri,
-                                   &protocolType, &fpsCert);
-        if (entry.key.obj) {
-            symbols.decrypt_context(&entry.owner, fhInstance(), entry.key.obj);
-            if (entry.owner.obj && symbols.kd_context) {
-                void** slot = symbols.kd_context(entry.owner.obj);
-                entry.kd = slot ? *slot : nullptr;
-            }
-        }
-        if (entry.kd) {
-            lru.push_front(std::move(entry));
-            lruIndex[cacheKey(prefetchAdam, prefetchUri)] = lru.begin();
-        } else {
-            releasePContext(&entry.owner);
-            releasePersistentKey(&entry.key);
-        }
+        void* kd = openPrefetchLocked();
+        (void)kd;
     }
 }
 
@@ -220,15 +211,30 @@ bool acquireLocked(const char* adam, const char* uri, Entry* out, bool keepKey =
     return true;
 }
 
-void* openCachedLocked(const char* adam, const char* uri) {
-    const std::string key = cacheKey(adam, uri);
-    auto found = lruIndex.find(key);
-    if (found != lruIndex.end()) {
-        lru.splice(lru.begin(), lru, found->second);
-        return found->second->kd;
-    }
+/* The prefetch lane is opened through its dedicated owner every time it is
+ * not already valid.  It must never enter the lane LRU: Apple keeps the
+ * prefetch PContext in a process-global owner that resetAllContexts() clears,
+ * so a cached copy would outlive the context it points at (the Windows soak
+ * produced exactly that: correct plaintext until the first prefetch /key,
+ * wrong plaintext afterwards).  Opening again is free while the global context
+ * is valid and is the correct rebuild when it is not. */
+void* openPrefetchLocked() {
+    if (prefetch.kd) return prefetch.kd;
+    Entry entry;
+    entry.adam = prefetchAdam;
+    entry.uri = prefetchUri;
+    if (!acquireLocked(prefetchAdam, prefetchUri, &entry)) return nullptr;
+    if (!entry.kd) return nullptr;
+    prefetch = std::move(entry);
+    return prefetch.kd;
+}
 
-    if (lru.size() >= lruLimit()) {
+void* openCachedLocked(const char* adam, const char* uri) {
+    if (native_lite::isPrefetchLane(adam)) return openPrefetchLocked();
+
+    if (Entry* hit = lanes->find(adam, uri)) return hit->kd;
+
+    if (lanes->needsEviction()) {
         /* resetAllContexts() is the only exposed way to drop the session
          * controller's map references; it invalidates every cached kd pointer,
          * so discard the whole bounded LRU before paying for the next license
@@ -241,10 +247,9 @@ void* openCachedLocked(const char* adam, const char* uri) {
     entry.adam = adam;
     entry.uri = uri;
     if (!acquireLocked(adam, uri, &entry)) return nullptr;
-
-    lru.push_front(std::move(entry));
-    lruIndex[key] = lru.begin();
-    return lru.front().kd;
+    void* kd = entry.kd;
+    if (!lanes->insert(adam, uri, std::move(entry))) return nullptr;
+    return kd;
 }
 
 int readFull(int fd, void* data, size_t size, bool* eof) {
@@ -290,6 +295,7 @@ bool native_key_contexts_init(void* library, uintptr_t base) {
 
     guestLibrary = library;
     wrapperBase = base;
+    if (!lanes) lanes.reset(new native_lite::LaneCache<Entry>(lruLimit()));
     symbols.get_persistent_key = reinterpret_cast<GetPersistentKey>(base + 0xe688);
     symbols.decrypt_context = reinterpret_cast<DecryptContext>(base + 0xe734);
     symbols.kd_context = reinterpret_cast<KdContext>(__loader_dlsym(
@@ -340,18 +346,29 @@ void native_key_contexts_refresh() {
 
 unsigned long long native_key_contexts_epoch() {
     std::lock_guard<std::mutex> lock(fpMutex);
-    return epoch;
+    return lanes ? lanes->generation() : 0;
 }
 
 int native_key_contexts_count() {
     std::lock_guard<std::mutex> lock(fpMutex);
-    return static_cast<int>(lru.size());
+    return lanes ? static_cast<int>(lanes->size()) : 0;
+}
+
+int native_key_contexts_prefetch_cached() {
+    std::lock_guard<std::mutex> lock(fpMutex);
+    return prefetch.kd ? 1 : 0;
 }
 
 bool native_key_context_acquire_fresh(const char* adam, const char* uri,
                                       NativeFreshKeyContext* out) {
     if (!out) return false;
     std::lock_guard<std::mutex> lock(fpMutex);
+    if (native_lite::isPrefetchLane(adam)) {
+        /* The capture probe needs its own owner for the content key; drop the
+         * shared prefetch slot (and every cached lane, which the capture's
+         * release would reset anyway) before taking that owner. */
+        resetLocked(false, false);
+    }
     Entry entry;
     if (!acquireLocked(adam, uri, &entry, true)) return false;
     const char* keyData = androidStringData(reinterpret_cast<const StdString*>(entry.key.obj));

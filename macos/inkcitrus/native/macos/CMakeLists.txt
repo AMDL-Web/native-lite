@@ -12,3 +12,8 @@ target_link_libraries(core-loader PRIVATE linker libc-shim)
 add_executable(native-auth-fake-sdk-tests native_auth_fake_sdk_tests.cpp native_auth.cpp native_auth.S arm-reference/cJSON.c)
 add_executable(file-lock-tests file_lock_tests.cpp file_lock_compat.cpp)
 target_link_libraries(file-lock-tests PRIVATE libc-shim)
+
+# Shared key-lane cache policy regression test (common/key_lane_cache.hpp):
+# proves the prefetch lane is never cached and stale generations are dropped.
+add_executable(key-lane-cache-tests
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/key_lane_cache_tests.cpp)
