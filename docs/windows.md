@@ -279,3 +279,47 @@ The separate Linux hypothesis (the FS-rewriter as the cause of the
 `URLRequest::run` hang) is untouched by this: the Windows sweep is at
 `resync=0` here, which the mechanical Linux port never achieved, so the Linux
 stall is *not* explained by the sweep losing sync on the Windows library set.
+
+## Phase 2 — goal 3: in-process login + 2FA with a fake-SDK test hook (M5)
+
+The native login path already lived in the credential callback in
+`third_party/adam-drm/native/main.c` (HSA2 code → password + code →
+`CredentialsResponse::setResponseType(2)`, cancel on no code). What was missing
+was a way to prove the dangerous part — the answer construction — without
+credentials, and a single implementation shared by production and test.
+
+`native/x64/auth_flow.h` now holds it:
+
+- `native_auth_flow_code_ok`: exactly six ASCII digits;
+- `native_auth_flow_build`: given the password, whether a sign-in is in progress
+  and whether the request advertised HSA2, it produces the exact password to
+  submit, the response type (2 = submit, 0 = cancel) and the flags;
+- `native_auth_flow_wait_code_file`: the manager-driven path — poll
+  `<session>/2fa.txt`, accept the first six digits even with a trailing newline,
+  consume the file, reject a malformed paste instead of spinning.
+
+`credentialHandler` now calls `native_auth_flow_build` with a code provider that
+keeps the three wrapper modes in order: library callback (Go engine) →
+`--code-from-file` (`2fa.txt`, 90 s) → stdin. Nothing about the guest ABI calls
+changed; only the decision and the code plumbing moved into the shared header.
+
+`windows/native/x64/auth_fake_sdk_tests.cpp` fakes the storeservices surface the
+callback uses (fake `CredentialsRequest::requiresHSA2VerificationCode`, fake
+`CredentialsResponse` setters on a bionic-layout string, fake
+`handleCredentialsResponse`) and pushes each answer through it, so the asserted
+values are the ones the SDK would receive:
+
+```text
+{"scenario":"hsa2-code","codeAsked":true,"cancelled":false,"submitted":true,"responseType":2,"passwordShape":true}
+{"scenario":"hsa2-timeout","codeAsked":true,"cancelled":true,"submitted":false,"responseType":0,"passwordShape":true}
+{"scenario":"hsa2-bad-code","codeAsked":true,"cancelled":true,"submitted":false,"responseType":0,"passwordShape":true}
+{"scenario":"hsa2-short-code","codeAsked":true,"cancelled":true,"submitted":false,"responseType":0,"passwordShape":true}
+{"scenario":"no-hsa2","codeAsked":false,"cancelled":false,"submitted":false,"responseType":2,"passwordShape":true}
+{"scenario":"no-sign-in","codeAsked":false,"cancelled":true,"submitted":false,"responseType":0,"passwordShape":true}
+{"fakeSdkAccepted":true,"twoFactorRequested":true,"twoFactorSubmitted":true,"challengeCount":4,"passwordShape":true,"userNameShape":true,"codeFilePath":true,"responseType":2,"scenarios":6,"failures":0}
+```
+
+Run it with `runtime/auth-fake-sdk-tests.exe` (exit 0 = pass). No real account is
+touched: the manager-facing `native-lite-server.exe --login user:pass
+[--code-from-file]` path is unchanged and still the only way to do a real
+sign-in, which this phase did not exercise.

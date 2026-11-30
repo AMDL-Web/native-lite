@@ -78,6 +78,7 @@ static inline int hybris_windows_setenv(const char *name, const char *value,
 #include <sys/stat.h>
 
 #include "import.h"
+#include "auth_flow.h"
 #include "cmdline.h"
 #include "cJSON.h"
 #include "music_token_request.h"
@@ -328,6 +329,40 @@ static void __attribute__((sysv_abi)) dialogHandler(int64_t j, struct shared_ptr
         apInf.obj, &j, &diagResp);
 }
 
+/* The 2FA code source for native_auth_flow_build().  The ordering mirrors the
+ * three wrapper modes: library callback (Go engine), code file (wrapper-manager)
+ * and stdin (interactive CLI). */
+struct auth_code_source {
+    const char *base_dir;
+    int code_from_file;
+};
+
+static int auth_code_provider(void *userdata, int challenge, char *buf, size_t capacity) {
+    struct auth_code_source *src = (struct auth_code_source *)userdata;
+    (void)challenge;
+    if (!buf || capacity < NATIVE_AUTH_FLOW_CODE_LEN + 1) return 0;
+    buf[0] = '\0';
+    if (g_drm_auth_cb) {
+        /* library mode: ask the Go engine for the 2FA code */
+        g_drm_auth_cb("2fa", buf, (int)capacity, g_drm_auth_ud);
+        return buf[0] != '\0';
+    }
+    if (src && src->code_from_file) {
+        fprintf(stderr, "[!] Enter your 2FA code into %s/2fa.txt\n", src->base_dir);
+        fprintf(stderr, "[!] Waiting for input...\n");
+        if (native_auth_flow_wait_code_file(src->base_dir, 90, 1000, buf, capacity)) {
+            fprintf(stderr, "[!] Code file detected! Logging in...\n");
+            return 1;
+        }
+        fprintf(stderr, "[!] Failed to get 2FA Code in 90s. Cancelling sign-in...\n");
+        return 0;
+    }
+    printf("2FA code: ");
+    fflush(stdout);
+    if (scanf("%6s", buf) != 1) buf[0] = '\0';
+    return buf[0] != '\0';
+}
+
 static void __attribute__((sysv_abi)) credentialHandler(struct shared_ptr *credReqHandler,
                               struct shared_ptr *credRespHandler) {
     const uint8_t need2FA =
@@ -343,62 +378,27 @@ static void __attribute__((sysv_abi)) credentialHandler(struct shared_ptr *credR
             credReqHandler->obj)),
         need2FA ? "true" : "false");
 
-    int cancelled = 0;
-    if (!amUsername || !amPassword) {
-        /* Nobody is signing in (the credentials are dropped once a sign-in ends): Apple wants the
-         * account again mid-session, e.g. an expired token. Answering would resubmit an old password
-         * or ask for a code nobody expects; cancel and let the host show its own sign-in. */
-        fprintf(stderr, "[.] credentialHandler: no sign-in in progress, cancelling the request\n");
-        cancelled = 1;
+    if (amPasswordLen && amPassword && strlen(amPassword) > amPasswordLen)
+        amPassword[amPasswordLen] = '\0';
+
+    /* Nobody signed in (credentials are dropped once a sign-in ends) means
+     * Apple is re-asking mid-session: cancel and let the host prompt.  The
+     * answer construction itself is shared with native/auth_fake_sdk_tests. */
+    struct auth_code_source src = {args_info.base_dir_arg, args_info.code_from_file_flag};
+    native_auth_flow_result answer;
+    native_auth_flow_build(&answer, amPassword ? amPassword : "",
+                           (amUsername && amPassword) ? 1 : 0, need2FA ? 1 : 0,
+                           auth_code_provider, &src);
+
+    if (answer.needs_code && answer.code_requested) write_drm_state("WAITING_2FA");
+    if (answer.cancelled) {
+        fprintf(stderr, "[.] credentialHandler: cancelling the request (%s)\n",
+                answer.code_requested ? "no usable verification code"
+                                      : "no sign-in in progress");
         g_auth_cancelled = 1;
         mygo_native_diagnostic("credentials_cancelled", 1);
     }
-    if (!cancelled && amPasswordLen && strlen(amPassword) > amPasswordLen)
-        amPassword[amPasswordLen] = '\0';
-    int passLen = cancelled ? 0 : (int)strlen(amPassword);
-
-    if (need2FA && !cancelled) {
-        write_drm_state("WAITING_2FA");
-        if (g_drm_auth_cb) {
-            /* library mode: ask the Go engine for the 2FA code */
-            char code[16] = {0};
-            g_drm_auth_cb("2fa", code, sizeof(code), g_drm_auth_ud);
-            if (code[0] == '\0') {
-                /* No code: answering with the bare password would only count as another wrong attempt
-                 * at Apple, and repeated ones lock the account. Cancel instead. */
-                cancelled = 1;
-                g_auth_cancelled = 1;
-            } else {
-                strncat(amPassword, code, 6);
-            }
-        } else if (args_info.code_from_file_flag) {
-            fprintf(stderr, "[!] Enter your 2FA code into rootfs/%s/2fa.txt\n", args_info.base_dir_arg);
-            fprintf(stderr, "[!] Example command: echo -n 123456 > rootfs/%s/2fa.txt\n", args_info.base_dir_arg);
-            fprintf(stderr, "[!] Waiting for input...\n");
-            int count = 0;
-            while (1)
-            {
-                if (count >= 20) {
-                    fprintf(stderr, "[!] Failed to get 2FA Code in 60s. Exiting...\n");
-                    exit(0);
-                }
-                char *path = strcat_b(args_info.base_dir_arg, "/2fa.txt");
-                if (file_exists(path)) {
-                    FILE *fp = fopen(path, "r");
-                    fscanf(fp, "%6s", amPassword + passLen);
-                    remove(path);
-                    fprintf(stderr, "[!] Code file detected! Logging in...\n");
-                    break;
-                } else {
-                    sleep(3);
-                    count++;
-                }
-            }
-        } else {
-            printf("2FA code: ");
-            scanf("%6s", amPassword + passLen);
-        }
-    }
+    if (answer.code_submitted) mygo_native_diagnostic("two_factor_submitted", 1);
 
     uint8_t *const ptr = malloc(80);
     memset(ptr + 8, 0, 16);
@@ -408,17 +408,18 @@ static void __attribute__((sysv_abi)) credentialHandler(struct shared_ptr *credR
     struct shared_ptr credResp = {.obj = ptr + 24, .ctrl_blk = ptr};
     _ZN17storeservicescore19CredentialsResponseC1Ev(credResp.obj);
 
-    DRM_DEBUG("[.] credential payload lengths: username=%zu password=%zu\n", amUsername ? strlen(amUsername) : 0, amPassword ? strlen(amPassword) : 0);
-    union std_string username = new_std_string(cancelled ? "" : amUsername);
+    DRM_DEBUG("[.] credential payload lengths: username=%zu password=%zu\n",
+              amUsername ? strlen(amUsername) : 0, answer.password_len);
+    union std_string username = new_std_string(answer.cancelled || !amUsername ? "" : amUsername);
     _ZN17storeservicescore19CredentialsResponse11setUserNameERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE(
         credResp.obj, &username);
 
-    union std_string password = new_std_string(cancelled ? "" : amPassword);
+    union std_string password = new_std_string(answer.password);
     _ZN17storeservicescore19CredentialsResponse11setPasswordERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE(
         credResp.obj, &password);
 
     _ZN17storeservicescore19CredentialsResponse15setResponseTypeENS0_12ResponseTypeE(
-        credResp.obj, cancelled ? 0 : 2);
+        credResp.obj, answer.response_type);
     /* 2 = the second (OK) button, 0 = the first (Cancel) button: AuthenticateFlow::_buttonActionForResponseType
      * maps them to the dialog's buttons, and 0 ends the flow as cancelled. 1 would read as "no answer". */
 

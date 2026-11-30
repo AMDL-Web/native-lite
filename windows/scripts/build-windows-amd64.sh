@@ -105,6 +105,7 @@ COMMON_FLAGS=(
   -I"$SRC_ROOT/third_party/adam-drm"
   -I"$SRC_ROOT/third_party/adam-drm/native"
   -I"$SRC_ROOT/third_party/dobby/include"
+  -I"$SRC_ROOT/native/x64"
 )
 objects=()
 for name in \
@@ -154,6 +155,9 @@ g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" \
   "$SRC_ROOT/key_capture_harness.cpp" \
   -lws2_32 -lwinpthread "${STACK_FLAGS[@]}" \
   -o "$RUNTIME_ROOT/key-capture-harness.exe"
+g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" -I"$SRC_ROOT/native/x64" \
+  "$SRC_ROOT/native/x64/auth_fake_sdk_tests.cpp" \
+  -o "$RUNTIME_ROOT/auth-fake-sdk-tests.exe"
 g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" \
   "$SRC_ROOT/decrypt_sample_harness.cpp" \
   -lws2_32 -lwinpthread "${STACK_FLAGS[@]}" \
@@ -169,7 +173,8 @@ g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" -I"$SRC_ROOT/third_party" \
   -o "$RUNTIME_ROOT/native-lite-server.exe"
 
 echo "[build] complete"
-ls -l "$RUNTIME_ROOT/libhybris-core.dll" \
+ls -l "$RUNTIME_ROOT/auth-fake-sdk-tests.exe" \
+      "$RUNTIME_ROOT/libhybris-core.dll" \
       "$RUNTIME_ROOT/hybris-linker/q.so" \
       "$RUNTIME_ROOT/libdrm_client.dll" \
       "$RUNTIME_ROOT/native-helper.exe" \
