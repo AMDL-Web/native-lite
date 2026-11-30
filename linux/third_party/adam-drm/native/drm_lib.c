@@ -223,20 +223,20 @@ static int fetch_account_tokens(const drm_lib_config_t *cfg, struct shared_ptr r
         snprintf(g_last_auth_error, 256, "Signed in, but Apple returned no dev token");
         return -1;
     }
-    if (g_dev_token) {
-        /* createMusicToken is not just a cosmetic refresh: it is the Android
-         * session proof the playback lease path expects.  Always prefer a
-         * fresh token; keep the copied MUSIC_TOKEN only as a fallback when
-         * Apple or the network refuses the refresh. */
-        DRM_DEBUG("[drm_lib] dev_token ok, get_music_token\n");
+    if (g_dev_token && !g_music_token) {
+        /* Only refresh when there is no usable copied MUSIC_TOKEN. Besides
+         * reducing account churn, this avoids a second parameterized Android
+         * URLRequest during session-reuse init; on the glibc/hybris path that
+         * sequence currently leaves the guest request machinery unable to
+         * complete the next request. */
+        DRM_DEBUG("[drm_lib] dev_token ok, no cached music token; get_music_token\n");
         char *fresh_music = get_music_user_token(get_guid(), g_dev_token, reqCtx);
         if (fresh_music) {
-            free(g_music_token);
             g_music_token = fresh_music;
             fprintf(stderr, "[drm_lib] refreshed MUSIC_TOKEN (%zu bytes)\n", strlen(fresh_music));
-        } else if (g_music_token) {
-            fprintf(stderr, "[drm_lib] createMusicToken failed; using cached MUSIC_TOKEN\n");
         }
+    } else if (g_dev_token) {
+        fprintf(stderr, "[drm_lib] using cached MUSIC_TOKEN; skipping createMusicToken refresh\n");
     } else {
         fprintf(stderr, "[drm_lib] live dev token unavailable; continuing with cached MUSIC_TOKEN\n");
     }
@@ -390,6 +390,26 @@ static int drm_lib_init_impl(const drm_lib_config_t *cfg, int prepare_only)
         }
     }
 
+    /* Cache account tokens */
+    drm_lib_phase("PHASE_ACCOUNT_TOKENS");
+    int trc = fetch_account_tokens(cfg, reqCtx);
+    if (trc != 0 && !(cfg->username && cfg->password)) {
+        /* No password to offer and the stored session did not give tokens: let the library renew the
+         * existing account on its own (AuthenticateFlow::runWithTimeout goes straight to
+         * _authenticateUsingExistingAccount when the account is known). Anything that would need the
+         * user is cancelled by credentialHandler, which finds no credentials. */
+        extern uint8_t mygo_native_account_login(struct shared_ptr ctx);
+        fprintf(stderr, "[drm_lib] stored session gave no tokens; trying a silent sign-in\n");
+        if (mygo_native_account_login(reqCtx))
+            trc = fetch_account_tokens(cfg, reqCtx);
+        else
+            snprintf(g_last_auth_error, 256, "Your Apple session has expired. Sign in again.");
+    }
+    /* Start the playback lease only after the token/account probes it can
+     * otherwise starve.  On the glibc/hybris runtime the first successfully
+     * personalized URLRequest leaves later independent requests unable to
+     * finish; keeping the lease last is a diagnostic workaround, not the TLS
+     * root fix. */
     /* Lease */
     drm_lib_phase("PHASE_PLAYBACK_LEASE");
     DRM_DEBUG("[drm_lib] lease ctor\n");
@@ -411,21 +431,6 @@ static int drm_lib_init_impl(const drm_lib_config_t *cfg, int prepare_only)
     offlineFlag = offline_available();
     DRM_DEBUG("[drm_lib] offline=%d, get_storefront_id\n", offlineFlag);
 
-    /* Cache account tokens */
-    drm_lib_phase("PHASE_ACCOUNT_TOKENS");
-    int trc = fetch_account_tokens(cfg, reqCtx);
-    if (trc != 0 && !(cfg->username && cfg->password)) {
-        /* No password to offer and the stored session did not give tokens: let the library renew the
-         * existing account on its own (AuthenticateFlow::runWithTimeout goes straight to
-         * _authenticateUsingExistingAccount when the account is known). Anything that would need the
-         * user is cancelled by credentialHandler, which finds no credentials. */
-        extern uint8_t mygo_native_account_login(struct shared_ptr ctx);
-        fprintf(stderr, "[drm_lib] stored session gave no tokens; trying a silent sign-in\n");
-        if (mygo_native_account_login(reqCtx))
-            trc = fetch_account_tokens(cfg, reqCtx);
-        else
-            snprintf(g_last_auth_error, 256, "Your Apple session has expired. Sign in again.");
-    }
     if (trc != 0) {
         g_init_result = -1;
 #ifdef _WIN32

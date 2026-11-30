@@ -118,6 +118,62 @@ Reproduced on rog-ts:
 
 Therefore the root cause is not the copied session and not basic outbound networking. The most likely defect is still in the host emulation boundary for Android threading/synchronization, curl/mediaplatform POST state, or C++ object lifetime. It is *not* proven to be caused by the new capture/release fixes: the clean `61dafcd` baseline also hangs with the same session/runtime.
 
+
+### Controlled URLRequest repro matrix (2025-11-30)
+
+`linux/urlrequest_probe_harness.cpp` now isolates `mediaplatform::HTTPMessage` + `storeservicescore::URLRequest` from the token/lease init path. It prints only byte counts, hashes, and small non-secret error bodies. Important results on rog-ts:
+
+| mode / preflight | result |
+|---|---|
+| no preflight, isolated GET/POST token endpoints | usually returns; small error bodies included 26/32/52/345/437 bytes |
+| POST body lengths 100–4000 | all returned with identical response hash; body size is not the trigger |
+| exact createMusicToken-shaped body, with and without lease/storefront | often returned in isolation |
+| local capture server | exact 62-byte POST body arrived; query was `/g?clientId=musicAndroid&version=1`; UA was `Music/5.0.2 Android/10 model/Pixel 8 build/7663314 (dt:66)` |
+| large local/gzip/cache/cookie responses, then POST | later POST returned |
+| real `apiToken` without parameters or with dummy parameters | returned `{"status":"verificationFailure"}` (32 bytes), and a later POST also returned |
+| real `apiToken` with `clientId`/`version` installed through `URLRequest::setRequestParameter` | returned a valid-shaped JSON object (306 bytes; token length 208, clientId length 14), and the next independent POST hung before `URLRequest::run` returned |
+| real `apiToken` with the same query manually present in the URL | returned `verificationFailure`, and a later POST returned |
+| plain preflight + later POST | returned |
+| plain preflight explicitly destroyed with `URLRequestD2Ev` + later POST | later POST hung |
+
+The local capture shows that manual-query and setter-parameter forms emit the same visible path and headers on a non-Apple host. Nevertheless Apple can distinguish them on the real domain: the setter form is the only one observed to produce a valid token response. That implies domain/account-specific personalization inside the guest request stack (not merely visible query serialization). The exact outbound bytes still need a real Android/wrapper-lite control capture; do not treat the Python/direct-host `verificationFailure` as proof of malformed guest serialization.
+
+The most important negative result is that the poison is not explained by response size, gzip, cache/cookie state, request body bytes, object destruction alone, or merely starting the playback lease. The best current invariant is:
+
+> a successful personalized `apiToken` response leaves global or per-thread state such that the next independent guest `URLRequest::run` never completes.
+
+Fresh-token sequences remain sequence-dependent: `fresh-nolease` and `fresh-sf` timed out after `probe start`; `fresh-lease` once returned, but only after the dev-token response did not contain the expected token. This variance is consistent with a threading/TLS/emulation race rather than an application-level HTTP difference.
+
+### Server-order experiment
+
+`drm_lib.c` now prefers a copied `MUSIC_TOKEN` over a live `createMusicToken` refresh during session-reuse init and starts the playback lease only after token probes. This is a diagnostic/account-churn reduction, not a root fix. With those changes init reaches:
+
+1. cached storefront fallback,
+2. dev token available (length logged only),
+3. cached music token accepted,
+4. `PHASE_PLAYBACK_LEASE`,
+
+then still hangs before the HTTP listener. So the lease path itself is independently blocked even when the extra refresh POST is skipped.
+
+### TLS investigation and failed experimental port
+
+The strongest remaining root-cause hypothesis is incorrect Android guest TLS/thread emulation on glibc. Evidence:
+
+- successful personalized requests enter account/domain-specific mediaplatform code that simple error responses do not;
+- failure is sequence/state dependent rather than payload dependent;
+- gdb previously showed >100 short-lived guest threads within seconds;
+- the x64 Windows branch already contains a synthetic guest-TLS backend plus an x86-64 instruction rewriter specifically because Android initial-exec `fs:` accesses cannot use the host thread pointer.
+
+An experimental Linux port of that Windows TLS machinery was attempted in this session: enable the portable pthread-key TLS backend, rewrite `fs:` accesses in selected Apple libraries, allocate near executable stubs with `mmap`, and patch with `mprotect`. It compiled, but even initialization stopped before HTTPMessage/URLRequest construction; the linear instruction sweep emitted multiple `TLS-rewrite: skipping opaque FS-prefix` entries and the runtime hung with six threads. The experiment was reverted and is not active in the build. This does **not** disprove the TLS hypothesis; it shows that the Windows-oriented linear sweep/backend cannot be transplanted mechanically without a correct instruction-boundary decoder, module selection, and a synthetic TLS fixture.
+
+Practical next debugging order:
+
+1. build a tiny Android x86-64 TLS fixture and prove per-thread errno/thread-pointer behavior before loading Apple libraries;
+2. replace the linear sweep with a reliable x86-64 decoder or static analysis grounded in section/symbol boundaries;
+3. decide exactly which guest libraries need rewriting (`libc.so`, `libc++_shared.so`, `libcurl.so`, mediaplatform/storeservices) rather than rewriting everything or only top-level libraries;
+4. use gdbserver as the process parent (not attach-after-the-fact; `ptrace_scope=1` blocks normal attach) and get reliable all-thread backtraces at the hang;
+5. capture wrapper-lite/Android control traffic for the real `apiToken` request before changing query/header serialization again.
+
 ### API status observed before the stricter token refresh change
 
 With cached-token fallback the server reached RUNNING and listened on `127.0.0.1:12340`:
