@@ -43,6 +43,7 @@ typedef int (*key_capture_fn)(const char *, const char *, drm_key_capture_t *);
 typedef void (*key_capture_free_fn)(drm_key_capture_t *);
 typedef int (*decrypt_sample_fn)(const char *, const char *, uint8_t *, uint32_t);
 typedef int (*recovery_active_fn)(void);
+typedef unsigned (*key_context_epoch_fn)(void);
 typedef const char *(*last_error_fn)(void);
 
 static backend_init_fn p_backend_init;
@@ -53,6 +54,7 @@ static key_capture_fn p_key_capture;
 static key_capture_free_fn p_key_capture_free;
 static decrypt_sample_fn p_decrypt_sample;
 static recovery_active_fn p_recovery_active;
+static key_context_epoch_fn p_key_context_epoch;
 static last_error_fn p_last_error;
 
 static std::string g_runtime_dir;
@@ -75,8 +77,23 @@ static std::atomic<time_t> g_next_token_refresh_at{0};
  * keeps answering the endpoints that do not need the guest runtime, so the
  * supervisor can decide to restart it. */
 static std::atomic<bool> g_guest_stuck{false};
+static std::atomic<bool> g_recycle_scheduled{false};
 static int g_guest_call_timeout_ms = 30000;
 static int g_init_timeout_ms = 120000;
+
+static void schedule_process_recycle(const char *what)
+{
+    if (getenv("NATIVE_NO_EXIT_ON_STUCK")) return;
+    if (g_recycle_scheduled.exchange(true)) return;
+    std::string op = what ? what : "guest";
+    std::thread([op]() {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        fprintf(stderr, "[ERROR] guest call timeout in %s; exiting 124 for supervisor restart\n",
+                op.c_str());
+        fflush(stderr);
+        _exit(124);
+    }).detach();
+}
 
 struct GuestCallGate {
     std::mutex mutex;
@@ -136,6 +153,7 @@ static bool guest_call_bounded(const char *what, Fn fn, int timeout_ms = -1)
         g_guest_stuck.store(true);
         fprintf(stderr, "[ERROR] guest call %s exceeded %d ms; marking the guest backend stuck\n",
                 what, timeout_ms);
+        schedule_process_recycle(what);
         return false;
     }
     lock.unlock();
@@ -351,6 +369,44 @@ static void handle_m3u8(const httplib::Request &req, httplib::Response &res) {
     res.set_content(json_success(data), "application/json");
 }
 
+struct PrefetchTemplateCache {
+    std::mutex mu;
+    bool valid = false;
+    unsigned lease_epoch = 0;
+    std::chrono::steady_clock::time_point captured_at{};
+    std::string content_key;
+    uint8_t ctx[0x8000]{};
+    uint8_t state[0x2100]{};
+    uint64_t rcx = 0, rax = 0, rdx = 0, r9 = 0, rbp = 0;
+};
+static PrefetchTemplateCache g_prefetch_cache;
+static constexpr auto kPrefetchTemplateTTL = std::chrono::hours(6);
+
+static std::string format_key_response(const std::string &adamId, const std::string &uri,
+                                       const char *content_key, bool has_template,
+                                       const uint8_t *ctx_bytes, const uint8_t *state_bytes,
+                                       uint64_t rcx, uint64_t rax, uint64_t rdx,
+                                       uint64_t r9, uint64_t rbp)
+{
+    cJSON *data = cJSON_CreateObject();
+    cJSON_AddStringToObject(data, "adamId", adamId.c_str());
+    cJSON_AddStringToObject(data, "keyUri", uri.c_str());
+    cJSON_AddStringToObject(data, "contentKey", content_key);
+    if (has_template) {
+        std::string ctx = b64_encode(ctx_bytes, 0x8000);
+        std::string state = b64_encode(state_bytes, 0x2100);
+        cJSON_AddStringToObject(data, "ctx", ctx.c_str());
+        cJSON_AddStringToObject(data, "state", state.c_str());
+        char tmp[64];
+        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)rcx); cJSON_AddStringToObject(data, "rcx", tmp);
+        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)rax); cJSON_AddStringToObject(data, "rax", tmp);
+        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)rdx); cJSON_AddStringToObject(data, "rdx", tmp);
+        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)r9);  cJSON_AddStringToObject(data, "r9", tmp);
+        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)rbp); cJSON_AddStringToObject(data, "rbp", tmp);
+    }
+    return json_success(data);
+}
+
 static void handle_key(const httplib::Request &req, httplib::Response &res) {
     std::string adamId = req.get_param_value("adamId");
     std::string uri = req.get_param_value("uri");
@@ -360,6 +416,26 @@ static void handle_key(const httplib::Request &req, httplib::Response &res) {
     if (adamId != "0" && uri == kPrefetchUri) {
         res.set_content(json_error(400, "invalid uri for adamId"), "application/json");
         return;
+    }
+
+    const bool is_prefetch = (adamId == "0" && uri == kPrefetchUri);
+    std::unique_lock<std::mutex> prefetch_lock(g_prefetch_cache.mu, std::defer_lock);
+    if (is_prefetch) {
+        prefetch_lock.lock();
+        const unsigned cur_epoch = p_key_context_epoch ? p_key_context_epoch() : 1;
+        const auto now = std::chrono::steady_clock::now();
+        if (g_prefetch_cache.valid &&
+            g_prefetch_cache.lease_epoch == cur_epoch &&
+            (now - g_prefetch_cache.captured_at) < kPrefetchTemplateTTL) {
+            res.set_content(
+                format_key_response(adamId, uri, g_prefetch_cache.content_key.c_str(), true,
+                                    g_prefetch_cache.ctx, g_prefetch_cache.state,
+                                    g_prefetch_cache.rcx, g_prefetch_cache.rax,
+                                    g_prefetch_cache.rdx, g_prefetch_cache.r9,
+                                    g_prefetch_cache.rbp),
+                "application/json");
+            return;
+        }
     }
 
     auto cap_holder = std::make_shared<drm_key_capture_t>();
@@ -381,24 +457,25 @@ static void handle_key(const httplib::Request &req, httplib::Response &res) {
         return;
     }
 
-    cJSON *data = cJSON_CreateObject();
-    cJSON_AddStringToObject(data, "adamId", adamId.c_str());
-    cJSON_AddStringToObject(data, "keyUri", uri.c_str());
-    cJSON_AddStringToObject(data, "contentKey", cap.content_key);
-    if (cap.has_template) {
-        std::string ctx = b64_encode(cap.ctx, sizeof(cap.ctx));
-        std::string state = b64_encode(cap.state, sizeof(cap.state));
-        cJSON_AddStringToObject(data, "ctx", ctx.c_str());
-        cJSON_AddStringToObject(data, "state", state.c_str());
-        char tmp[64];
-        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)cap.rcx); cJSON_AddStringToObject(data, "rcx", tmp);
-        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)cap.rax); cJSON_AddStringToObject(data, "rax", tmp);
-        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)cap.rdx); cJSON_AddStringToObject(data, "rdx", tmp);
-        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)cap.r9);  cJSON_AddStringToObject(data, "r9", tmp);
-        snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)cap.rbp); cJSON_AddStringToObject(data, "rbp", tmp);
+    if (is_prefetch && cap.has_template) {
+        g_prefetch_cache.content_key = cap.content_key;
+        memcpy(g_prefetch_cache.ctx, cap.ctx, sizeof(cap.ctx));
+        memcpy(g_prefetch_cache.state, cap.state, sizeof(cap.state));
+        g_prefetch_cache.rcx = cap.rcx;
+        g_prefetch_cache.rax = cap.rax;
+        g_prefetch_cache.rdx = cap.rdx;
+        g_prefetch_cache.r9 = cap.r9;
+        g_prefetch_cache.rbp = cap.rbp;
+        g_prefetch_cache.lease_epoch = p_key_context_epoch ? p_key_context_epoch() : 1;
+        g_prefetch_cache.captured_at = std::chrono::steady_clock::now();
+        g_prefetch_cache.valid = true;
     }
+
+    std::string body = format_key_response(adamId, uri, cap.content_key, cap.has_template,
+                                           cap.ctx, cap.state,
+                                           cap.rcx, cap.rax, cap.rdx, cap.r9, cap.rbp);
     p_key_capture_free(&cap);
-    res.set_content(json_success(data), "application/json");
+    res.set_content(body, "application/json");
 }
 
 static void handle_lyrics(const httplib::Request &req, httplib::Response &res) {
@@ -589,6 +666,16 @@ static void usage(const char *argv0) {
             argv0, argv0);
 }
 
+static std::string exe_dir() {
+    char buf[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return "";
+    buf[n] = '\0';
+    std::string s(buf);
+    size_t slash = s.find_last_of('/');
+    return slash == std::string::npos ? "." : s.substr(0, slash);
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) { usage(argv[0]); return 2; }
     std::string host = "127.0.0.1";
@@ -610,11 +697,19 @@ int main(int argc, char **argv) {
         else if (a == "--port") port = atoi(need_value("--port"));
         else if (a == "--runtime-dir") g_runtime_dir = need_value("--runtime-dir");
         else if (a == "--base-dir") g_session_dir = need_value("--base-dir");
+        else if (a == "--serve") {
+            g_session_dir = need_value("--serve <session-dir>");
+            port = atoi(need_value("--serve <port>"));
+        }
         else if (a == "--login") login_credentials = need_value("--login");
         else if (a == "--code-from-file") code_from_file = true;
         else if (a == "--proxy") proxy = need_value("--proxy");
         else if (a == "--log-level") (void)need_value("--log-level"); /* accepted for wrapper-manager compatibility */
         else { usage(argv[0]); return 2; }
+    }
+    if (g_runtime_dir.empty()) {
+        if (const char *env_rt = getenv("NATIVE_LITE_RUNTIME_DIR")) g_runtime_dir = env_rt;
+        else g_runtime_dir = exe_dir();
     }
     if (g_runtime_dir.empty() || g_session_dir.empty()) { usage(argv[0]); return 2; }
     /* Absolute paths only: see absolute_dir(). */
@@ -650,6 +745,7 @@ int main(int argc, char **argv) {
     p_decrypt_sample = (decrypt_sample_fn)dlsym(lib, "aml_decrypt_sample_guarded");
     if (!p_decrypt_sample) p_decrypt_sample = (decrypt_sample_fn)must_sym(lib, "drm_lib_decrypt_sample");
     p_recovery_active = (recovery_active_fn)dlsym(lib, "drm_lib_is_recovery_active");
+    p_key_context_epoch = (key_context_epoch_fn)dlsym(lib, "drm_lib_key_context_epoch");
     p_last_error = (last_error_fn)must_sym(lib, "drm_lib_last_error");
 
     if (p_backend_init(linker.c_str(), lib64.c_str(), core.c_str()) != 0) {
@@ -721,6 +817,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (degraded) {
+        if (login_mode || !getenv("NATIVE_NO_EXIT_ON_STUCK")) {
+            fprintf(stderr, "[ERROR] native-lite init timed out after %d ms; exiting 124\n", g_init_timeout_ms);
+            _exit(124);
+        }
         /* The guest runtime never returned.  Keep the HTTP surface alive so the
          * process stays supervisable: token/status answers come from the token
          * cache on disk, every guest-backed endpoint answers 504. */
@@ -747,7 +847,7 @@ int main(int argc, char **argv) {
     svr.set_write_timeout(30, 0);
     svr.set_keep_alive_max_count(256);
     svr.set_keep_alive_timeout(30);
-    svr.set_payload_max_length(1 << 20);
+    svr.set_payload_max_length(4 << 20);
     svr.set_tcp_nodelay(true);
     svr.Get("/m3u8", handle_m3u8);
     svr.Get("/key", handle_key);
@@ -767,6 +867,12 @@ int main(int argc, char **argv) {
         if (!sf.empty()) cJSON_AddItemToArray(regions, cJSON_CreateString(sf.c_str()));
         cJSON_AddItemToObject(data, "regions", regions);
         cJSON_AddStringToObject(data, "name", g_apple_id.c_str());
+        cJSON *capabilities = cJSON_CreateObject();
+        cJSON_AddBoolToObject(capabilities, "key", true);
+        cJSON_AddBoolToObject(capabilities, "decryptSample", true);
+        cJSON_AddItemToObject(data, "capabilities", capabilities);
+        unsigned key_epoch = p_key_context_epoch ? p_key_context_epoch() : 1;
+        cJSON_AddNumberToObject(data, "keyEpoch", (double)key_epoch);
         cJSON_AddStringToObject(data, "nativeInit",
                                 g_guest_stuck.load() ? "guest_stuck" : "ok");
         res.set_content(json_success(data), "application/json");

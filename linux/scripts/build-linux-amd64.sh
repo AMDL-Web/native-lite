@@ -40,6 +40,7 @@ text = text.replace('ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"',
                     f'ROOT="{src_root}/third_party/libhybris-win"')
 text = text.replace('BUILD="/tmp/hybris-x86_64-build"', f'BUILD="{hybris_build}"')
 text = text.replace('/tmp/hybris-linker', linker_build)
+text = text.replace('g++ -shared -fPIC -o ', "g++ -shared -fPIC -Wl,-rpath,'$ORIGIN' -o ")
 # Windows-only branches retain MSYS2-looking fallback strings, but they are not
 # executed by this Linux build.  Runtime environment variables explicitly select
 # the caller-owned linker directory for the Linux smoke either way.
@@ -67,12 +68,21 @@ done
 # Build q.so and libhybris-core.so.  A successful smoke of Android libm proves
 # ELF loading, relocation and a trivial function call, but not Apple-library
 # compatibility; that is verified separately by native-helper --mode probe.
-HYBRIS_ROOTFS="$RUNTIME_ROOT/rootfs/system/lib64" \
-HYBRIS_SMOKE_LIBRARY="$RUNTIME_ROOT/rootfs/system/lib64/libm.so" \
-HYBRIS_SMOKE_SYMBOL=cos \
-HYBRIS_SMOKE_OPERATION=cos \
-HYBRIS_LINKER_DIR="$LINKER_BUILD" \
-bash "$WORK_ROOT/build-hybris-instantiated.sh"
+# If Android libm.so is not yet populated in RUNTIME_ROOT, skip the smoke test
+# here so build-linux-amd64.sh can compile cleanly before package-linux-amd64.sh
+# fetches the runtime libraries from AMDL-Web/wrapper.
+if [ -f "$RUNTIME_ROOT/rootfs/system/lib64/libm.so" ]; then
+  HYBRIS_ROOTFS="$RUNTIME_ROOT/rootfs/system/lib64" \
+  HYBRIS_SMOKE_LIBRARY="$RUNTIME_ROOT/rootfs/system/lib64/libm.so" \
+  HYBRIS_SMOKE_SYMBOL=cos \
+  HYBRIS_SMOKE_OPERATION=cos \
+  HYBRIS_LINKER_DIR="$LINKER_BUILD" \
+  bash "$WORK_ROOT/build-hybris-instantiated.sh"
+else
+  HYBRIS_ROOTFS="" \
+  HYBRIS_LINKER_DIR="$LINKER_BUILD" \
+  bash "$WORK_ROOT/build-hybris-instantiated.sh"
+fi
 
 cp -f "$HYBRIS_BUILD/libhybris-core.so" "$RUNTIME_ROOT/libhybris-core.so"
 cp -f "$LINKER_BUILD/q.so" "$RUNTIME_ROOT/hybris-linker/q.so"
@@ -129,22 +139,22 @@ for name in \
     -c "$SRC_ROOT/third_party/adam-drm/$name" -o "$obj"
   objects+=("$obj")
 done
-${CXX:-c++} -shared -o "$RUNTIME_ROOT/libdrm_client.so" "${objects[@]}" \
+${CXX:-c++} -shared -Wl,-rpath,'$ORIGIN' -o "$RUNTIME_ROOT/libdrm_client.so" "${objects[@]}" \
   "${DOBBY_LIBS[@]}" -lpthread -ldl -lm
 
 # Build the JSON-lines native helper used for probe/session/decrypt milestones.
 mkdir -p "$WORK_ROOT/helper"
 ${CC:-cc} -O2 -c "$SRC_ROOT/third_party/cJSON.c" -o "$WORK_ROOT/helper/cjson.o"
-${CXX:-c++} -O2 -std=c++17 \
+${CXX:-c++} -O2 -std=c++17 -Wl,-rpath,'$ORIGIN' \
   "$SRC_ROOT/native/x64/native_helper.cpp" "$WORK_ROOT/helper/cjson.o" \
   -ldl -lpthread -o "$RUNTIME_ROOT/native-helper"
-${CXX:-c++} -O2 -std=c++17 -I"$SRC_ROOT" \
+${CXX:-c++} -O2 -std=c++17 -I"$SRC_ROOT" -Wl,-rpath,'$ORIGIN' \
   "$SRC_ROOT/key_capture_harness.cpp" -ldl -lpthread \
   -o "$RUNTIME_ROOT/key-capture-harness"
-${CXX:-c++} -O2 -std=c++17 \
+${CXX:-c++} -O2 -std=c++17 -Wl,-rpath,'$ORIGIN' \
   "$SRC_ROOT/m3u8_url_harness.cpp" -ldl -lpthread \
   -o "$RUNTIME_ROOT/m3u8-url-harness"
-${CXX:-c++} -O2 -std=c++17 -I"$SRC_ROOT" -I"$SRC_ROOT/third_party" \
+${CXX:-c++} -O2 -std=c++17 -I"$SRC_ROOT" -I"$SRC_ROOT/third_party" -Wl,-rpath,'$ORIGIN' \
   "$SRC_ROOT/native_lite_server.cpp" "$SRC_ROOT/native_apple_api.cpp" \
   "$WORK_ROOT/helper/cjson.o" -ldl -lpthread \
   -o "$RUNTIME_ROOT/native-lite-server"
@@ -156,7 +166,7 @@ ${CXX:-c++} -O2 -std=c++17 -I"$SRC_ROOT" -I"$SRC_ROOT/third_party" \
 "$CC" -shared -fPIC -nostdlib -fno-stack-protector -O2 -Wl,--hash-style=both \
   -o "$RUNTIME_ROOT/rootfs/system/lib64/libguest_sync_fixture.so" \
   "$SRC_ROOT/fixtures/guest_sync_fixture.c"
-${CXX:-c++} -O2 -std=c++17 "$SRC_ROOT/guest_sync_fixture_harness.cpp" \
+${CXX:-c++} -O2 -std=c++17 -Wl,-rpath,'$ORIGIN' "$SRC_ROOT/guest_sync_fixture_harness.cpp" \
   -ldl -lpthread -o "$RUNTIME_ROOT/guest-sync-fixture-harness"
 
 echo "[build] complete"

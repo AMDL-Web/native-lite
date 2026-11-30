@@ -124,6 +124,10 @@ int drm_lib_decrypt_itun(unsigned long adam_id, uint8_t *sample,
 /* drm_lib_is_recovery_active — 1 if lease recovery is in progress. */
 int drm_lib_is_recovery_active(void);
 
+/* drm_lib_key_context_epoch — lease refresh epoch (starts at 1, increments on
+ * each lease refresh so HTTP clients can invalidate cached /key templates). */
+unsigned drm_lib_key_context_epoch(void);
+
 /* Verbose wrapper tracing (init checkpoints, per-key and per-asset details),
  * printed only when the ADAM_DRM_DEBUG environment variable is set. */
 int drm_lib_debug_enabled(void);
