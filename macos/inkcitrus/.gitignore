@@ -1,0 +1,8 @@
+# fetched pinned sources and proprietary runtime artifacts (see bootstrap.py)
+native/android-linker/
+native/android-libc-shim/
+native/mc-elf-header/
+native/mc-epoll-shim/
+native/mc-logger/
+native/macos/android-arm64/
+build/
