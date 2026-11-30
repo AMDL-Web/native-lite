@@ -338,3 +338,41 @@ python3 macos/native_decrypt.py \
 ```
 
 This completes the phase-2 goal-1 core result: native per-sample decrypt is verified byte-exact for multiple ALAC and AAC samples, for both the shared prefetch key and the track content key.
+
+## Phase 2 continuation checkpoint
+
+### Native HTTP server prototype
+
+`core-loader ... wrapper-main --serve <session-copy>` now starts a host-native cpp-httplib server on loopback port 10020 while the Apple arm64 runtime remains in the same process. Implemented endpoints: `/status`, `/token`, `/m3u8`, `/lyrics`, `/webplayback`, `/license`, and an explicit `/decrypt-sample` backend endpoint. `/lyrics`, `/webplayback`, and `/license` use host libcurl through code adapted from the Linux worker/wrapper-lite; `/m3u8` calls the arm64 `wrapper-main` playback/purchase helpers directly; `/decrypt-sample` accepts base64 JSON and returns base64 JSON.
+
+Validated with the copied session:
+
+- `/status`: code 0, regions `143465-2,31`.
+- `/token`: code 0, music token present (length only recorded; token not printed).
+- `/m3u8?adamId=1720704575`: code 0, signed HTTPS playlist URL length 129.
+- `/decrypt-sample` for ALAC segment 1 sample 0: 9354 bytes, byte-exact against the independent Temari plaintext.
+- `/lyrics` and `/webplayback` are implemented but returned 404 in this first run. Likely cause: they were given the Android API developer token, while these web endpoints expect the webscraped music.apple.com developer token used by wrapper-lite. This remains a validation/fix item, not evidence that the host HTTP layer failed.
+
+### arm64 white-box capture prototype
+
+`arm64_capture.cpp` installs a temporary AArch64 `brk` patch at `libCoreLSKD+0x1e9a94`, the arm64 analogue of wrapper-lite's x86 hook at the second table-byte load (`ldrb w9, [x13, x9]`). The existing SIGTRAP bridge captures registers, the 0x8000-byte table at `x13-0x2ee0`, and 0x20000 bytes of stack memory, then emulates the patched load so up to eight hits can be recorded. `analyze_capture.py` parses the private capture format without printing key material.
+
+A capture for adamId 1720704575 and content key URI `skd://itunes.apple.com/p1494587610/c6` succeeded: 4 hits, 656592-byte private capture file, no crash. Important negative result: exact x86-template oracle comparison is invalid because every `/key` license acquisition returns a fresh content key/template. Re-fetching the same x86 key URI produced a different content key and ctx hash. Therefore the arm64 state cannot be mapped by simple byte equality against an older x86 capture. The next correct validation path is self-contained: synthesize an arm64 template candidate (rax=x8, rcx=x9, x86-unused rdx/r9/rbp zeroed) and test it directly with Temari against samples encrypted under the same license acquisition, or port the round transliteration. Go Temari only consumes initial `rax` and `rcx`; captured x86 `rdx`, `r9`, and `rbp` are unused by its generated rounds.
+
+### Stability measurement and root-cause direction
+
+A multi-song soak driver ran two songs, ALAC+AAC content keys and the prefetch key, with byte-exact verification. It reached:
+
+- 408 iterations / 3264 samples;
+- 0 plaintext mismatches;
+- peak RSS about 89.3 MB;
+- child CPU 10.95 s over 574 s wall time (about 1.9%);
+- startup about 1.81 s.
+
+It then died with SIGSEGV after about 9.5 minutes. The crash was inside `SVFootHillSessionCtrl::getPersistentKey` called through `wrapper-main+0xe720`, during `audio_decryption`, after roughly 400 rapid key-context open/close cycles. This is not a plaintext correctness failure. The likely root cause is the InkCitrus/wrapper-main key path leaking or over-accumulating persistent keys/decrypt contexts; wrapper-lite explicitly releases the returned persistent-key shared_ptr, the decrypt-context owner, and calls `resetAllContexts()`. The Linux worker's uncommitted `linux/third_party/adam-drm/native/main.c` has already implemented that owner/release discipline for its backend. The macOS arm64 backend still needs the equivalent host-side key-context implementation rather than calling wrapper-main's fire-and-forget `getKdContext` in a loop. Until then, long-running use should cache key contexts per song/key URI and avoid hundreds of rapid license reacquisitions.
+
+The earlier `rc=-15` soak endings were harness termination, not crashes; this SIGSEGV is a real crash and means M6 is not yet achieved.
+
+### Endpoint and product implications
+
+The same-process HTTP prototype demonstrates M4 partially (`/status`, `/token`, `/m3u8`, `/decrypt-sample` validated; web endpoint validation incomplete). `/key` template capture is now technically possible on arm64 at the machine-code level, but x86-compatible `/key` output is not yet available because the state/register mapping is unproven and license-session randomization prevents using old x86 templates as a direct oracle. Productization should therefore expose per-sample native decrypt first, while `/key` remains either x86-wrapper-only or experimental arm64 work.

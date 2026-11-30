@@ -19,6 +19,8 @@
 #include "crash_probe.h"
 #include "android_syscall_bridge.h"
 #include "native_tokens.h"
+#include "arm64_capture.h"
+#include "native_server.h"
 #include <libc_shim.h>
 #include "z_symbols.inc"
 #include "../android-libc-shim/src/file_misc.h"
@@ -98,13 +100,13 @@ int main(int argc,char**argv){if(argc<2)return 2;linker::init();std::unordered_m
  int code=db?extended(db):-1;if(db)closeDB(db);
  std::printf("{\"sqliteProbe\":true,\"openCode\":%d,\"writeCode\":%d,\"extendedCode\":%d,\"passed\":%s}\n",opened,written,code,opened==0&&written==0?"true":"false");return opened==0&&written==0?0:1;
  }
- if(argc>3 && (std::string(argv[3])=="--wrapper-help" || std::string(argv[3])=="--wrapper-init" || std::string(argv[3])=="--context-init" || std::string(argv[3])=="--authenticate" || std::string(argv[3])=="--resume-session" || std::string(argv[3])=="--license-probe" || std::string(argv[3])=="--decrypt-fd")){
+ if(argc>3 && (std::string(argv[3])=="--wrapper-help" || std::string(argv[3])=="--wrapper-init" || std::string(argv[3])=="--context-init" || std::string(argv[3])=="--authenticate" || std::string(argv[3])=="--resume-session" || std::string(argv[3])=="--license-probe" || std::string(argv[3])=="--decrypt-fd" || std::string(argv[3])=="--capture-template" || std::string(argv[3])=="--serve")){
  auto entry=(int(*)(int,char**))(linker::get_library_base(core)+66256);
  char name[]="mygo-core-probe";char help[]="--help";
  if(std::string(argv[3])=="--wrapper-help"){char* args[]={name,help,nullptr};return entry(2,args);}
  if(argc<5)return 2;
  install_crash_probe(argv[4],argv[1]);char baseFlag[]="--base-dir";char fileFlag[]="--code-from-file";char* args[]={name,baseFlag,argv[4],fileFlag,nullptr};
- if(std::string(argv[3])=="--context-init" || std::string(argv[3])=="--authenticate" || std::string(argv[3])=="--resume-session" || std::string(argv[3])=="--license-probe" || std::string(argv[3])=="--decrypt-fd"){
+ if(std::string(argv[3])=="--context-init" || std::string(argv[3])=="--authenticate" || std::string(argv[3])=="--resume-session" || std::string(argv[3])=="--license-probe" || std::string(argv[3])=="--decrypt-fd" || std::string(argv[3])=="--capture-template" || std::string(argv[3])=="--serve"){
  void* mp=__loader_dlopen("libmediaplatform.so",RTLD_NOW,nullptr);int storage=mp?storage_check(mp,argv[4]):-1;
  std::printf("{\"event\":\"storageProbe\",\"nativeStorageReady\":%s,\"sqliteCode\":%d}\n",storage==0?"true":"false",storage);std::fflush(stdout);
  if(storage!=0){AuthOutcome failure;failure.reason="storage_error";failure.errorCode=storage;native_auth_result(failure,false,"native_storage",argv[4]);return 1;}
@@ -124,7 +126,7 @@ int main(int argc,char**argv){if(argc<2)return 2;linker::init();std::unordered_m
  std::printf("{\"event\":\"sessionMetadata\",\"cachedAccountPresent\":%s}\n",cachedAccount.object?"true":"false");std::fflush(stdout);
  if(std::string(argv[3])=="--context-init")return 0;
  std::vector<char> username(320),password(1024);AuthOutcome outcome;
- if(std::string(argv[3])=="--resume-session" || std::string(argv[3])=="--license-probe" || std::string(argv[3])=="--decrypt-fd"){
+ if(std::string(argv[3])=="--resume-session" || std::string(argv[3])=="--license-probe" || std::string(argv[3])=="--decrypt-fd" || std::string(argv[3])=="--capture-template" || std::string(argv[3])=="--serve"){
  if(!cachedAccount.object){outcome.reason="no_cached_account";native_auth_result(outcome,false,"account_authentication",argv[4]);return 1;}
  // Reuse the account already accepted by the native runtime; never offer old
  // credentials if the runtime asks to authenticate again during resumption.
@@ -160,6 +162,29 @@ int main(int argc,char**argv){if(argc<2)return 2;linker::init();std::unordered_m
   auto open=(void*(*)(const char*,const char*))(base+61628);bool all=true;
   native_auth_stage("license_context");for(int i=0;i<cJSON_GetArraySize(uris);++i){auto uri=cJSON_GetArrayItem(uris,i);if(!cJSON_IsString(uri)||strncmp(uri->valuestring,"skd://itunes.apple.com/",23)){all=false;break;}bool prefetch=strstr(uri->valuestring,"P000000000")!=nullptr;void* key=open(prefetch?"0":id->valuestring,uri->valuestring);all=all&&key;std::printf("{\"event\":\"licenseContext\",\"prefetch\":%s,\"contextCreated\":%s,\"translatedSyscalls\":%u}\n",prefetch?"true":"false",key?"true":"false",android_syscall_count());std::fflush(stdout);if(!key)break;}
   cJSON_Delete(plan);return all?0:1;
+ }
+
+
+ if(ok && std::string(argv[3])=="--serve"){
+  int port=argc>5?atoi(argv[5]):10020;
+  return native_server_run(core,base,cachedAccount,argv[4],port);
+ }
+ if(ok && std::string(argv[3])=="--capture-template"){
+  const char* captureAdam=getenv("CAPTURE_ADAM");const char* captureUri=getenv("CAPTURE_URI");const char* captureOut=getenv("CAPTURE_OUT");if(!captureAdam||!captureUri||!captureOut)return 2;
+  native_auth_stage("template_capture");
+  void* lskd=__loader_dlopen((std::string(argv[1])+"/libCoreLSKD.so").c_str(),RTLD_NOW,nullptr);
+  uintptr_t lskdBase=lskd?linker::get_library_base(lskd):0;
+  if(!lskdBase||!arm64_capture_install(lskdBase+0x1e9a94)){std::printf("{\"event\":\"templateCapture\",\"installed\":false}\n");return 1;}
+  auto open=(void*(*)(const char*,const char*))(base+61628);
+  void* slot=open(captureAdam,captureUri);
+  void* kd=slot?*reinterpret_cast<void**>(slot):nullptr;
+  if(!kd){std::printf("{\"event\":\"templateCapture\",\"installed\":true,\"contextCreated\":false}\n");return 1;}
+  auto nfc=(void(*)(void*,uint32_t,void*,void*,size_t))__loader_dlsym(core,"NfcRKVnxuKZy04KWbdFu71Ou",nullptr);
+  if(!nfc){std::printf("{\"event\":\"templateCapture\",\"installed\":true,\"contextCreated\":true,\"decryptSymbol\":false}\n");return 1;}
+  unsigned char dummy[64]{};nfc(kd,5,dummy,dummy,sizeof(dummy));
+  bool captured=arm64_capture_done();size_t bytes=captured?arm64_capture_write(captureOut):0;
+  std::printf("{\"event\":\"templateCapture\",\"installed\":true,\"contextCreated\":true,\"captured\":%s,\"bytes\":%zu,\"translatedSyscalls\":%u}\n",captured?"true":"false",bytes,android_syscall_count());
+  return captured&&bytes?0:1;
  }
  if(ok && std::string(argv[3])=="--decrypt-fd"){
   int fd=argc>5?atoi(argv[5]):-1;if(fd<3||fd>64)return 1;native_auth_stage("audio_decryption");std::printf("{\"event\":\"decryptPipeReady\",\"authenticated\":true}\n");std::fflush(stdout);((void(*)(int))(base+0xede0))(fd);close(fd);return 0;
