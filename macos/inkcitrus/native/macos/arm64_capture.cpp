@@ -51,6 +51,24 @@ bool readMemory(uintptr_t address, void* out, mach_vm_size_t size) {
     return mach_vm_read_overwrite(mach_task_self(), address, size, reinterpret_cast<mach_vm_address_t>(out), &copied) == KERN_SUCCESS && copied == size;
 }
 
+// Read the one byte the capture-site ldrb would load. The white-box table can be
+// rewritten by another guest thread mid-round, so a live read can observe a value
+// the table dump taken an instant earlier did not — which made the marching
+// tracer record a different loaded byte than the native (unhooked) instruction
+// reads. Prefer the captured table (the bytes the dump saw) so the emulated load
+// matches what the native ldrb reads for the same fixed index; fall back to live
+// memory only when the address is outside the captured table.
+bool readCaptureByte(uintptr_t address, unsigned char* out) {
+    if (hitCount.load(std::memory_order_acquire) > 0) {
+        const Hit& hit = hits[0];
+        if (hit.ctxBytes && address >= hit.ctxBase && address < hit.ctxBase + hit.ctxBytes) {
+            *out = hit.ctx[address - hit.ctxBase];
+            return true;
+        }
+    }
+    return readMemory(address, out, 1);
+}
+
 void writeInstruction(uintptr_t address, uint32_t instruction) {
     pthread_jit_write_protect_np(0);
     *reinterpret_cast<uint32_t*>(address) = instruction;
@@ -90,9 +108,8 @@ bool arm64_capture_handle(ucontext_t* context) {
     }
     // The patched instruction is always ldrb w9, [x13, x9]. Emulating it keeps
     // the breakpoint installed so every round that reaches this site is captured.
-    mach_vm_size_t copied = 0;
     unsigned char byte = 0;
-    if (mach_vm_read_overwrite(mach_task_self(), s.__x[13] + s.__x[9], 1, reinterpret_cast<mach_vm_address_t>(&byte), &copied) != KERN_SUCCESS || copied != 1) return false;
+    if (!readCaptureByte(uintptr_t(s.__x[13] + s.__x[9]), &byte)) return false;
     s.__x[9] = byte;
     s.__pc += 4;
     if (traceFd >= 0 && !traceDone && !patchedAddress) {
@@ -189,6 +206,11 @@ void dumpStartMemory(const arm_thread_state64_t& state) {
     std::string ctxPath = std::string(prefix) + ".ctx";
     std::string framePath = std::string(prefix) + suffix + ".frame";
     dumpSerial++;
+    std::string basePath = std::string(prefix) + ".ctxbase";
+    if (FILE* f = fopen(basePath.c_str(), "w")) {
+        std::fprintf(f, "%llu\n", (unsigned long long)ctxBase);
+        std::fclose(f);
+    }
     int ctxFd = open(ctxPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (ctxFd >= 0) {
         unsigned char buffer[0x8000];
@@ -342,7 +364,7 @@ bool arm64_capture_trace_step(ucontext_t* context) {
     if (insn == captureBRKInsn) {
         // The capture site: run the byte load it stands in for.
         unsigned char byte = 0;
-        if (!readMemory(uintptr_t(s.__x[13] + s.__x[9]), &byte, 1)) return false;
+        if (!readCaptureByte(uintptr_t(s.__x[13] + s.__x[9]), &byte)) return false;
         s.__x[9] = byte;
         next = uintptr_t(s.__pc) + 4;
     } else if (!branchTarget(insn, s, &next)) {

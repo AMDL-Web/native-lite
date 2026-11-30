@@ -207,12 +207,11 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
          * without guessing from the platform.  See docs/native-backend.md. */
         cJSON* capabilities = cJSON_CreateObject();
         /* /key serves an arm64 template that amcore-go decrypts with a lifted
-         * chain. That chain is verified byte-exactly for four blocks but does not
-         * yet reproduce a long sample's block-to-block transition, so the
-         * capability stays off until it does: clients keep using
-         * /decrypt-sample, which is exact. MACOS_KEY_ARM64=1 turns it back on for
-         * experiments. */
-        const bool arm64Key = std::getenv("MACOS_KEY_ARM64") != nullptr;
+         * chain, verified byte-exactly against /decrypt-sample on long samples
+         * across licenses. It is on by default; /decrypt-sample stays as the
+         * fallback. MACOS_KEY_ARM64=0 turns /key off for experiments. */
+        const char* keyEnv = std::getenv("MACOS_KEY_ARM64");
+        const bool arm64Key = keyEnv == nullptr || std::string(keyEnv) != "0";
         cJSON_AddBoolToObject(capabilities, "key", arm64Key);
         cJSON_AddBoolToObject(capabilities, "decryptSample", true);
         cJSON_AddItemToObject(data, "capabilities", capabilities);
