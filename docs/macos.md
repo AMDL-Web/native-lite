@@ -727,3 +727,87 @@ path); the immediate retry with the same session copy started normally, and a
 31-minute soak then ran clean. Phase 1 recorded the same intermittent lease
 crash under repeated probes, so it is treated as account/lease contention, not
 a watchdog or cache regression.
+
+### Self-contained package (goal 5)
+
+`macos/scripts/package-macos-arm64.sh <build-dir> <runtime-dir|download> <out-dir>`
+assembles one folder:
+
+```text
+native-lite-server          the supervised process (ad-hoc signed)
+runtime/                    22 locked Android libraries + wrapper-main
+notices/                    project licence, THIRD_PARTY, dependency pins,
+                            runtime-lock.json checksums, PINS.txt
+README.md                   supervisor contract, endpoints, env table
+VERSION.txt  SHA256SUMS
+```
+
+The script fails instead of producing a partial package when the built server,
+the runtime set (checked against `runtime-lock.json` SHA-256), or the notices
+are missing. `download` as the second argument fetches the pinned Android arm64
+artifacts (world-observation-log wrapper rootfs, `wrapper-main` release) and
+verifies every checksum before packaging — the same pins InkCitrus uses, but
+Apple's libraries are proprietary and stay unredistributed; the notices state
+that.
+
+Evidence:
+
+```sh
+macos/scripts/package-macos-arm64.sh macos/inkcitrus/build \
+  macos/inkcitrus/native/macos/android-arm64 "/tmp/.../pkg final v2"
+# [package] 22 locked libraries + wrapper-main verified
+# [package] /tmp/.../native-lite-macos-arm64 (35 files, 68M)
+```
+
+Machine and layout checks:
+
+```text
+otool -L native-lite-server   -> /usr/lib/libz.1.dylib, libSystem, libc++
+                                 (no /opt/homebrew or /usr/local)
+codesign --verify --strict    -> ok (flags=0x2 adhoc)
+shasum -a 256 -c SHA256SUMS   -> all OK
+```
+
+Run from a path with spaces, a clean PATH (no Homebrew), CWD `/tmp`, session
+copy outside the package:
+
+```sh
+cd /tmp
+env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/tmp \
+  "/tmp/.../pkg final v2/native-lite-macos-arm64/native-lite-server" \
+  --serve /tmp/.../session 10044
+# {"event":"nativeServerReady","port":10044}
+# GET /status -> {"code":0,"data":{"regions":["cn"],"capabilities":{"key":false,"decryptSample":true}}}
+```
+
+The packaged binary was then verified against the x86 oracle exactly like the
+build-tree server: all four lanes `verifiedOracle:1`, `mismatches:0`. The
+executable resolves its runtime directory as `<exe dir>/runtime`
+(`NATIVE_LITE_RUNTIME_DIR` overrides), which is why `--serve <session> <port>`
+works with no extra arguments; the contract is `--serve`, readiness is
+`GET /status`, and a missed guest/startup deadline exits 124.
+
+### Phase 4 status
+
+| goal | state | evidence |
+| --- | --- | --- |
+| prefetch-lane fix | done | dedicated owner slot, shared policy + 18-check regression test, decoder evidence that the guest never resets contexts by itself |
+| watchdog / exit 124 | done | m3u8 timeout -> 503 then rc=124; startup deadline -> rc=124 |
+| bounded guest threads / stats | done | interposed pthread_create, cap test 8/4 refusal, soak 4 live / 10 peak |
+| capability block | done | `/status` `key:false`,`decryptSample:true`; doc shared |
+| groundtruth + soak | done | x86-oracle byte-exact 4/4 lanes; 31-min soak 0 mismatches/0 errors/0 crashes |
+| packaging | done | spaced-path clean-PATH run, checksums, ad-hoc signature, clean otool |
+
+Residual risks (unchanged or newly measured):
+
+- arm64 `/key` is still unsupported; clients must use `/decrypt-sample`.
+- A very high license-acquisition rate (LRU=1 stress) makes Apple reject the
+  guest with the upstream `SVError: Invalid CKC error` abort (exit 134, not
+  124). Keep `NATIVE_KD_LRU` at least the number of concurrent lanes and let
+  the supervisor restart on any unexpected exit, not only 124.
+- One transient SIGSEGV in `libmediaplatform.so` during `session_lease` at
+  startup; an immediate retry was clean and a 31-minute soak followed. Same
+  intermittent class as phase 1: suspect account/lease contention first.
+- macOS reports guest-image pages as reclaimable file-backed memory, so RSS can
+  fall after a long run (85 MB -> 24 MB here). Use the peak (87 MB) as the
+  memory figure, not the last sample.

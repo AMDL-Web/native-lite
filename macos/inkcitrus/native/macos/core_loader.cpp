@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cctype>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <signal.h>
@@ -59,7 +60,31 @@ static int storage_check(void* library,const char* directory){
  if(openDB&&exec&&extended&&closeDB){code=openDB(file.data(),&db);if(code==0){code=exec(db,"CREATE TABLE storage_probe(value INTEGER); BEGIN IMMEDIATE; INSERT INTO storage_probe VALUES(42); COMMIT;",nullptr,nullptr,nullptr);if(code)code=extended(db);}if(db)closeDB(db);}
  unlink(file.data());unlink((std::string(file.data())+"-journal").c_str());return code;
 }
-int main(int argc,char**argv){if(argc<2)return 2;linker::init();std::unordered_map<std::string,void*> libc={
+int main(int argc,char**argv){if(argc<2)return 2;
+ /* Packaged layout: `native-lite-server --serve <session> <port>` with the
+  * Android libraries in <exe dir>/runtime.  Insert the executable-relative
+  * runtime directory when the first argument is not itself a runtime
+  * directory, so a package copy works from any path (including paths with
+  * spaces) without extra arguments. */
+ std::vector<char*> normalizedArgs;
+ bool firstIsRuntimeDir=false;
+ {std::string probe=std::string(argv[1])+"/libm.so";firstIsRuntimeDir=access(probe.c_str(),R_OK)==0;}
+ if(!firstIsRuntimeDir){
+  char exe[4096]{};uint32_t size=sizeof(exe);std::string runtime=".";
+  if(_NSGetExecutablePath(exe,&size)==0){std::string self(exe);auto slash=self.rfind('/');if(slash!=std::string::npos)runtime=self.substr(0,slash);}
+  const char* overrideDir=getenv("NATIVE_LITE_RUNTIME_DIR");
+  if(overrideDir&&*overrideDir){runtime=overrideDir;}
+  else{std::string packaged=runtime+"/runtime";if(access((packaged+"/libm.so").c_str(),R_OK)==0)runtime=packaged;}
+  static std::string runtimeStorage;runtimeStorage=runtime;
+  const bool hasGuestBinary=(std::strcmp(argv[1],"wrapper-main")==0);
+  normalizedArgs.reserve(static_cast<size_t>(argc)+2);
+  normalizedArgs.push_back(argv[0]);
+  normalizedArgs.push_back(const_cast<char*>(runtimeStorage.c_str()));
+  if(!hasGuestBinary)normalizedArgs.push_back(const_cast<char*>("wrapper-main"));
+  for(int i=1;i<argc;++i)normalizedArgs.push_back(argv[i]);
+  argc=static_cast<int>(normalizedArgs.size());argv=normalizedArgs.data();
+ }
+linker::init();std::unordered_map<std::string,void*> libc={
  {"malloc",(void*)malloc},{"free",(void*)free},{"memset",(void*)memset},{"memmove",(void*)memmove},
  {"__cxa_finalize",(void*)no_finalize},{"__cxa_atexit",(void*)no_atexit},{"__assert2",(void*)assertion},
  {"__isfinite",(void*)fin},{"__isfinitef",(void*)finf},{"__isfinitel",(void*)finl},{"__isnanf",(void*)nanf_},{"__isnanl",(void*)nanl_},

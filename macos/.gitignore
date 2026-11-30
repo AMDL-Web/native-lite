@@ -2,3 +2,6 @@ __pycache__/
 
 # binary
 macos/temari-arm64/temari-arm64
+
+# built validator binary (go build -o .)
+macos/groundtruth/groundtruth
