@@ -40,7 +40,8 @@ mkdir -p "$OUT_DIR/hybris-linker" "$OUT_DIR/rootfs/system/lib64" "$OUT_DIR/notic
 
 # Host executables and the two host DLLs.
 for exe in native-lite-server.exe native-helper.exe key-capture-harness.exe \
-           m3u8-url-harness.exe decrypt-sample-harness.exe auth-fake-sdk-tests.exe; do
+           m3u8-url-harness.exe decrypt-sample-harness.exe auth-fake-sdk-tests.exe \
+           abort-recovery-tests.exe; do
   [ -f "$RUNTIME_ROOT/$exe" ] && cp -f "$RUNTIME_ROOT/$exe" "$OUT_DIR/$exe" || true
 done
 cp -f "$RUNTIME_ROOT/libdrm_client.dll" "$RUNTIME_ROOT/libhybris-core.dll" "$OUT_DIR/"

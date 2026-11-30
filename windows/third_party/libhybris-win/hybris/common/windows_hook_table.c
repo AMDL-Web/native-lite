@@ -485,7 +485,17 @@ static size_t __attribute__((sysv_abi)) _sysv_fread(void *b,size_t s,size_t n,vo
 static size_t __attribute__((sysv_abi)) _sysv_fwrite(const void *b,size_t s,size_t n,void *f){ return f?fwrite(b,s,n,_sh_hf(f)):0; }
 
 /* ── process / misc (sysv_abi) ──────────────────────────────────────────── */
-static void __attribute__((sysv_abi)) _sysv_abort(void){ abort(); }
+/* Guest abort() — bionic libc++'s terminate handler calls it when a C++
+ * exception escapes, which is how Apple's FairPlay code reports a stale key
+ * context.  The host can install a handler that turns that into a recoverable
+ * failure; without one the CRT's abort() runs, as before.  Deliberately not
+ * routed through the C signal mechanism: the CRT marks a signal as "being
+ * handled" until its handler returns, so a second abort() in the same process
+ * skips the handler and takes the fastfail path (0xC0000409) — measured on
+ * Windows 11 with native/x64/abort_recovery_tests.cpp. */
+static void (*g_guest_abort_hook)(void);
+void hybris_set_guest_abort_hook(void (*fn)(void)){ g_guest_abort_hook = fn; }
+static void __attribute__((sysv_abi)) _sysv_abort(void){ if (g_guest_abort_hook) g_guest_abort_hook(); abort(); }
 static void __attribute__((sysv_abi)) _sysv_exit(int c){ exit(c); }
 static char *__attribute__((sysv_abi)) _sysv_getenv(const char *n){ return _lowp(n)?NULL:getenv(n); }
 static void __attribute__((sysv_abi)) _sysv_qsort(void *base,size_t n,size_t sz,int(__attribute__((sysv_abi))*cmp)(const void*,const void*))

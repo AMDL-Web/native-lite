@@ -65,6 +65,9 @@
 extern "C" void refresh_decrypt_ctx(void);
 extern "C" int  is_preshare_ctx_ready(void);
 extern "C" void handle(int fd);
+/* guard.cpp: runs refresh_decrypt_ctx() under an abort recovery point.  Weak, so
+ * a build without guard.cpp (the legacy drm_hybris harnesses) still links. */
+extern "C" int aml_recover_refresh_guarded(void) __attribute__((weak));
 
 // ---------------------------------------------------------------------------
 // RecoveryState — the daemon's lifecycle state machine
@@ -100,7 +103,7 @@ extern "C" int is_recovery_active(void)
 // Event codes pushed into the recovery queue.
 static const int kPlaybackErrSentinel = -1;  // playback error from pbErrCb
 static const int kRetryInternal       = -2;  // self-scheduled retry on failure
-
+static const int kForcedRotation      = -3;  // NATIVE_ROTATE_LEASE_MS research knob
 // Exponential backoff: 1 → 2 → 5 → 10 → 30 seconds.
 // kBackoffMaxIdx is reused indefinitely so retries never stop.
 static const int kBackoffSecs[]   = {1, 2, 5, 10, 30};
@@ -157,6 +160,10 @@ static void recovery_worker()
                     fprintf(stderr, "[recovery]   RETRY_INTERNAL "
                                     "(self-scheduled after failed refresh)\n");
                     break;
+                case kForcedRotation:
+                    fprintf(stderr, "[recovery]   FORCED_ROTATION "
+                                    "(NATIVE_ROTATE_LEASE_MS research knob)\n");
+                    break;
                 case 3084:
                     fprintf(stderr, "[recovery]   LEASE_END code=3084 "
                                     "(server revoke — simultaneous playback "
@@ -192,7 +199,13 @@ static void recovery_worker()
 
         // Single-threaded by design: the worker is the only caller of
         // refresh_decrypt_ctx().  No other code path calls it directly.
-        refresh_decrypt_ctx();
+        //
+        // The refresh itself calls Apple code, which throws SVError when the
+        // lease request fails, so it needs its own recovery point; without one
+        // the worker thread dies (on Linux through the bionic terminate
+        // handler, on Windows through the CRT abort).
+        if (aml_recover_refresh_guarded) aml_recover_refresh_guarded();
+        else refresh_decrypt_ctx();
 
         // ── Evaluate success ────────────────────────────────────────────────
         // is_preshare_ctx_ready() reads preshareCtx under g_ctx_mutex (main.c).
@@ -229,6 +242,15 @@ static void recovery_worker()
 extern "C" void start_recovery_thread(void)
 {
     std::thread(recovery_worker).detach();
+}
+
+/* Lease recovery can also be triggered from outside the lease callbacks: when a
+ * key context turns out to be stale (the guest throws SVError "Invalid CKC"),
+ * the only cure is the same refresh cycle a playback error starts.  Kept as a
+ * thin C wrapper so drm_lib/guard code never needs the recovery internals. */
+extern "C" void drm_lib_schedule_recovery(int code)
+{
+    schedule_recovery(code);
 }
 
 // ---------------------------------------------------------------------------

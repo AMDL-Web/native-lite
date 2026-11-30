@@ -13,6 +13,10 @@
 #include <string.h>
 #include <pthread.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #define IMPORT_H_NO_DATA_DEFS
 #include "import.h"
 #include "drm_lib.h"
@@ -804,11 +808,82 @@ static void *kd_lru_open_locked(const char *adam_id, const char *uri)
 
 /* ── drm_lib_open_kd_ctx ────────────────────────────────────────────────────*/
 
+/* FairPlay call serialisation.  Only one call into Apple's FairPlay code may be
+ * in flight, because the runtime's context/lease state is not reentrant.  Until
+ * now the wait was unbounded, which is how a wedged (abandoned) guest call used
+ * to park every HTTP worker thread: measured on Linux as "connection refused"
+ * from the client long before the watchdog fired.  Take the lock with a deadline
+ * instead, so a busy guest costs one failed call rather than the worker pool.
+ *
+ * The holder's thread id is kept alongside so the abort recovery point
+ * (guard.cpp) can tell whether *this* thread still owns the mutex: a
+ * construction-time longjmp skips the unlock, but winpthread's unlock does not
+ * check ownership, so unlocking blind would release someone else's lock. */
+static volatile LONG g_fp_owner_tid;
+
+static int fp_lock_timeout_ms(void)
+{
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    const char *raw = getenv("NATIVE_FP_LOCK_TIMEOUT_MS");
+    int v = (raw && *raw) ? atoi(raw) : 15000;
+    if (v < 1000 || v > 120000) v = 15000;
+    cached = v;
+    return cached;
+}
+
+/* 0 = locked, -1 = timed out (the caller must not touch Apple state). */
+int fp_call_lock(void)
+{
+#ifdef _WIN32
+    const DWORD me = GetCurrentThreadId();
+    int waited = 0;
+    for (;;) {
+        if (pthread_mutex_trylock(&g_fp_call_mutex) == 0) {
+            InterlockedExchange(&g_fp_owner_tid, (LONG)me);
+            return 0;
+        }
+        if (waited >= fp_lock_timeout_ms()) {
+            fprintf(stderr, "[drm_lib] FairPlay call lock busy for %d ms; failing this call instead of parking the caller\n",
+                    waited);
+            return -1;
+        }
+        Sleep(10);
+        waited += 10;
+    }
+#else
+    pthread_mutex_lock(&g_fp_call_mutex);
+    return 0;
+#endif
+}
+
+void fp_call_unlock(void)
+{
+#ifdef _WIN32
+    InterlockedCompareExchange(&g_fp_owner_tid, 0, (LONG)GetCurrentThreadId());
+#endif
+    pthread_mutex_unlock(&g_fp_call_mutex);
+}
+
+/* Called from the abort recovery point in guard.cpp.  The recovered thread is
+ * the one whose guest call aborted, so it is the lock holder — but only release
+ * the mutex when the owner slot still names this thread. */
+void fp_call_release_after_abort(void)
+{
+#ifdef _WIN32
+    const LONG me = (LONG)GetCurrentThreadId();
+    if (InterlockedCompareExchange(&g_fp_owner_tid, 0, me) != me) return;
+    pthread_mutex_unlock(&g_fp_call_mutex);
+    fprintf(stderr, "[guard] released the FairPlay call lock on the recovery path\n");
+    fflush(stderr);
+#endif
+}
+
 void *drm_lib_open_kd_ctx(const char *adam_id, const char *uri)
 {
-    pthread_mutex_lock(&g_fp_call_mutex);
+    if (fp_call_lock() != 0) return NULL;
     void *kd = kd_lru_open_locked(adam_id, uri);
-    pthread_mutex_unlock(&g_fp_call_mutex);
+    fp_call_unlock();
     return kd;
 }
 
@@ -818,16 +893,17 @@ int drm_lib_decrypt(void *kd_ctx, uint8_t *sample, uint32_t size)
 {
     if (!kd_ctx || !sample)
         return -1;
-    pthread_mutex_lock(&g_fp_call_mutex);
+    if (fp_call_lock() != 0)
+        return -1;
     /* wrapper-lite's proven path dereferences the first-level kd pointer once
      * before calling NfcRKVnxuKZy04KWbdFu71Ou. */
     void *ctx = *(void **)kd_ctx;
     if (!ctx) {
-        pthread_mutex_unlock(&g_fp_call_mutex);
+        fp_call_unlock();
         return -1;
     }
     NfcRKVnxuKZy04KWbdFu71Ou(ctx, (uint32_t)5, sample, sample, (size_t)size);
-    pthread_mutex_unlock(&g_fp_call_mutex);
+    fp_call_unlock();
     return 0;
 }
 
@@ -835,7 +911,7 @@ int drm_lib_decrypt_sample(const char *adam_id, const char *uri,
                            uint8_t *sample, uint32_t size)
 {
     if (!adam_id || !uri || !sample || !size) return -1;
-    pthread_mutex_lock(&g_fp_call_mutex);
+    if (fp_call_lock() != 0) return -1;
     void *kd = kd_lru_open_locked(adam_id, uri);
     int rc = -1;
     if (kd) {
@@ -845,15 +921,15 @@ int drm_lib_decrypt_sample(const char *adam_id, const char *uri,
             rc = 0;
         }
     }
-    pthread_mutex_unlock(&g_fp_call_mutex);
+    fp_call_unlock();
     return rc;
 }
 
 int drm_lib_key_context_count(void)
 {
-    pthread_mutex_lock(&g_fp_call_mutex);
+    if (fp_call_lock() != 0) return -1;
     int count = g_kd_lru_count;
-    pthread_mutex_unlock(&g_fp_call_mutex);
+    fp_call_unlock();
     return count;
 }
 
@@ -885,12 +961,12 @@ int drm_lib_get_key_capture(const char *adam_id, const char *uri,
      * recovery.  capture_content_template() may refresh the session; because
      * this thread already owns g_fp_call_mutex, main.c uses the explicit
      * locked refresh variant rather than taking the mutex again. */
-    pthread_mutex_lock(&g_fp_call_mutex);
+    if (fp_call_lock() != 0) return -1;
     struct shared_ptr persistK = {.obj = NULL, .ctrl_blk = NULL};
     out->content_key = native_get_content_key_persistent(adam_id, uri, &persistK);
     if (!out->content_key) {
         native_release_persistent_key(&persistK);
-        pthread_mutex_unlock(&g_fp_call_mutex);
+        fp_call_unlock();
         return -1;
     }
 
@@ -908,7 +984,7 @@ int drm_lib_get_key_capture(const char *adam_id, const char *uri,
                                                       NULL, 1);
     }
     native_release_persistent_key(&persistK);
-    pthread_mutex_unlock(&g_fp_call_mutex);
+    fp_call_unlock();
     out->has_template = (rc == 0);
     return 0;
 }

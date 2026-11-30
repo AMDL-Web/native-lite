@@ -128,6 +128,18 @@ int drm_lib_decrypt_itun(unsigned long adam_id, uint8_t *sample,
 /* drm_lib_is_recovery_active — 1 if lease recovery is in progress. */
 int drm_lib_is_recovery_active(void);
 
+/* drm_lib_schedule_recovery — start the same lease-reacquisition cycle a
+ * playback error starts.  Called when a key context turns out to be stale (the
+ * guest throws SVError "Invalid CKC") and from the server's forced-rotation
+ * knob, so a rotation can be exercised on demand instead of waited for. */
+void drm_lib_schedule_recovery(int code);
+
+/* FairPlay call serialisation, exposed so the abort recovery point can release
+ * the lock a longjmp skipped (the mutex type does not record its owner). */
+int  fp_call_lock(void);
+void fp_call_unlock(void);
+void fp_call_release_after_abort(void);
+
 /* Verbose wrapper tracing (init checkpoints, per-key and per-asset details),
  * printed only when the ADAM_DRM_DEBUG environment variable is set. */
 int drm_lib_debug_enabled(void);

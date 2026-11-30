@@ -907,9 +907,15 @@ static void refresh_decrypt_ctx_locked(void) {
 }
 
 void refresh_decrypt_ctx(void) {
-    pthread_mutex_lock(&g_fp_call_mutex);
+    /* Bounded and owner-tracking: this runs on the recovery worker, which must
+     * not park behind a wedged guest call, and its own abort recovery point
+     * needs to know it owns the lock. */
+    if (fp_call_lock() != 0) {
+        fprintf(stderr, "[recovery] refresh skipped: FairPlay call lock is busy\n");
+        return;
+    }
     refresh_decrypt_ctx_locked();
-    pthread_mutex_unlock(&g_fp_call_mutex);
+    fp_call_unlock();
     fprintf(stderr, "[!] refreshed context\n");
 }
 

@@ -158,6 +158,10 @@ g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" \
 g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" -I"$SRC_ROOT/native/x64" \
   "$SRC_ROOT/native/x64/auth_fake_sdk_tests.cpp" \
   -o "$RUNTIME_ROOT/auth-fake-sdk-tests.exe"
+g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" -I"$SRC_ROOT/native/x64" \
+  "$SRC_ROOT/native/x64/abort_recovery_tests.cpp" \
+  -lwinpthread \
+  -o "$RUNTIME_ROOT/abort-recovery-tests.exe"
 g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" \
   "$SRC_ROOT/decrypt_sample_harness.cpp" \
   -lws2_32 -lwinpthread "${STACK_FLAGS[@]}" \
@@ -174,6 +178,7 @@ g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" -I"$SRC_ROOT/third_party" \
 
 echo "[build] complete"
 ls -l "$RUNTIME_ROOT/auth-fake-sdk-tests.exe" \
+      "$RUNTIME_ROOT/abort-recovery-tests.exe" \
       "$RUNTIME_ROOT/libhybris-core.dll" \
       "$RUNTIME_ROOT/hybris-linker/q.so" \
       "$RUNTIME_ROOT/libdrm_client.dll" \

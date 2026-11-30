@@ -19,6 +19,10 @@
 #include <csignal>
 #include <exception>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 extern "C" {
 #include "drm_lib.h"
 #include "mygo_diagnostics.h"
@@ -201,14 +205,125 @@ static int preflight_guarded(const drm_lib_config_t *cfg, bool run_auth)
     return -1;
 }
 
-/* MinGW has the C signal API but not POSIX sigaction/sigsetjmp.  Keep the
- * exception barrier available on Windows; abort recovery is intentionally not
- * emulated because longjmp from a Windows signal handler is not reliable
- * across the Android ELF guest stack. */
+/* ── Windows recovery points ───────────────────────────────────────────────
+ *
+ * When a playback lease rotates, every content-key context goes stale and the
+ * guest reports it the only way bionic can: libc++'s terminate handler prints
+ * "terminating with uncaught exception of type SVError: Invalid CKC error" and
+ * calls abort().  In this port the guest's abort() is libhybris's hook-table
+ * entry (libhybris-core), which forwards to the host — so the hook table is
+ * where the recovery point is installed (windows_hook_table.c,
+ * hybris_set_guest_abort_hook).
+ *
+ * It cannot be the CRT's SIGABRT handler, for a measured reason: the CRT marks
+ * a signal as "being handled" until its handler *returns*, so a handler that
+ * longjmps away makes every later abort() in the process skip the handler and
+ * take the fastfail path (0xC0000409) with no message.  native/x64/
+ * abort_recovery_tests.cpp reproduces exactly that; the global abort hook
+ * replaces it and is stateless, so it works for the second rotation and every
+ * one after it.
+ *
+ * The jump itself is GCC's __builtin_setjmp/__builtin_longjmp: rbp/rsp/rip, no
+ * unwind tables touched, and GCC knows it returns twice so live values are
+ * spilled around it.  MSVCRT's longjmp() cannot be used — it unwinds with
+ * RtlUnwindEx and dies at the first guest frame, because the Android ELF images
+ * carry no PE pdata (abort_recovery_tests.cpp --mode=msvcrt shows this).  The
+ * builtin saves no XMM registers: XMM6-15 are callee-saved under the Windows
+ * ABI but caller-saved under the SysV ABI the guest follows, so guest calls can
+ * clobber them on the normal return path as well — a pre-existing property of
+ * this port, recorded here rather than hidden.
+ *
+ * After the jump each recovery point releases the FairPlay call lock the jump
+ * skipped (the mutex records its owner in drm_lib.c), asks for a lease refresh,
+ * and reports failure.  The server answers 503 and retries the call once the
+ * refresh finished, so a rotation looks like one slow request.
+ *
+ * A thread with no armed recovery point still dies — the documented
+ * supervisor-restart fallback for a guest call that cannot be abandoned.
+ */
+extern "C" void fp_call_release_after_abort(void);
+extern "C" void drm_lib_schedule_recovery(int code);
+extern "C" void refresh_decrypt_ctx(void);
+
+static thread_local void *g_recovery_jmp[5];
+static thread_local volatile int g_recovery_valid;
+
+/* Runs on the aborting guest thread with the guest frames still on the stack. */
+static void win_guest_abort(void)
+{
+    if (g_recovery_valid) {
+        g_recovery_valid = 0;
+        fprintf(stderr, "[guard] guest abort() intercepted; recovering via __builtin_longjmp\n");
+        fflush(stderr);
+        __builtin_longjmp(g_recovery_jmp, 1);
+    }
+    fprintf(stderr, "[guard] guest abort() with no recovery point — letting it crash\n");
+    fflush(stderr);
+    abort();
+}
+
+/* Install once, per process.  libhybris-core is loaded by hybris_backend_init()
+ * before any guest call can abort, so looking it up by name is enough. */
+static void install_guest_abort_hook(void)
+{
+    static volatile LONG installed = 0;
+    if (installed == 2) return;
+    if (InterlockedCompareExchange(&installed, 1, 0) != 0) {
+        while (installed == 1) Sleep(0);
+        return;
+    }
+    HMODULE core = GetModuleHandleA("libhybris-core.dll");
+    if (!core) core = LoadLibraryA("libhybris-core.dll");
+    void (*setter)(void (*)(void)) = nullptr;
+    if (core) {
+        setter = (void (*)(void (*)(void)))GetProcAddress(core, "hybris_set_guest_abort_hook");
+    }
+    if (setter) {
+        setter(win_guest_abort);
+        installed = 2;
+    } else {
+        installed = 0;
+        fprintf(stderr, "[guard] cannot install the guest abort hook (libhybris-core not reachable)\n");
+        fflush(stderr);
+    }
+}
+
+/* Throttled: a client repeating a bad key URI must not turn into a stream of
+ * lease reacquisitions against Apple.  At most one request per 30 s. */
+static void schedule_recovery_throttled()
+{
+    static volatile LONG last_tick = 0;
+    const LONG now = (LONG)GetTickCount64();
+    const LONG prev = InterlockedCompareExchange(&last_tick, now, 0);
+    if (prev != 0 && (LONG)(now - prev) < 30000) {
+        fprintf(stderr, "[guard] lease recovery already requested %ld s ago; not repeating\n",
+                (long)((now - prev) / 1000));
+        return;
+    }
+    if (prev != 0) InterlockedExchange(&last_tick, now);
+    drm_lib_schedule_recovery(-1);
+}
+
+static void recover_after_abort(const char *what)
+{
+    mygo_native_diagnostic("guard_abort", SIGABRT);
+    fp_call_release_after_abort();
+    fprintf(stderr, "[guard] %s: SVError escaped (stale key context), scheduling lease recovery\n", what);
+    fflush(stderr);
+    schedule_recovery_throttled();
+}
+
 extern "C" void *aml_open_kd_ctx_guarded(const char *adam, const char *uri)
 {
+    install_guest_abort_hook();
+    if (__builtin_setjmp(g_recovery_jmp) != 0) {
+        recover_after_abort("key context");
+        return nullptr;
+    }
+    g_recovery_valid = 1;
+    void *result = nullptr;
     try {
-        return drm_lib_open_kd_ctx(adam, uri);
+        result = drm_lib_open_kd_ctx(adam, uri);
     } catch (const std::exception &e) {
         mygo_native_diagnostic("guard_cpp_exception", 1);
         fprintf(stderr, "[guard] key context exception: %s\n", e.what());
@@ -216,7 +331,108 @@ extern "C" void *aml_open_kd_ctx_guarded(const char *adam, const char *uri)
         mygo_native_diagnostic("guard_cpp_exception", 2);
         fprintf(stderr, "[guard] key context: unknown C++ exception\n");
     }
-    return nullptr;
+    g_recovery_valid = 0;
+    return result;
+}
+
+extern "C" int aml_key_capture_guarded(const char *adam, const char *uri,
+                                       drm_key_capture_t *out)
+{
+    install_guest_abort_hook();
+    if (__builtin_setjmp(g_recovery_jmp) != 0) {
+        recover_after_abort("key capture");
+        return -1;
+    }
+    g_recovery_valid = 1;
+    int result = -1;
+    try {
+        result = drm_lib_get_key_capture(adam, uri, out);
+    } catch (const std::exception &e) {
+        mygo_native_diagnostic("guard_cpp_exception", 1);
+        fprintf(stderr, "[guard] key capture exception: %s\n", e.what());
+    } catch (...) {
+        mygo_native_diagnostic("guard_cpp_exception", 2);
+        fprintf(stderr, "[guard] key capture: unknown C++ exception\n");
+    }
+    g_recovery_valid = 0;
+    return result;
+}
+
+extern "C" int aml_decrypt_sample_guarded(const char *adam, const char *uri,
+                                          uint8_t *sample, uint32_t size)
+{
+    install_guest_abort_hook();
+    if (__builtin_setjmp(g_recovery_jmp) != 0) {
+        recover_after_abort("decrypt");
+        return -1;
+    }
+    g_recovery_valid = 1;
+    int result = -1;
+    try {
+        result = drm_lib_decrypt_sample(adam, uri, sample, size);
+    } catch (const std::exception &e) {
+        mygo_native_diagnostic("guard_cpp_exception", 1);
+        fprintf(stderr, "[guard] decrypt exception: %s\n", e.what());
+    } catch (...) {
+        mygo_native_diagnostic("guard_cpp_exception", 2);
+        fprintf(stderr, "[guard] decrypt: unknown C++ exception\n");
+    }
+    g_recovery_valid = 0;
+    return result;
+}
+
+extern "C" char *aml_get_m3u8_guarded(unsigned long adam_id)
+{
+    install_guest_abort_hook();
+    if (__builtin_setjmp(g_recovery_jmp) != 0) {
+        /* drm_lib_get_m3u8 goes through the lease manager, not g_fp_call_mutex,
+         * so there is no lock to release here. */
+        mygo_native_diagnostic("guard_abort", SIGABRT);
+        fprintf(stderr, "[guard] m3u8: SVError escaped (stale lease context), scheduling "
+                        "lease recovery\n");
+        fflush(stderr);
+        schedule_recovery_throttled();
+        return nullptr;
+    }
+    g_recovery_valid = 1;
+    char *result = nullptr;
+    try {
+        result = drm_lib_get_m3u8(adam_id);
+    } catch (const std::exception &e) {
+        mygo_native_diagnostic("guard_cpp_exception", 1);
+        fprintf(stderr, "[guard] m3u8 exception: %s\n", e.what());
+    } catch (...) {
+        mygo_native_diagnostic("guard_cpp_exception", 2);
+        fprintf(stderr, "[guard] m3u8: unknown C++ exception\n");
+    }
+    g_recovery_valid = 0;
+    return result;
+}
+
+/* The recovery worker's own refresh requests a lease from the network, so it can
+ * abort too; without a recovery point that kills the worker thread. */
+extern "C" int aml_recover_refresh_guarded(void)
+{
+    install_guest_abort_hook();
+    if (__builtin_setjmp(g_recovery_jmp) != 0) {
+        mygo_native_diagnostic("guard_abort", SIGABRT);
+        fp_call_release_after_abort();
+        fprintf(stderr, "[guard] lease refresh: SVError escaped\n");
+        fflush(stderr);
+        return -1;
+    }
+    g_recovery_valid = 1;
+    try {
+        refresh_decrypt_ctx();
+    } catch (const std::exception &e) {
+        mygo_native_diagnostic("guard_cpp_exception", 1);
+        fprintf(stderr, "[guard] lease refresh exception: %s\n", e.what());
+    } catch (...) {
+        mygo_native_diagnostic("guard_cpp_exception", 2);
+        fprintf(stderr, "[guard] lease refresh: unknown C++ exception\n");
+    }
+    g_recovery_valid = 0;
+    return 0;
 }
 
 extern "C" int aml_lib_login_guarded(const char *username, const char *password)
@@ -244,6 +460,7 @@ extern "C" int aml_lib_auth_probe_guarded(const drm_lib_config_t *cfg)
 
 extern "C" int aml_lib_init_guarded(const drm_lib_config_t *cfg)
 {
+    install_guest_abort_hook();
     try {
         return drm_lib_init(cfg);
     } catch (const std::exception &e) {
