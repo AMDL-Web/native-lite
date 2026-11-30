@@ -191,3 +191,91 @@ before the comparison was fixed.
   request does not fight the recovery worker for a license.
 - All context open and `NfcRKVnxuKZy04KWbdFu71Ou` decrypt calls stay under the one
   `g_fp_call_mutex`.
+
+## Phase 2 — goal 2: robustness (watchdogs, guest threads, TLS coverage)
+
+### Watchdogs around every guest call
+
+Every guest entry point that can block on Apple's runtime (session init,
+`/m3u8`, `/key`, `/decrypt-sample`) runs on a bounded worker and the HTTP thread
+waits with a deadline. Defaults are 90 s (init), 30 s (m3u8), 45 s (key,
+decrypt) and can be overridden per operation with
+`NATIVE_GUEST_INIT_TIMEOUT_MS`, `NATIVE_GUEST_M3U8_TIMEOUT_MS`,
+`NATIVE_GUEST_KEY_TIMEOUT_MS`, `NATIVE_GUEST_DECRYPT_TIMEOUT_MS`.
+
+A timeout answers `503 {"code":503,"msg":"<operation> timed out"}` and schedules
+process recovery: 2 s later the process exits with status 124 so the supervisor
+restarts it. Exiting is deliberate — a stuck guest call holds Apple's
+non-reentrant runtime state and a live guest thread, and dropping the process is
+the only safe way to abandon it.
+
+Verified with a deliberately tiny budget (`NATIVE_GUEST_KEY_TIMEOUT_MS=1000`):
+
+```text
+ready=True exited=False
+key_http=503
+exited_after_timeout=True
+[ERROR] guest call timed out: key (1000 ms)
+[ERROR] guest call timeout in key; exiting for supervisor restart
+```
+
+The abandoned worker keeps running and its exception surfaces as
+`SVError: Invalid CKC` in the log; that is expected, and the exit 2 s later
+reclaims it.
+
+### Guest thread creation is bounded
+
+`_bionic_pthread_create` in the hook table is the single place a guest thread
+turns into a Win32 thread (`winpthread`). It now counts live/peak/total and
+refuses new threads past `NATIVE_GUEST_MAX_THREADS` (default 256, clamped
+8..4096) with `EAGAIN`, logging the refusal, instead of letting a retry loop
+exhaust the process. Every 128th creation logs the steady state, and the server
+logs `[stats] rss_kb=… threads=… handles=… key_ctx=… kd_epoch=…` every 60 s
+(`NATIVE_STATS_INTERVAL_MS`).
+
+Observed at idle after startup: `threads=18` (17 guest + httplib/stats),
+handles ≈ 4.7 k, RSS ≈ 237 MB.
+
+### Guest-TLS rewriter coverage on the M4 path
+
+The startup log previously carried ~283 unqualified `skipping opaque FS-prefix`
+lines. The rewriter now:
+
+- tags every decision with the module basename and counts it;
+- classifies a skipped `0x64` by whether the bytes after it encode an
+  *absolute* `seg:[disp32]` memory operand (`ModRM mod=00 r/m=100`, SIB
+  `base=101`). That encoding is the only one Android static/initial-exec TLS
+  uses, so an unhandled opcode form in that shape is reported as
+  `UNHANDLED absolute fs: access` instead of being silently left alone;
+- prints one summary per module instead of hundreds of lines.
+
+Full startup result while loading all 21 guest images (the M4 path):
+
+```text
+rewritten total 51575
+benign total      283
+data-resync total   0
+unhandled-absolute  0   (in every module)
+```
+
+Sample of the benign sites, checked by hand against the ELF on disk
+(`libCoreFP.so` vaddr = 0x2a2000 + offset):
+
+```text
+libCoreFP.so        0x19f7f  64 0e b9 e2 71   after "jmp *%rdx": obfuscated junk, 0x0e is not a valid 64-bit opcode
+libCoreFP.so        0x2472a  64 5e 6e 8b 85   decorative 0x64 in front of "pop rsi" in a jump-table blob
+libmediaplatform.so 0x2e4f9  64 0f 85 7d 03   decorative prefix on a near jcc (no memory operand)
+libCoreLSKD.so      ...      51 sites         same classes: decorative prefix on register/branch forms and embedded data
+```
+
+`data-resync = 0` means the linear sweep never lost instruction sync inside an
+executable section, so a genuine `seg:[disp32]` access in a handled opcode form
+(`mov/movsxd/and/add/x87` with `fs:`) could not have been missed; and
+`unhandled-absolute = 0` means no such access exists in a form the rewriter does
+not patch. Conclusion: TLS coverage is complete for everything M4 executes, and
+the 283 leftovers are obfuscation artefacts and embedded data, not missed TLS.
+
+The separate Linux hypothesis (the FS-rewriter as the cause of the
+`URLRequest::run` hang) is untouched by this: the Windows sweep is at
+`resync=0` here, which the mechanical Linux port never achieved, so the Linux
+stall is *not* explained by the sweep losing sync on the Windows library set.
