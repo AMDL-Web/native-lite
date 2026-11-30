@@ -199,6 +199,9 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
         cJSON_AddBoolToObject(capabilities, "key", true);
         cJSON_AddBoolToObject(capabilities, "decryptSample", true);
         cJSON_AddItemToObject(data, "capabilities", capabilities);
+        /* A lease refresh invalidates every key template, the arm64 ones included:
+         * clients cache a template only while this epoch stays the same. */
+        cJSON_AddNumberToObject(data, "keyEpoch", double(native_key_contexts_epoch()));
         res.set_content(jsonSuccess(data), "application/json");
     });
 

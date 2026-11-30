@@ -273,6 +273,10 @@ backend therefore serves `/key` with an arm64 template and advertises
  "x":["0x…" ×31],"spBase":"0x…","ctxBase":"0x…","blkBase":"0x…"}
 ```
 
+`/status` also reports `keyEpoch`. A lease refresh invalidates every key template,
+arm64 ones included, so a client may cache a template only while the epoch it was
+served under is unchanged.
+
 `amcore-go/fairplay` parses both shapes through one entry point: `ParseTemplate`
 dispatches on `arch`, and `DecryptSample` runs either the x86 rounds over the
 template's state or the lifted arm64 rounds over the frame image — callers do not
