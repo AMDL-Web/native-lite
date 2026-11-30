@@ -241,6 +241,45 @@ size_t ignored_fs_prefix_length(const Byte* p) {
   return length == 0 ? 0 : length + 1;
 }
 
+// True when the bytes at p (a 0x64 segment override) start an instruction whose
+// memory operand uses the *absolute* segment form seg:[disp32].  That encoding —
+// ModRM mod=00 r/m=100 with SIB base=101 — is the only one Android x86-64
+// static/initial-exec TLS uses (e.g. "mov rax, fs:0" =
+// 64 48 8b 04 25 00 00 00 00), so if it appears with an opcode form this
+// rewriter does not handle the access must be reported: leaving it alone makes
+// the guest read the host TEB instead of bionic TLS.  A decorative 0x64 on a
+// register-only or RIP-relative instruction, or on a byte table reached out of
+// sync, is not that form.  mod=00 r/m=101 is RIP-relative on x86-64 and cannot
+// carry a TLS offset.
+bool is_absolute_fs_access(const Byte* p) {
+  size_t i = 0;
+  if (p[i] != 0x64) return false;
+  ++i;
+  while (p[i] == 0x66 || p[i] == 0x67 || p[i] == 0xf2 || p[i] == 0xf3 ||
+         p[i] == 0xf0 || p[i] == 0x2e || p[i] == 0x36 || p[i] == 0x3e ||
+         p[i] == 0x26)
+    ++i;
+  if ((p[i] & 0xf0) == 0x40) ++i;
+  const Byte opcode = p[i++];
+  if (opcode == 0x0f) {
+    const Byte extended = p[i++];
+    if (extended >= 0x80 && extended <= 0x8f) return false;  // jcc rel32
+    if (extended == 0x38 || extended == 0x3a) ++i;           // three-byte opcode
+  }
+  const Byte modrm = p[i];
+  if ((modrm >> 6) != 0) return false;
+  if ((modrm & 7) != 4) return false;
+  return (p[i + 1] & 7) == 5;
+}
+
+const char* module_basename(const char* realpath) {
+  if (!realpath) return "?";
+  const char* slash = strrchr(realpath, '/');
+  const char* back = strrchr(realpath, '\\');
+  if (back && (!slash || back > slash)) slash = back;
+  return slash ? slash + 1 : realpath;
+}
+
 const unsigned kSavedRegs[] = {0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
 
 struct StubPage {
@@ -579,6 +618,15 @@ static bool find_exec_ranges(const char* path, const ElfW(Ehdr)* ehdr,
 bool rewrite_x86_64_guest_tls(const ElfW(Phdr)* phdr_table, size_t phdr_count,
                               ElfW(Addr) load_bias, size_t module_id,
                               const char* realpath) {
+  // Per-image audit counters.  The loader is single-threaded, so plain locals
+  // are safe; the summary is printed once per image that needed a decision so a
+  // startup log states exactly what the sweep did instead of hundreds of
+  // per-site lines.
+  const char* const module = module_basename(realpath);
+  unsigned long long rewritten_sites = 0;
+  unsigned long long opaque_skips = 0;
+  unsigned long long data_skips = 0;
+  unsigned long long unhandled_absolute = 0;
   for (size_t i = 0; i < phdr_count; ++i) {
     const ElfW(Phdr)& phdr = phdr_table[i];
     if (phdr.p_type != PT_LOAD || (phdr.p_flags & PF_X) == 0) continue;
@@ -663,6 +711,7 @@ bool rewrite_x86_64_guest_tls(const ElfW(Phdr)* phdr_table, size_t phdr_count,
           }
           if (probe < 5) {
             offset++;
+            data_skips++;
             at_known_boundary = false;
             continue;
           }
@@ -704,11 +753,13 @@ bool rewrite_x86_64_guest_tls(const ElfW(Phdr)* phdr_table, size_t phdr_count,
               rewritten.wide = true;
             } else {
               if (!patch_site(begin + offset, access, module_id)) return false;
+              rewritten_sites++;
               offset += access.length;
               at_known_boundary = true;
               continue;
             }
             if (!patch_site(begin + offset, rewritten, module_id)) return false;
+            rewritten_sites++;
             offset += rewritten.length;
             at_known_boundary = true;
             continue;
@@ -719,6 +770,7 @@ bool rewrite_x86_64_guest_tls(const ElfW(Phdr)* phdr_table, size_t phdr_count,
                   offset, begin[offset], begin[offset+1], begin[offset+2], begin[offset+3], begin[offset+4], access.length);
           return false;
         }
+        rewritten_sites++;
         offset += access.length;
         at_known_boundary = true;
       } else {
@@ -747,8 +799,22 @@ bool rewrite_x86_64_guest_tls(const ElfW(Phdr)* phdr_table, size_t phdr_count,
           // Recognised FS memory forms still go through decode() above and
           // are rewritten, while genuinely unsupported forms fail only if
           // they subsequently decode as a supported TLS access.
-          fprintf(stderr, "TLS-rewrite: skipping opaque FS-prefix at 0x%zx bytes %02x %02x %02x %02x %02x\n",
-                  offset, begin[offset], begin[offset+1], begin[offset+2], begin[offset+3], begin[offset+4]);
+          if (is_absolute_fs_access(begin + offset)) {
+            // A real seg:[disp32] access in an opcode form the rewriter does
+            // not handle.  Report it loudly: this is the one class of skip
+            // that can silently corrupt guest TLS reads.
+            unhandled_absolute++;
+            if (unhandled_absolute <= 8)
+              fprintf(stderr, "TLS-rewrite: UNHANDLED absolute fs: access in %s at 0x%zx bytes %02x %02x %02x %02x %02x %02x\n",
+                      module, offset, begin[offset], begin[offset+1], begin[offset+2],
+                      begin[offset+3], begin[offset+4], begin[offset+5]);
+          } else {
+            opaque_skips++;
+            if (opaque_skips <= 4)
+              fprintf(stderr, "TLS-rewrite: benign opaque 0x64 in %s at 0x%zx bytes %02x %02x %02x %02x %02x\n",
+                      module, offset, begin[offset], begin[offset+1], begin[offset+2],
+                      begin[offset+3], begin[offset+4]);
+          }
           offset++;
           at_known_boundary = false;
           continue;
@@ -780,6 +846,12 @@ bool rewrite_x86_64_guest_tls(const ElfW(Phdr)* phdr_table, size_t phdr_count,
       }
     }
   }
+  }
+  if (opaque_skips || data_skips || unhandled_absolute) {
+    fprintf(stderr,
+            "TLS-rewrite: %s rewritten=%llu benign-prefix=%llu data-resync=%llu unhandled-absolute=%llu\n",
+            module, rewritten_sites, opaque_skips, data_skips, unhandled_absolute);
+    fflush(stderr);
   }
   return true;
 }

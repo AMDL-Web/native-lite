@@ -357,14 +357,68 @@ static int __attribute__((sysv_abi)) _bionic_attr_getschedpolicy(void *a,int *p)
 static int __attribute__((sysv_abi)) _bionic_attr_setschedparam(void *a,const void *pm){return pthread_attr_setschedparam((pthread_attr_t*)a,(const struct sched_param*)pm);}
 static int __attribute__((sysv_abi)) _bionic_attr_getschedparam(void *a,void *pm){return pthread_attr_getschedparam((pthread_attr_t*)a,(struct sched_param*)pm);}
 struct _bionic_thread_tramp { void *(*fn)(void *); void *arg; };
+
+/* ── guest thread audit ─────────────────────────────────────────────────────
+ * Every guest thread Apple's libraries start lands in _bionic_pthread_create,
+ * i.e. one Win32 thread each.  The Linux worker saw >100 short-lived guest
+ * threads in seconds while the runtime retried a stuck request, so an
+ * unbounded create turns a hang into resource exhaustion.  Count them, cap
+ * them, and log the steady state so a soak log can prove the count is bounded. */
+static volatile long g_guest_threads_live;
+static volatile long g_guest_threads_total;
+static volatile long g_guest_threads_peak;
+static volatile long g_guest_threads_refused;
+
+static unsigned guest_thread_limit(void)
+{
+  static volatile long limit = -1;
+  long value = limit;
+  if (value < 0) {
+    const char *env = getenv("NATIVE_GUEST_MAX_THREADS");
+    value = (env && *env) ? strtol(env, NULL, 10) : 256;
+    if (value < 8 || value > 4096) value = 256;
+    limit = value;
+  }
+  return (unsigned)value;
+}
+
+void hybris_guest_thread_stats(unsigned *live, unsigned *peak, unsigned *total, unsigned *refused)
+{
+  if (live) *live = (unsigned)__atomic_load_n(&g_guest_threads_live, __ATOMIC_RELAXED);
+  if (peak) *peak = (unsigned)__atomic_load_n(&g_guest_threads_peak, __ATOMIC_RELAXED);
+  if (total) *total = (unsigned)__atomic_load_n(&g_guest_threads_total, __ATOMIC_RELAXED);
+  if (refused) *refused = (unsigned)__atomic_load_n(&g_guest_threads_refused, __ATOMIC_RELAXED);
+}
+
 static void *_bionic_thread_entry(void *p){ struct _bionic_thread_tramp *t=(struct _bionic_thread_tramp*)p;
   void*(__attribute__((sysv_abi))*fn)(void*)=(void*(__attribute__((sysv_abi))*)(void*))t->fn; void*arg=t->arg; free(t);
   WTRACE("[thread-entry] fn=%p tid=%lu BEGIN\n",(void*)(uintptr_t)fn,(unsigned long)GetCurrentThreadId());
    void *r=hybris_guest_thread_call((void *)(uintptr_t)fn, arg);
-  WTRACE("[thread-entry] fn=%p tid=%lu END\n",(void*)(uintptr_t)fn,(unsigned long)GetCurrentThreadId()); return r; }
+  WTRACE("[thread-entry] fn=%p tid=%lu END\n",(void*)(uintptr_t)fn,(unsigned long)GetCurrentThreadId());
+  __atomic_sub_fetch(&g_guest_threads_live, 1, __ATOMIC_RELAXED);
+  return r; }
 static int __attribute__((sysv_abi)) _bionic_pthread_create(void *tid,const void *attr,void *(*fn)(void*),void *arg)
-{ (void)attr; WTRACE("[pthread_create] fn=%p\n",(void*)(uintptr_t)fn); _wtrace_stack("pthread_create", (void*)(uintptr_t)fn, arg); struct _bionic_thread_tramp *t=(struct _bionic_thread_tramp*)malloc(sizeof *t); if(!t) return EAGAIN;
-  t->fn=fn; t->arg=arg; int rc=pthread_create((pthread_t*)tid,NULL,_bionic_thread_entry,t); if(rc)free(t); return rc; }
+{ (void)attr; WTRACE("[pthread_create] fn=%p\n",(void*)(uintptr_t)fn); _wtrace_stack("pthread_create", (void*)(uintptr_t)fn, arg);
+  /* Refuse past the cap instead of letting a retry loop exhaust the process. */
+  if ((unsigned)__atomic_load_n(&g_guest_threads_live, __ATOMIC_RELAXED) >= guest_thread_limit()) {
+    long refused = __atomic_add_fetch(&g_guest_threads_refused, 1, __ATOMIC_RELAXED);
+    if (refused <= 8 || (refused % 256) == 0)
+      fprintf(stderr, "[threads] guest pthread_create refused: live=%ld cap=%u refused=%ld\n",
+              (long)__atomic_load_n(&g_guest_threads_live, __ATOMIC_RELAXED),
+              guest_thread_limit(), refused);
+    return 11; /* EAGAIN */
+  }
+  struct _bionic_thread_tramp *t=(struct _bionic_thread_tramp*)malloc(sizeof *t); if(!t) return EAGAIN;
+  t->fn=fn; t->arg=arg; int rc=pthread_create((pthread_t*)tid,NULL,_bionic_thread_entry,t); if(rc)free(t); else {
+    long total = __atomic_add_fetch(&g_guest_threads_total, 1, __ATOMIC_RELAXED);
+    long live = __atomic_add_fetch(&g_guest_threads_live, 1, __ATOMIC_RELAXED);
+    long peak = __atomic_load_n(&g_guest_threads_peak, __ATOMIC_RELAXED);
+    while (live > peak && !__atomic_compare_exchange_n(&g_guest_threads_peak, &peak, live, 0,
+                                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    if ((total % 128) == 0)
+      fprintf(stderr, "[threads] guest total=%ld live=%ld peak=%ld\n", total, live, peak);
+  }
+  return rc; }
 static void *__attribute__((sysv_abi)) _bionic_getspecific(pthread_key_t k){return pthread_getspecific(k);}
 static int __attribute__((sysv_abi)) _bionic_pthread_kill(pthread_t th,int sig){(void)th;(void)sig;return 0;}
 static int __attribute__((sysv_abi)) _bionic_pthread_sigmask(int how,const void *set,void *old){(void)how;(void)set;(void)old;return 0;}
