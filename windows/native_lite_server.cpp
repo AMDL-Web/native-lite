@@ -50,6 +50,8 @@ typedef const char *(*last_error_fn)(void);
 typedef int (*decrypt_sample_fn)(const char *, const char *, uint8_t *, uint32_t);
 typedef int (*key_context_count_fn)(void);
 typedef unsigned (*key_context_epoch_fn)(void);
+typedef int (*recovery_active_fn)(void);
+typedef void (*schedule_recovery_fn)(int);
 
 
 #ifdef _WIN32
@@ -77,6 +79,8 @@ static last_error_fn p_last_error;
 static decrypt_sample_fn p_decrypt_sample;
 static key_context_count_fn p_key_context_count;
 static key_context_epoch_fn p_key_context_epoch;
+static recovery_active_fn p_recovery_active;
+static schedule_recovery_fn p_schedule_recovery;
 
 static std::string g_runtime_dir;
 static std::string g_session_dir;
@@ -253,6 +257,66 @@ static int guest_timeout_ms(const char *name, int fallback) {
     return (int)v;
 }
 
+/* ── lease rotation is not an error the client should see ────────────────────
+ * A rotated playback lease invalidates every content key context, and the guest
+ * reports that by throwing SVError; the guarded entry points turn it into a
+ * failure return and schedule a lease refresh.  Serving a guest call *during* a
+ * refresh returns stale keys, so calls are deferred while one runs, and a call
+ * that failed for that reason is retried once after the refresh completed.  The
+ * client sees one slow request instead of a 500/503 per lease period. */
+static bool recovery_active() { return p_recovery_active && p_recovery_active() != 0; }
+
+static long long now_ms() {
+    return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static int recovery_wait_ms() {
+    const char *raw = getenv("NATIVE_RECOVERY_WAIT_MS");
+    if (!raw || !*raw) return 20000;
+    int v = atoi(raw);
+    return (v < 1000 || v > 120000) ? 20000 : v;
+}
+
+/* Returns false when the refresh did not finish inside the budget. */
+static bool wait_for_recovery() {
+    const long long deadline = now_ms() + recovery_wait_ms();
+    while (recovery_active() && now_ms() < deadline) Sleep(50);
+    return !recovery_active();
+}
+
+enum class GuestOutcome { Ok, Failed, Busy };
+
+/* Runs one guest call with the lease-rotation rules above.  `Failed` keeps the
+ * existing meaning: the watchdog fired (and the process is on its way out) or
+ * the call could not be dispatched; the caller answers 503.  A call that
+ * completed but returned a failure is still `Ok` — the caller reads its own
+ * result struct and decides, exactly as before. */
+template <typename T, typename F>
+static GuestOutcome run_guest_recovering(const std::string &operation, int timeout_ms, F fn, T *out) {
+    if (recovery_active()) {
+        fprintf(stderr, "[INFO] guest call %s deferred: lease recovery in progress\n", operation.c_str());
+        if (!wait_for_recovery()) return GuestOutcome::Busy;
+        return run_guest_bounded<T>(operation, timeout_ms, fn, out) ? GuestOutcome::Ok
+                                                                   : GuestOutcome::Failed;
+    }
+    if (!run_guest_bounded<T>(operation, timeout_ms, fn, out)) return GuestOutcome::Failed;
+
+    /* The recovery worker is signalled before it flips the state, so give it a
+     * moment to become visible instead of losing the race and answering 500. */
+    for (int waited = 0; !recovery_active() && waited < 500; waited += 25) {
+        Sleep(25);
+    }
+    if (!recovery_active()) return GuestOutcome::Ok;
+
+    fprintf(stderr, "[INFO] guest call %s failed while a lease refresh invalidated its context\n",
+            operation.c_str());
+    if (!wait_for_recovery()) return GuestOutcome::Busy;
+    fprintf(stderr, "[INFO] guest call %s retried after lease recovery\n", operation.c_str());
+    return run_guest_bounded<T>(operation, timeout_ms, fn, out) ? GuestOutcome::Ok
+                                                               : GuestOutcome::Failed;
+}
+
 /* ── process watchdog log ────────────────────────────────────────────────────
  * A long soak needs a bounded, periodic record of the things that can creep:
  * resident memory, OS thread count, handle count, and the FairPlay kd cache.
@@ -388,9 +452,12 @@ static void handle_m3u8(const httplib::Request &req, httplib::Response &res) {
     if (!end || *end) { res.set_content(json_error(400, "invalid adamId"), "application/json"); return; }
     char *m3u8 = nullptr;
     int timeout = guest_timeout_ms("NATIVE_GUEST_M3U8_TIMEOUT_MS", 30000);
-    if (!run_guest_bounded<char *>("m3u8", timeout, [adam] { return p_get_m3u8(adam); }, &m3u8)) {
+    GuestOutcome outcome = run_guest_recovering<char *>("m3u8", timeout, [adam] { return p_get_m3u8(adam); }, &m3u8);
+    if (outcome != GuestOutcome::Ok) {
         res.status = 503;
-        res.set_content(json_error(503, "guest m3u8 timed out"), "application/json");
+        res.set_content(json_error(503, outcome == GuestOutcome::Busy
+                                            ? "lease recovery in progress"
+                                            : "guest m3u8 timed out"), "application/json");
         return;
     }
     if (!m3u8 || !*m3u8) {
@@ -422,13 +489,16 @@ static void handle_key(const httplib::Request &req, httplib::Response &res) {
     } call;
     int timeout = guest_timeout_ms("NATIVE_GUEST_KEY_TIMEOUT_MS", 45000);
     std::string adam_copy = adamId, uri_copy = uri;
-    if (!run_guest_bounded<KeyCallResult>("key", timeout, [adam_copy, uri_copy] {
+    GuestOutcome outcome = run_guest_recovering<KeyCallResult>("key", timeout, [adam_copy, uri_copy] {
             KeyCallResult r;
             r.rc = p_key_capture(adam_copy.c_str(), uri_copy.c_str(), &r.cap);
             return r;
-        }, &call)) {
+        }, &call);
+    if (outcome != GuestOutcome::Ok) {
         res.status = 503;
-        res.set_content(json_error(503, "guest key capture timed out"), "application/json");
+        res.set_content(json_error(503, outcome == GuestOutcome::Busy
+                                            ? "lease recovery in progress"
+                                            : "guest key capture timed out"), "application/json");
         return;
     }
     drm_key_capture_t &cap = call.cap;
@@ -551,14 +621,17 @@ static void handle_decrypt_sample(const httplib::Request &req, httplib::Response
     struct DecryptCallResult { int rc = -1; } call;
     int timeout = guest_timeout_ms("NATIVE_GUEST_DECRYPT_TIMEOUT_MS", 45000);
     std::string adam_copy = adamId, uri_copy = uri;
-    if (!run_guest_bounded<DecryptCallResult>("decrypt-sample", timeout, [adam_copy, uri_copy, sample, aligned] {
+    GuestOutcome outcome = run_guest_recovering<DecryptCallResult>("decrypt-sample", timeout, [adam_copy, uri_copy, sample, aligned] {
             DecryptCallResult r;
             r.rc = p_decrypt_sample(adam_copy.c_str(), uri_copy.c_str(), sample->data(), (uint32_t)aligned);
             return r;
-        }, &call)) {
+        }, &call);
+    if (outcome != GuestOutcome::Ok) {
         cJSON_Delete(root);
         res.status = 503;
-        res.set_content(json_error(503, "guest decrypt timed out"), "application/json");
+        res.set_content(json_error(503, outcome == GuestOutcome::Busy
+                                            ? "lease recovery in progress"
+                                            : "guest decrypt timed out"), "application/json");
         return;
     }
     if (call.rc != 0) {
@@ -706,13 +779,22 @@ int main(int argc, char **argv) {
     void *lib = platform_dlopen(client.c_str());
     if (!lib) { fprintf(stderr, "load client failed: %s\n", platform_dlerror()); return 1; }
     p_backend_init = (backend_init_fn)must_sym(lib, "hybris_backend_init");
-    p_drm_init = (drm_init_fn)must_sym(lib, "drm_lib_init");
-    p_get_m3u8 = (get_m3u8_fn)must_sym(lib, "drm_lib_get_m3u8");
+    p_drm_init = (drm_init_fn)platform_dlsym(lib, "aml_lib_init_guarded");
+    if (!p_drm_init) p_drm_init = (drm_init_fn)must_sym(lib, "drm_lib_init");
+    /* The guarded wrappers arm an abort recovery point: the guest throws SVError
+     * when a key context is stale, and without one its terminate handler aborts
+     * the process. */
+    p_get_m3u8 = (get_m3u8_fn)platform_dlsym(lib, "aml_get_m3u8_guarded");
+    if (!p_get_m3u8) p_get_m3u8 = (get_m3u8_fn)must_sym(lib, "drm_lib_get_m3u8");
     p_get_account = (get_account_fn)must_sym(lib, "drm_lib_get_account");
-    p_key_capture = (key_capture_fn)must_sym(lib, "drm_lib_get_key_capture");
+    p_key_capture = (key_capture_fn)platform_dlsym(lib, "aml_key_capture_guarded");
+    if (!p_key_capture) p_key_capture = (key_capture_fn)must_sym(lib, "drm_lib_get_key_capture");
     p_key_capture_free = (key_capture_free_fn)must_sym(lib, "drm_lib_key_capture_free");
     p_last_error = (last_error_fn)must_sym(lib, "drm_lib_last_error");
-    p_decrypt_sample = (decrypt_sample_fn)must_sym(lib, "drm_lib_decrypt_sample");
+    p_decrypt_sample = (decrypt_sample_fn)platform_dlsym(lib, "aml_decrypt_sample_guarded");
+    if (!p_decrypt_sample) p_decrypt_sample = (decrypt_sample_fn)must_sym(lib, "drm_lib_decrypt_sample");
+    p_recovery_active = (recovery_active_fn)platform_dlsym(lib, "drm_lib_is_recovery_active");
+    p_schedule_recovery = (schedule_recovery_fn)platform_dlsym(lib, "drm_lib_schedule_recovery");
     p_key_context_count = (key_context_count_fn)platform_dlsym(lib, "drm_lib_key_context_count");
     p_key_context_epoch = (key_context_epoch_fn)platform_dlsym(lib, "drm_lib_key_context_epoch");
 
@@ -778,7 +860,25 @@ int main(int argc, char **argv) {
         _exit(0);
     }
     g_apple_id = read_trimmed(g_session_dir + "/APPLE_ID");
-    fprintf(stderr, "[INFO] native-lite ready region=%s\n", g_region.c_str());
+    /* Research knob: force a lease rotation on demand.  A real rotation happens
+     * after one playback-lease period and invalidates every content key context;
+     * waiting ~11 minutes for it makes a soak expensive, and this triggers the
+     * same refresh_decrypt_ctx() cycle a playback error starts. */
+    if (const char *raw = getenv("NATIVE_ROTATE_LEASE_MS")) {
+        int ms = atoi(raw);
+        if (ms >= 5000 && p_schedule_recovery) {
+            std::thread([ms] {
+                for (;;) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                    fprintf(stderr, "[INFO] forcing a lease rotation (NATIVE_ROTATE_LEASE_MS=%d)\n", ms);
+                    fflush(stderr);
+                    p_schedule_recovery(-3);
+                }
+            }).detach();
+        }
+    }
+    fprintf(stderr, "[INFO] native-lite ready region=%s (base_dir=%s)\n", g_region.c_str(),
+            g_session_dir.c_str());
 
     httplib::Server svr;
     svr.set_read_timeout(10, 0);
