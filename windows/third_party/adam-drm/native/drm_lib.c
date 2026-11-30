@@ -725,6 +725,23 @@ static void *kd_lru_open_locked(const char *adam_id, const char *uri)
 
     kd_lru_sync_epoch_locked();
 
+    /* The prefetch lane (adamId 0) is not ours to cache: its PContext lives in
+     * the global prefetch owner, and every /key capture calls
+     * resetAllContexts() and clears that pointer.  A cached kd here would keep
+     * pointing at a context nobody owns any more and decrypt with it, which is
+     * exactly what a soak saw: correct plaintext until the first prefetch /key,
+     * then a constant wrong answer for the rest of the process.  Opening needs
+     * no license round trip while the global context is still valid, and
+     * rebuilding it is the correct behaviour once it is not. */
+    if (strcmp(adam_id, "0") == 0) {
+        struct shared_ptr owner = {.obj = NULL, .ctrl_blk = NULL};
+        struct shared_ptr key = {.obj = NULL, .ctrl_blk = NULL};
+        void *kd = native_open_kd_context_owned(adam_id, uri, &owner, &key);
+        native_release_context_owner(&owner);
+        native_release_persistent_key(&key);
+        return kd;
+    }
+
     /* During lease recovery the recovery worker is rebuilding the prefetch
      * context; a fresh license acquisition would fight it.  Fail fast, which is
      * what the /key and sample paths already do at the HTTP layer. */
