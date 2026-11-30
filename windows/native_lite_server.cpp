@@ -90,6 +90,31 @@ static std::atomic<time_t> g_next_token_refresh_at{0};
 
 #include "storefront_ids.inc"
 
+/* Absolute paths only.  The guest receives the session directory through
+ * drm_posix_path(), which turns "C:\\a\\b" into "/C:/a/b" and relies on the
+ * libhybris path shim to strip that leading slash again; a *relative* path stays
+ * relative and the bionic side roots it at the current drive (open("session")
+ * becomes "\\session" = "C:\\session"), where the account store cannot be
+ * created.  Linux lost a day to the same argument (docs/linux.md phase 5).
+ * Resolve here so a launcher that passes a relative path still works, and refuse
+ * an unwritable directory instead of starting into a session with no bag cache. */
+static std::string absolute_dir(const std::string &path) {
+#ifdef _WIN32
+    char full[MAX_PATH * 4];
+    if (!path.empty() && _fullpath(full, path.c_str(), sizeof(full))) return std::string(full);
+#endif
+    return path;
+}
+
+static bool dir_writable(const std::string &path) {
+    std::string probe = path + "/.native-lite-write-probe";
+    FILE *f = fopen(probe.c_str(), "wb");
+    if (!f) return false;
+    fclose(f);
+    portable_unlink(probe.c_str());
+    return true;
+}
+
 static std::string read_trimmed(const std::string &path) {
     std::ifstream f(path);
     if (!f) return "";
@@ -665,6 +690,13 @@ int main(int argc, char **argv) {
     }
 #endif
     if (g_runtime_dir.empty() || g_session_dir.empty()) { usage(argv[0]); return 2; }
+    g_runtime_dir = absolute_dir(g_runtime_dir);
+    g_session_dir = absolute_dir(g_session_dir);
+    if (!dir_writable(g_session_dir)) {
+        fprintf(stderr, "[ERROR] session directory %s is not writable (the guest needs it for mpl_db)\n",
+                g_session_dir.c_str());
+        return 2;
+    }
     if (!proxy.empty()) portable_setenv("all_proxy", proxy.c_str(), 1);
 
     std::string lib64 = g_runtime_dir + "/rootfs/system/lib64";

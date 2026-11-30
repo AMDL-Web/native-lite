@@ -99,6 +99,25 @@ extern char *g_music_token;
 /* The host frees the strings it passes in as soon as the call returns, but the wrapper reads these
  * later (drm-state file, token files, a second credentials request), so it keeps its own copies. */
 static char            g_base_dir_copy[1024];
+
+/* The guest receives base_dir through drm_posix_path(), which only knows how to
+ * turn "C:\\a\\b" into "/C:/a/b"; a *relative* path stays relative and the bionic
+ * side then treats it as rooted (open("session/mpl_db") -> "\\session\\mpl_db" ->
+ * "C:\\session\\mpl_db"), which is not writable.  Linux hit exactly this as
+ * "Unable to create directory at '/session': Permission denied" followed by a
+ * lease that never acquires.  Resolve the path here so every entry point (server,
+ * harnesses, future consumers) hands the guest an absolute one. */
+static void base_dir_absolute(const char *in, char *out, size_t cap)
+{
+#ifdef _WIN32
+    char full[_MAX_PATH * 4];
+    if (in && in[0] && _fullpath(full, in, sizeof(full))) {
+        snprintf(out, cap, "%s", full);
+        return;
+    }
+#endif
+    snprintf(out, cap, "%s", in ? in : "");
+}
 static char            g_device_info_copy[512];
 static char            g_username_copy[320];
 static char            g_pw_buf[256]; /* the password (and the code appended to it) while a sign-in runs */
@@ -288,7 +307,7 @@ static int drm_lib_init_impl(const drm_lib_config_t *cfg, int prepare_only)
     /* Synthesise a fake args_info from cfg so the rest of main.c still works */
     memset(&args_info, 0, sizeof(args_info));
     if (cfg->base_dir) {
-        snprintf(g_base_dir_copy, sizeof(g_base_dir_copy), "%s", cfg->base_dir);
+        base_dir_absolute(cfg->base_dir, g_base_dir_copy, sizeof(g_base_dir_copy));
         args_info.base_dir_arg = g_base_dir_copy;
         args_info.base_dir_given = 1;
     }
