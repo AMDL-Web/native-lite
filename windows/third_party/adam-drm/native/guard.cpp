@@ -288,10 +288,23 @@ static void install_guest_abort_hook(void)
     }
 }
 
+/* Set whenever an abort was caught, i.e. a guest call just failed because its
+ * context was stale: the server consumes it to decide whether a retry after the
+ * refresh is worth attempting.  Deliberately a plain flag rather than a poll of
+ * the recovery state — the state flips a moment after the abort, and polling it
+ * from every guest call would add latency to the calls that succeeded. */
+static volatile LONG g_recovery_pending;
+
+extern "C" int aml_recovery_pending_take(void)
+{
+    return InterlockedExchange(&g_recovery_pending, 0) != 0 ? 1 : 0;
+}
+
 /* Throttled: a client repeating a bad key URI must not turn into a stream of
  * lease reacquisitions against Apple.  At most one request per 30 s. */
 static void schedule_recovery_throttled()
 {
+    InterlockedExchange(&g_recovery_pending, 1);
     static volatile LONG last_tick = 0;
     const LONG now = (LONG)GetTickCount64();
     const LONG prev = InterlockedCompareExchange(&last_tick, now, 0);

@@ -52,6 +52,7 @@ typedef int (*key_context_count_fn)(void);
 typedef unsigned (*key_context_epoch_fn)(void);
 typedef int (*recovery_active_fn)(void);
 typedef void (*schedule_recovery_fn)(int);
+typedef int (*recovery_pending_fn)(void);
 
 
 #ifdef _WIN32
@@ -81,6 +82,7 @@ static key_context_count_fn p_key_context_count;
 static key_context_epoch_fn p_key_context_epoch;
 static recovery_active_fn p_recovery_active;
 static schedule_recovery_fn p_schedule_recovery;
+static recovery_pending_fn p_recovery_pending;
 
 static std::string g_runtime_dir;
 static std::string g_session_dir;
@@ -302,12 +304,10 @@ static GuestOutcome run_guest_recovering(const std::string &operation, int timeo
     }
     if (!run_guest_bounded<T>(operation, timeout_ms, fn, out)) return GuestOutcome::Failed;
 
-    /* The recovery worker is signalled before it flips the state, so give it a
-     * moment to become visible instead of losing the race and answering 500. */
-    for (int waited = 0; !recovery_active() && waited < 500; waited += 25) {
-        Sleep(25);
-    }
-    if (!recovery_active()) return GuestOutcome::Ok;
+    /* The guard sets a flag at the moment it catches a stale-context abort, so
+     * the decision does not depend on winning a race against the recovery
+     * worker, and a successful call pays nothing. */
+    if (!p_recovery_pending || !p_recovery_pending()) return GuestOutcome::Ok;
 
     fprintf(stderr, "[INFO] guest call %s failed while a lease refresh invalidated its context\n",
             operation.c_str());
@@ -794,6 +794,7 @@ int main(int argc, char **argv) {
     p_decrypt_sample = (decrypt_sample_fn)platform_dlsym(lib, "aml_decrypt_sample_guarded");
     if (!p_decrypt_sample) p_decrypt_sample = (decrypt_sample_fn)must_sym(lib, "drm_lib_decrypt_sample");
     p_recovery_active = (recovery_active_fn)platform_dlsym(lib, "drm_lib_is_recovery_active");
+    p_recovery_pending = (recovery_pending_fn)platform_dlsym(lib, "aml_recovery_pending_take");
     p_schedule_recovery = (schedule_recovery_fn)platform_dlsym(lib, "drm_lib_schedule_recovery");
     p_key_context_count = (key_context_count_fn)platform_dlsym(lib, "drm_lib_key_context_count");
     p_key_context_epoch = (key_context_epoch_fn)platform_dlsym(lib, "drm_lib_key_context_epoch");
