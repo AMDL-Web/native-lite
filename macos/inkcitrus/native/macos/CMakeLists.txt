@@ -7,7 +7,7 @@ add_subdirectory(../mc-elf-header elf-header)
 add_subdirectory(../mc-epoll-shim epoll)
 add_subdirectory(../android-libc-shim libc-shim)
 add_subdirectory(../android-linker android-linker)
-add_executable(core-loader core_loader.cpp native_auth.cpp native_auth.S aapcs_printf.cpp aapcs_printf.S platform_symbols.cpp file_lock_compat.cpp crash_probe.cpp android_syscall_bridge.cpp arm64_capture.cpp native_tokens.cpp native_server.cpp native_apple_api.cpp key_context.cpp arm-reference/cJSON.c)
+add_executable(core-loader core_loader.cpp native_auth.cpp native_auth.S aapcs_printf.cpp aapcs_printf.S platform_symbols.cpp file_lock_compat.cpp crash_probe.cpp android_syscall_bridge.cpp arm64_capture.cpp native_tokens.cpp native_server.cpp native_apple_api.cpp key_context.cpp guest_threads.cpp arm-reference/cJSON.c)
 target_link_libraries(core-loader PRIVATE linker libc-shim)
 add_executable(native-auth-fake-sdk-tests native_auth_fake_sdk_tests.cpp native_auth.cpp native_auth.S arm-reference/cJSON.c)
 add_executable(file-lock-tests file_lock_tests.cpp file_lock_compat.cpp)
@@ -17,3 +17,8 @@ target_link_libraries(file-lock-tests PRIVATE libc-shim)
 # proves the prefetch lane is never cached and stale generations are dropped.
 add_executable(key-lane-cache-tests
   ${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/key_lane_cache_tests.cpp)
+
+# Deterministic guest thread cap test (refusal path cannot be reached by the
+# light soak workload).
+add_executable(guest-threads-tests guest_threads_tests.cpp guest_threads.cpp)
+target_link_libraries(guest-threads-tests PRIVATE libc-shim)

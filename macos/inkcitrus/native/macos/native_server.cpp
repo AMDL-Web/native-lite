@@ -1,6 +1,9 @@
 #include "native_server.h"
 #include "native_apple_api.h"
 #include "key_context.h"
+#include "guest_threads.h"
+#include "../../../../common/guest_watchdog.hpp"
+#include "../../../../common/process_stats.hpp"
 #include "httplib.h"
 #include "arm-reference/cJSON.h"
 #include <mutex>
@@ -13,6 +16,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <chrono>
+#include <thread>
 #include <cctype>
 
 extern "C" void* __loader_dlsym(void*, const char*, const void*);
@@ -106,6 +110,28 @@ struct WebTokenBundle {
     bool valid() const { return !dev.empty() && !music.empty(); }
 };
 
+/* Periodic process record for long runs: resident memory, OS threads, the
+ * guest thread audit, and the FairPlay key cache.  Values only. */
+void startStatsLogger() {
+    const int seconds = native_lite::guest_timeout_ms("NATIVE_STATS_INTERVAL_MS", 60000) / 1000;
+    if (seconds <= 0) return;
+    std::thread([seconds] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(seconds));
+            unsigned live = 0, peak = 0, total = 0, refused = 0;
+            native_guest_thread_stats(&live, &peak, &total, &refused);
+            std::fprintf(stderr,
+                         "[stats] rss_kb=%lu threads=%u key_ctx=%d kd_epoch=%llu prefetch=%d\n",
+                         native_lite::process_rss_kb(), native_lite::process_thread_count(),
+                         native_key_contexts_count(), native_key_contexts_epoch(),
+                         native_key_contexts_prefetch_cached());
+            std::fprintf(stderr, "[threads] guest total=%u live=%u peak=%u refused=%u\n",
+                         total, live, peak, refused);
+            std::fflush(stderr);
+        }
+    }).detach();
+}
+
 std::mutex webTokenMutex;
 std::string cachedWebDevToken;
 std::chrono::steady_clock::time_point lastWebDevAttempt;
@@ -190,12 +216,18 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
         unsigned long adam = strtoul(adamId.c_str(), nullptr, 10);
         if (!adam) { res.set_content(jsonError(400, "invalid adamId"), "application/json"); return; }
         std::lock_guard<std::mutex> lock(playbackMutex);
-        char* m3u8 = play(reinterpret_cast<void*>(base + 0x22d40), adam);
-        if (!m3u8) {
-            void* object = *reinterpret_cast<void**>(base + 0x22d30);
-            void* control = *reinterpret_cast<void**>(base + 0x22d38);
-            if (object) m3u8 = download(object, control, adam);
-        }
+        char* m3u8 = nullptr;
+        const int timeout = native_lite::guest_timeout_ms("NATIVE_GUEST_M3U8_TIMEOUT_MS", 30000);
+        bool finished = native_lite::run_guest_bounded<char*>("m3u8", timeout, [&]() -> char* {
+            char* value = play(reinterpret_cast<void*>(base + 0x22d40), adam);
+            if (!value) {
+                void* object = *reinterpret_cast<void**>(base + 0x22d30);
+                void* control = *reinterpret_cast<void**>(base + 0x22d38);
+                if (object) value = download(object, control, adam);
+            }
+            return value;
+        }, &m3u8);
+        if (!finished) { res.status = 503; res.set_content(jsonError(503, "guest m3u8 timed out"), "application/json"); return; }
         if (!m3u8) { res.set_content(jsonError(404, "failed to get m3u8"), "application/json"); return; }
         cJSON* data = cJSON_CreateObject();
         cJSON_AddStringToObject(data, "adamId", adamId.c_str());
@@ -262,7 +294,19 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
             res.set_content(jsonError(400, "sample too short"), "application/json");
             return;
         }
-        if (native_key_context_decrypt(adam, uri, sample.data(), aligned) != 0) {
+        std::string adamId(adam), keyUri(uri);
+        const int timeout = native_lite::guest_timeout_ms("NATIVE_GUEST_DECRYPT_TIMEOUT_MS", 30000);
+        int decryptRc = -1;
+        bool finished = native_lite::run_guest_bounded<int>("decrypt-sample", timeout,
+            [&]() { return native_key_context_decrypt(adamId.c_str(), keyUri.c_str(), sample.data(), aligned); },
+            &decryptRc);
+        if (!finished) {
+            cJSON_Delete(root);
+            res.status = 503;
+            res.set_content(jsonError(503, "guest decrypt timed out"), "application/json");
+            return;
+        }
+        if (decryptRc != 0) {
             cJSON_Delete(root);
             res.set_content(jsonError(500, "key context creation failed"), "application/json");
             return;
@@ -280,7 +324,15 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
         if (res.status == 404) res.set_content(jsonError(404, "not found"), "application/json");
     });
 
+    if (!server.bind_to_port("127.0.0.1", port)) {
+        std::fprintf(stderr, "[ERROR] listen failed on 127.0.0.1:%d\n", port);
+        return 1;
+    }
+    startStatsLogger();
+    /* Bound reached: the port is bound, so GET /status is now what the
+     * supervisor should treat as readiness. */
+    native_lite::startup_watchdog_complete();
     std::printf("{\"event\":\"nativeServerReady\",\"port\":%d}\n", port);
     std::fflush(stdout);
-    return server.listen("127.0.0.1", port) ? 0 : 1;
+    return server.listen_after_bind() ? 0 : 1;
 }

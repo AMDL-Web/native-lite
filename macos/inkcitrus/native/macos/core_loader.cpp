@@ -22,6 +22,8 @@
 #include "arm64_capture.h"
 #include "key_context.h"
 #include "native_server.h"
+#include "guest_threads.h"
+#include "../../../../common/guest_watchdog.hpp"
 #include <libc_shim.h>
 #include "z_symbols.inc"
 #include "../android-libc-shim/src/file_misc.h"
@@ -67,6 +69,9 @@ int main(int argc,char**argv){if(argc<2)return 2;linker::init();std::unordered_m
  libc["__libc_init"]=(void*)entry_not_supported;libc["_resolv_set_nameservers_for_net"]=(void*)use_host_dns;libc["scanf"]=(void*)guest_scanf;libc["fscanf"]=(void*)guest_fscanf;libc["vfscanf"]=(void*)guest_vfscanf;
  libc["swprintf"]=(void*)guest_swprintf;libc["sscanf"]=(void*)guest_sscanf;libc["vsscanf"]=(void*)guest_vsscanf;libc["fprintf"]=(void*)guest_fprintf;libc["vfprintf"]=(void*)guest_vfprintf;libc["asprintf"]=(void*)guest_asprintf;libc["vasprintf"]=(void*)guest_vasprintf;libc["dprintf"]=(void*)guest_dprintf;libc["__vsprintf_chk"]=(void*)guest___vsprintf_chk;
  add_platform_symbols(libc);
+ /* Bound and count guest threads; the shim's own pthread_create is still the
+  * implementation, this only interposes it (see guest_threads.cpp). */
+ libc["pthread_create"]=(void*)native_guest_pthread_create;
  libc["open"]=(void*)shim::open_3; libc["flock"]=(void*)::flock;
  if(argc>2 && std::string(argv[2])=="--libc-symbols"){for(auto& s:libc)puts(s.first.c_str());return 0;}
  linker::load_library("libc.so",libc);
@@ -106,7 +111,11 @@ int main(int argc,char**argv){if(argc<2)return 2;linker::init();std::unordered_m
  char name[]="mygo-core-probe";char help[]="--help";
  if(std::string(argv[3])=="--wrapper-help"){char* args[]={name,help,nullptr};return entry(2,args);}
  if(argc<5)return 2;
- install_crash_probe(argv[4],argv[1]);char baseFlag[]="--base-dir";char fileFlag[]="--code-from-file";char* args[]={name,baseFlag,argv[4],fileFlag,nullptr};
+ install_crash_probe(argv[4],argv[1]);
+ /* A per-account server that never becomes ready is a supervisor problem, not
+  * a healthy process: arm one deadline for the whole startup path. */
+ if(std::string(argv[3])=="--serve") native_lite::startup_watchdog_arm(native_lite::guest_timeout_ms("NATIVE_STARTUP_TIMEOUT_MS",120000));
+ char baseFlag[]="--base-dir";char fileFlag[]="--code-from-file";char* args[]={name,baseFlag,argv[4],fileFlag,nullptr};
  if(std::string(argv[3])=="--context-init" || std::string(argv[3])=="--authenticate" || std::string(argv[3])=="--resume-session" || std::string(argv[3])=="--license-probe" || std::string(argv[3])=="--decrypt-fd" || std::string(argv[3])=="--capture-template" || std::string(argv[3])=="--serve"){
  void* mp=__loader_dlopen("libmediaplatform.so",RTLD_NOW,nullptr);int storage=mp?storage_check(mp,argv[4]):-1;
  std::printf("{\"event\":\"storageProbe\",\"nativeStorageReady\":%s,\"sqliteCode\":%d}\n",storage==0?"true":"false",storage);std::fflush(stdout);
