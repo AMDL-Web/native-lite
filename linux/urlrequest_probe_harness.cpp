@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "third_party/adam-drm/native/drm_lib.h"
+#include "absolute_path.h"
 
 struct shared_ptr { void *obj; void *ctrl_blk; };
 union std_string {
@@ -181,7 +182,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s RUNTIME_DIR SESSION_DIR METHOD URL [body|-]\n", argv[0]);
         return 2;
     }
-    std::string runtime = argv[1], session = argv[2];
+    std::string runtime = absolute_dir(argv[1]), session = absolute_dir(argv[2]);
     const char *method = argv[3], *url = argv[4];
     const char *body = argc == 6 ? argv[5] : nullptr;
     if (body && strcmp(body, "-") == 0) body = "";

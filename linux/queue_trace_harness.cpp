@@ -33,6 +33,7 @@
 #include <sys/syscall.h>
 
 #include "third_party/adam-drm/native/drm_lib.h"
+#include "absolute_path.h"
 
 typedef void *(*aml_dlopen_fn)(const char *, int);
 typedef void *(*aml_dlsym_fn)(void *, const char *);
@@ -267,7 +268,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s RUNTIME_DIR SESSION_DIR\n", argv[0]);
         return 2;
     }
-    std::string runtime = argv[1], session = argv[2];
+    std::string runtime = absolute_dir(argv[1]), session = absolute_dir(argv[2]);
     std::string lib64 = runtime + "/rootfs/system/lib64";
     std::string linker = runtime + "/hybris-linker";
     std::string core = runtime + "/libhybris-core.so";

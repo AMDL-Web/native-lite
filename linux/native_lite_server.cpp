@@ -28,6 +28,7 @@
 #include "third_party/adam-drm/native/drm_lib.h"
 #include "native_apple_api.h"
 #include "logger.h"
+#include "absolute_path.h"
 
 #ifndef CPPHTTPLIB_THREAD_POOL_COUNT
 #define CPPHTTPLIB_THREAD_POOL_COUNT 8
@@ -124,22 +125,6 @@ static bool guest_call_bounded(const char *what, Fn fn, int timeout_ms = -1)
 }
 
 #include "storefront_ids.inc"
-
-/* The guest builds every data path as "<base_dir>/mpl_db/...", and a relative
- * base_dir becomes "/relative-path" inside the Android runtime, which cannot be
- * created — RequestContext::init() then throws, the account store and the URL bag
- * cache never come up, and the playback lease blocks forever in a bag fetch whose
- * worker is consumed by the Anisette provisioning retry it just triggered
- * (native-lite Linux phase 5).  Resolve both caller-supplied directories against
- * the working directory before they reach the guest, and fail loudly when the
- * session directory is not writable. */
-static std::string absolute_dir(const std::string &path) {
-    if (path.empty()) return path;
-    if (path[0] == '/') return path;
-    char cwd[PATH_MAX];
-    if (!getcwd(cwd, sizeof(cwd))) return path;
-    return std::string(cwd) + "/" + path;
-}
 
 static std::string read_trimmed(const std::string &path) {
     std::ifstream f(path);

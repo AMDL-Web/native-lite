@@ -11,6 +11,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "absolute_path.h"
 
 typedef int (*backend_init_fn)(const char *, const char *, const char *);
 typedef int (*fairplay_init_fn)(const char *, const char *, const char *,
@@ -36,7 +37,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s RUNTIME_DIR SESSION_DIR ADAM_ID OUT_URL_FILE\n", argv[0]);
         return 2;
     }
-    std::string runtime = argv[1], session = argv[2], outpath = argv[4];
+    std::string runtime = absolute_dir(argv[1]), session = absolute_dir(argv[2]), outpath = argv[4];
     unsigned long adam = strtoul(argv[3], nullptr, 10);
     std::string lib64 = runtime + "/rootfs/system/lib64";
     std::string linker = runtime + "/hybris-linker";

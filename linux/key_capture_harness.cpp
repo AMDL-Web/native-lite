@@ -13,6 +13,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "absolute_path.h"
 #include <vector>
 
 #include "third_party/adam-drm/native/drm_lib.h"
@@ -68,7 +69,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s RUNTIME_DIR SESSION_DIR ADAM_ID KEY_URI OUT_JSON\n", argv[0]);
         return 2;
     }
-    std::string runtime = argv[1], session = argv[2], adam = argv[3], uri = argv[4], outpath = argv[5];
+    std::string runtime = absolute_dir(argv[1]), session = absolute_dir(argv[2]), adam = argv[3], uri = argv[4], outpath = argv[5];
     std::string lib64 = runtime + "/rootfs/system/lib64";
     std::string linker = runtime + "/hybris-linker";
     std::string core = runtime + "/libhybris-core.so";
