@@ -125,7 +125,7 @@ func runSoak(client *http.Client, base, work string, songs []string, seconds, sl
 				// rotation released) while the endpoint keeps decrypting
 				// correctly with the rebuilt context — measured with
 				// -rotationcheck.  Re-capture once before calling it a defect.
-				if fresh, ok := recheckWithFreshTemplate(client, base, lane, i, got); ok {
+				if fresh, ok := resettleAfterRotation(client, base, lane, i); ok {
 					stats.rotationRaces++
 					fmt.Printf("{\"soak\":\"rotation-race\",\"round\":%d,\"lane\":%q,\"sample\":%d,\"nativeSha\":%q,\"staleSha\":%q,\"freshSha\":%q}\n",
 						round, lane.lane.Name, i, gt.Hash(got), gt.Hash(lane.want[i]), gt.Hash(fresh))
@@ -222,18 +222,28 @@ func prepareSoakLanes(client *http.Client, base, work string, songs []string, ba
 	return out, nil
 }
 
-// recheckWithFreshTemplate re-fetches /key for a lane after a mismatch and
-// reports whether the freshly captured template reproduces the plaintext the
-// endpoint returned.  Returns the new expected bytes so the caller can cache
-// them for later rounds in the same licence epoch.
-func recheckWithFreshTemplate(client *http.Client, base string, lane *soakEntry, idx int, got []byte) ([]byte, bool) {
-	tmpl, _, _, err := fetchTemplate(client, base, lane.lane, "")
-	if err != nil {
-		return nil, false
+// resettleAfterRotation handles a mismatch that may be a rotation landing inside
+// the round: wait for the refresh to finish (the server answers 503 for guest
+// work while it runs), decrypt the sample again, capture a template again, and
+// report whether *those* two agree.  Only a mismatch that survives settling is a
+// plaintext defect.  Returns the fresh expectation so the caller can cache it.
+func resettleAfterRotation(client *http.Client, base string, lane *soakEntry, idx int) ([]byte, bool) {
+	for attempt := 0; attempt < 3; attempt++ {
+		time.Sleep(2 * time.Second)
+		got, err := gt.DecryptSample(client, base, lane.lane.Adam, lane.lane.KeyURI, lane.samples[idx])
+		if err != nil {
+			continue
+		}
+		tmpl, _, _, err := fetchTemplate(client, base, lane.lane, "")
+		if err != nil {
+			continue
+		}
+		want := tmpl.decrypt(lane.samples[idx])[:len(lane.samples[idx])&^15]
+		if bytes.Equal(got, want) {
+			return want, true
+		}
 	}
-	want := tmpl.decrypt(lane.samples[idx])
-	aligned := want[:len(want)&^15]
-	return aligned, bytes.Equal(got, aligned)
+	return nil, false
 }
 
 func laneNames(lanes []soakEntry) string {
