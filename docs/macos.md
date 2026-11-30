@@ -833,3 +833,22 @@ A macOS template is therefore `ctx` (0x8000) + the frame image (0x20000) + the
 register file at the capture site, decrypted by plain Go: no VM, no Rosetta and
 no per-sample RPC. Wiring it into `/key`, `amcore-go/fairplay` and the
 ground-truth harness is the next step.
+
+### Serving `/key` from the native backend (2026-12-01)
+
+`GET /key?adamId=<id>&uri=<skd uri>` now returns the arm64 template described
+above: it acquires a fresh license, installs the capture hook, runs four blocks of
+random bytes through the white box, and serves the state that was captured at the
+first block — the table (`ctx`), the frame image (`frame`), the registers (`x`) and
+the base addresses they were measured against. `/status` reports
+`capabilities.key: true` alongside `decryptSample`, and `/decrypt-sample` stays as
+the fallback.
+
+A zero-filled or single-block sample is a trap: the runtime takes a different path
+for it (a 6540-instruction body with SIMD moves that the lifter does not cover, and
+a plaintext that repeats across licenses), so the capture uses four blocks of random
+bytes and the template is verified against the plaintext the same context produced.
+Set `NATIVE_KEY_VERIFY=1` to have `/key` include that sample/plaintext pair;
+amcore-go's `fairplay` decrypts it byte-exactly (0 mismatches over repeated runs).
+
+The capture needs the runtime directory; the server reads `NATIVE_RUNTIME_DIR`.

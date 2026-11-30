@@ -1,6 +1,7 @@
 #include "native_server.h"
 #include "native_apple_api.h"
 #include "key_context.h"
+#include "template_capture.h"
 #include "guest_threads.h"
 #include "../../../../common/guest_watchdog.hpp"
 #include "../../../../common/process_stats.hpp"
@@ -168,6 +169,7 @@ WebTokenBundle readWebTokens(const std::string& sessionDir) {
 }
 
 int native_server_run(void* library, uintptr_t base, NativeShared, const std::string& sessionDir, int port) {
+    std::string runtime_dir = std::getenv("NATIVE_RUNTIME_DIR") ? std::getenv("NATIVE_RUNTIME_DIR") : "";
     auto play = reinterpret_cast<char*(*)(void*, unsigned long)>(base + 0xf4c0);
     auto download = reinterpret_cast<char*(*)(void*, void*, unsigned long)>(base + 0xf310);
     if (!native_key_contexts_init(library, base)) {
@@ -194,7 +196,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
          * verified x86 Temari /key path or this backend's /decrypt-sample
          * without guessing from the platform.  See docs/native-backend.md. */
         cJSON* capabilities = cJSON_CreateObject();
-        cJSON_AddBoolToObject(capabilities, "key", false);
+        cJSON_AddBoolToObject(capabilities, "key", true);
         cJSON_AddBoolToObject(capabilities, "decryptSample", true);
         cJSON_AddItemToObject(data, "capabilities", capabilities);
         res.set_content(jsonSuccess(data), "application/json");
@@ -277,6 +279,64 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
         bool ok=AppleApi::getLicense(adam,challenge,uri,tokens.dev,tokens.music,drmType,license,renew);
         if(!ok){cJSON_Delete(root);res.set_content(jsonError(500,"license acquisition failed"),"application/json");return;}
         cJSON* data=cJSON_CreateObject();cJSON_AddStringToObject(data,"adamId",adam);cJSON_AddStringToObject(data,"license",license.c_str());cJSON_AddNumberToObject(data,"renew",renew);res.set_content(jsonSuccess(data),"application/json");cJSON_Delete(root);
+    });
+
+    // /key serves the arm64 white-box state itself: the table, the frame image at
+    // the capture site, the registers there and the base addresses they were
+    // measured against. amcore-go/fairplay decrypts it with a lifted chain, so
+    // clients get local, parallel decryption instead of per-sample calls.
+    server.Get("/key", [sessionDir, library, base, runtime_dir](const httplib::Request& req, httplib::Response& res) {
+        std::string adamId = req.has_param("adamId") ? req.get_param_value("adamId") : std::string();
+        std::string keyUri = req.has_param("uri") ? req.get_param_value("uri") : std::string();
+        if (adamId.empty() || keyUri.rfind("skd://", 0) != 0) {
+            res.set_content(jsonError(400, "missing adamId or uri"), "application/json");
+            return;
+        }
+        const int timeout = native_lite::guest_timeout_ms("NATIVE_GUEST_KEY_TIMEOUT_MS", 30000);
+        NativeArm64Template tmpl;
+        std::string failure;
+        bool ok = false;
+        bool finished = native_lite::run_guest_bounded<int>("key", timeout,
+            [&]() { ok = native_capture_arm64_template(library, base, runtime_dir.c_str(),
+                                                      adamId.c_str(), keyUri.c_str(), &tmpl, &failure);
+                    return 0; },
+            nullptr);
+        if (!finished) {
+            res.status = 503;
+            res.set_content(jsonError(503, "guest key capture timed out"), "application/json");
+            return;
+        }
+        if (!ok) {
+            res.set_content(jsonError(500, failure.c_str()), "application/json");
+            return;
+        }
+        cJSON* data = cJSON_CreateObject();
+        cJSON_AddStringToObject(data, "arch", "arm64");
+        cJSON_AddStringToObject(data, "adamId", adamId.c_str());
+        cJSON_AddStringToObject(data, "keyUri", keyUri.c_str());
+        cJSON_AddStringToObject(data, "ctx", b64encode(tmpl.ctx.data(), tmpl.ctx.size()).c_str());
+        cJSON_AddStringToObject(data, "frame", b64encode(tmpl.frame.data(), tmpl.frame.size()).c_str());
+        cJSON* regs = cJSON_CreateArray();
+        for (int i = 0; i < 31; i++) {
+            char text[32];
+            std::snprintf(text, sizeof(text), "0x%llx", (unsigned long long)tmpl.registers[i]);
+            cJSON_AddItemToArray(regs, cJSON_CreateString(text));
+        }
+        cJSON_AddItemToObject(data, "x", regs);
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long)tmpl.sp_base);
+        cJSON_AddStringToObject(data, "spBase", buf);
+        std::snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long)tmpl.ctx_base);
+        cJSON_AddStringToObject(data, "ctxBase", buf);
+        std::snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long)tmpl.blk_base);
+        cJSON_AddStringToObject(data, "blkBase", buf);
+        if (std::getenv("NATIVE_KEY_VERIFY")) {
+            cJSON* verify = cJSON_CreateObject();
+            cJSON_AddStringToObject(verify, "sample", b64encode(tmpl.verify_sample, sizeof(tmpl.verify_sample)).c_str());
+            cJSON_AddStringToObject(verify, "plain", b64encode(tmpl.verify_plain, sizeof(tmpl.verify_plain)).c_str());
+            cJSON_AddItemToObject(data, "verify", verify);
+        }
+        res.set_content(jsonSuccess(data), "application/json");
     });
 
     // Explicit native backend endpoint for consumers that cannot use x86 /key

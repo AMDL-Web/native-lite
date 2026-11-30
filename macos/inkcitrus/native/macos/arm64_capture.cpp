@@ -107,6 +107,24 @@ bool arm64_capture_handle(ucontext_t* context) {
     return true;
 }
 
+bool arm64_capture_snapshot_read(arm64_capture_snapshot* out) {
+    if (!out || hitCount.load(std::memory_order_acquire) == 0) return false;
+    Hit& hit = hits[0];
+    for (int i = 0; i < 31; i++) out->registers[i] = hit.x[i];
+    out->sp = hit.sp;
+    out->ctx = hit.ctx;
+    out->ctx_bytes = hit.ctxBytes;
+    out->frame = hit.stack;
+    out->frame_bytes = hit.stackBytes;
+    return true;
+}
+
+void arm64_capture_uninstall() {
+    if (captureAddress) writeInstruction(captureAddress, originalInstruction);
+    captureAddress = 0;
+    state.store(0, std::memory_order_release);
+}
+
 bool arm64_capture_done() { return hitCount.load(std::memory_order_acquire) != 0; }
 
 size_t arm64_capture_write(const char* path) {
