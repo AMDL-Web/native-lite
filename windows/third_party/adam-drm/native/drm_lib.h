@@ -93,6 +93,16 @@ void *drm_lib_open_kd_ctx(const char *adam_id, const char *uri);
  * Returns 0 on success. */
 int drm_lib_decrypt(void *kd_ctx, uint8_t *sample, uint32_t size);
 
+/* Atomic cache-open + decrypt operation used by the HTTP backend.  Keeping
+ * both halves under one FairPlay mutex prevents a lease recovery/cache reset
+ * from invalidating the context between open and use. */
+int drm_lib_decrypt_sample(const char *adam_id, const char *uri,
+                           uint8_t *sample, uint32_t size);
+
+/* Introspection for diagnostics and tests; values are counts only. */
+int drm_lib_key_context_count(void);
+unsigned drm_lib_key_context_epoch(void);
+
 /* Key-template capture for wrapper-lite /key parity.  content_key is malloc'd
  * and owned by the caller when non-NULL.  has_template is set only when the
  * Dobby R1 instrumentation captured ctx/state/registers successfully. */

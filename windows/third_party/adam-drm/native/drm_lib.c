@@ -622,11 +622,158 @@ int drm_lib_get_mv(unsigned long adam_id, char **out_url, char **out_dk,
     return 0;
 }
 
+/* ── bounded FairPlay key-context LRU ──────────────────────────────────────*/
+
+extern pthread_mutex_t g_fp_call_mutex;
+extern volatile unsigned g_decrypt_epoch;
+extern void *native_open_kd_context_owned(const char *adam, const char *uri,
+                                          struct shared_ptr *owner,
+                                          struct shared_ptr *key);
+extern void native_release_context_owner(struct shared_ptr *owner);
+extern void native_reset_decrypt_contexts(void);
+extern void native_release_persistent_key(struct shared_ptr *key);
+extern int is_recovery_active(void);
+
+typedef struct kd_lru_entry {
+    char adam[64];
+    char uri[384];
+    void *kd;
+    /* The context and the persistent key it was derived from are both owned by
+     * the entry.  SVFootHillPContext reads the CKC through the key, so dropping
+     * the key while the context is cached makes the decryptor produce garbage. */
+    struct shared_ptr owner;
+    struct shared_ptr key;
+    struct kd_lru_entry *next;
+} kd_lru_entry;
+
+static kd_lru_entry *g_kd_lru_head;
+static int g_kd_lru_count;
+/* g_decrypt_epoch value the cache contents belong to.  The lease-recovery
+ * worker bumps the epoch and calls resetAllContexts() without knowing about
+ * this cache, which invalidates every cached kd pointer; comparing epochs is
+ * how the next request notices and drops them instead of decrypting through a
+ * context the controller already released. */
+static unsigned g_kd_lru_epoch;
+
+static int kd_lru_limit(void)
+{
+    const char *raw = getenv("NATIVE_KD_LRU");
+    if (!raw || !*raw) return 16;
+    char *end = NULL;
+    long v = strtol(raw, &end, 10);
+    if (end == raw || v <= 0 || v > 128) return 16;
+    return (int)v;
+}
+
+/* Caller must hold g_fp_call_mutex. */
+static void kd_lru_drop_entries_locked(void)
+{
+    kd_lru_entry *e = g_kd_lru_head;
+    while (e) {
+        kd_lru_entry *next = e->next;
+        native_release_context_owner(&e->owner);
+        native_release_persistent_key(&e->key);
+        free(e);
+        e = next;
+    }
+    g_kd_lru_head = NULL;
+    g_kd_lru_count = 0;
+}
+
+/* Caller must hold g_fp_call_mutex.  resetAllContexts() invalidates every kd
+ * pointer (including the prefetch context), so eviction/reset is whole-cache
+ * rather than a single-entry operation. */
+static void kd_lru_reset_locked(void)
+{
+    /* Order matters: drop the context owners, empty the controller map (only
+     * resetAllContexts() drops that second reference), then release the keys
+     * the contexts were reading. */
+    for (kd_lru_entry *e = g_kd_lru_head; e; e = e->next)
+        native_release_context_owner(&e->owner);
+    native_reset_decrypt_contexts();
+    for (kd_lru_entry *e = g_kd_lru_head; e; e = e->next)
+        native_release_persistent_key(&e->key);
+    kd_lru_entry *e = g_kd_lru_head;
+    while (e) {
+        kd_lru_entry *next = e->next;
+        free(e);
+        e = next;
+    }
+    g_kd_lru_head = NULL;
+    g_kd_lru_count = 0;
+    g_kd_lru_epoch = __atomic_add_fetch(&g_decrypt_epoch, 1, __ATOMIC_SEQ_CST);
+}
+
+/* Caller must hold g_fp_call_mutex.  Someone else (the recovery worker) reset
+ * the FairPlay contexts: our cached kd pointers are stale, but the controller
+ * map is already empty, so drop our entries without resetting again. */
+static void kd_lru_sync_epoch_locked(void)
+{
+    unsigned epoch = __atomic_load_n(&g_decrypt_epoch, __ATOMIC_SEQ_CST);
+    if (epoch == g_kd_lru_epoch) return;
+    kd_lru_drop_entries_locked();
+    g_kd_lru_epoch = epoch;
+}
+
+/* Caller must hold g_fp_call_mutex.  Returns the first-level kd pointer; the
+ * decrypt call itself follows wrapper-lite and dereferences it once more. */
+static void *kd_lru_open_locked(const char *adam_id, const char *uri)
+{
+    if (!adam_id || !uri || strlen(adam_id) >= sizeof(((kd_lru_entry*)0)->adam) ||
+        strlen(uri) >= sizeof(((kd_lru_entry*)0)->uri))
+        return NULL;
+
+    kd_lru_sync_epoch_locked();
+
+    /* During lease recovery the recovery worker is rebuilding the prefetch
+     * context; a fresh license acquisition would fight it.  Fail fast, which is
+     * what the /key and sample paths already do at the HTTP layer. */
+    if (is_recovery_active()) {
+        fprintf(stderr, "[drm_lib] key context refused: lease recovery in progress\n");
+        return NULL;
+    }
+
+    kd_lru_entry *prev = NULL;
+    for (kd_lru_entry *e = g_kd_lru_head; e; e = e->next) {
+        if (!strcmp(e->adam, adam_id) && !strcmp(e->uri, uri)) {
+            if (prev) {
+                prev->next = e->next;
+                e->next = g_kd_lru_head;
+                g_kd_lru_head = e;
+            }
+            return e->kd;
+        }
+        prev = e;
+    }
+
+    if (g_kd_lru_count >= kd_lru_limit())
+        kd_lru_reset_locked();
+
+    kd_lru_entry *e = calloc(1, sizeof(*e));
+    if (!e) return NULL;
+    snprintf(e->adam, sizeof(e->adam), "%s", adam_id);
+    snprintf(e->uri, sizeof(e->uri), "%s", uri);
+    e->kd = native_open_kd_context_owned(adam_id, uri, &e->owner, &e->key);
+    if (!e->kd) {
+        native_release_context_owner(&e->owner);
+        native_release_persistent_key(&e->key);
+        free(e);
+        return NULL;
+    }
+    e->next = g_kd_lru_head;
+    g_kd_lru_head = e;
+    g_kd_lru_count++;
+    return e->kd;
+}
+
 /* ── drm_lib_open_kd_ctx ────────────────────────────────────────────────────*/
 
 void *drm_lib_open_kd_ctx(const char *adam_id, const char *uri)
 {
-    return getKdContext(adam_id, uri);
+    pthread_mutex_lock(&g_fp_call_mutex);
+    void *kd = kd_lru_open_locked(adam_id, uri);
+    pthread_mutex_unlock(&g_fp_call_mutex);
+    return kd;
 }
 
 /* ── drm_lib_decrypt ────────────────────────────────────────────────────────*/
@@ -635,15 +782,48 @@ int drm_lib_decrypt(void *kd_ctx, uint8_t *sample, uint32_t size)
 {
     if (!kd_ctx || !sample)
         return -1;
-    /* getKdContext() returns the key-context slot, not the context itself:
-     * handle() in main.c (the proven TCP path) calls the decryptor with
-     * *kdContext. Passing kd_ctx directly decrypts with the wrong context and
-     * yields garbage samples. */
+    pthread_mutex_lock(&g_fp_call_mutex);
+    /* wrapper-lite's proven path dereferences the first-level kd pointer once
+     * before calling NfcRKVnxuKZy04KWbdFu71Ou. */
     void *ctx = *(void **)kd_ctx;
-    if (!ctx)
+    if (!ctx) {
+        pthread_mutex_unlock(&g_fp_call_mutex);
         return -1;
+    }
     NfcRKVnxuKZy04KWbdFu71Ou(ctx, (uint32_t)5, sample, sample, (size_t)size);
+    pthread_mutex_unlock(&g_fp_call_mutex);
     return 0;
+}
+
+int drm_lib_decrypt_sample(const char *adam_id, const char *uri,
+                           uint8_t *sample, uint32_t size)
+{
+    if (!adam_id || !uri || !sample || !size) return -1;
+    pthread_mutex_lock(&g_fp_call_mutex);
+    void *kd = kd_lru_open_locked(adam_id, uri);
+    int rc = -1;
+    if (kd) {
+        void *ctx = *(void **)kd;
+        if (ctx) {
+            NfcRKVnxuKZy04KWbdFu71Ou(ctx, (uint32_t)5, sample, sample, (size_t)size);
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_fp_call_mutex);
+    return rc;
+}
+
+int drm_lib_key_context_count(void)
+{
+    pthread_mutex_lock(&g_fp_call_mutex);
+    int count = g_kd_lru_count;
+    pthread_mutex_unlock(&g_fp_call_mutex);
+    return count;
+}
+
+unsigned drm_lib_key_context_epoch(void)
+{
+    return __atomic_load_n(&g_decrypt_epoch, __ATOMIC_SEQ_CST);
 }
 
 /* ── drm_lib_get_key_capture ────────────────────────────────────────────────*/

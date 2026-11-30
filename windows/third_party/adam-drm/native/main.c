@@ -818,6 +818,12 @@ static void *getKdContext_with_owner(const char *const adam,
         &SVFootHillPContext, FHinstance, persistK->obj);
 
     release_persistent_key(&fetchedKey);
+    /* The persistent key stays owned by the caller: SVFootHillPContext reads
+     * the CKC through it, so a cached decrypt context has to keep both alive.
+     * wrapper-lite holds the key for the duration of a capture the same way,
+     * and the macOS key-context cache stores key + owner per cache entry.
+     * Keys supplied through `known` belong to the caller and are never
+     * consumed here. */
     if (SVFootHillPContext.obj == NULL)
         return NULL;
 
@@ -1667,6 +1673,37 @@ int native_capture_content_template(const char *adam, const char *uri,
                                     uint64_t *r9, uint64_t *rbp, int with_refresh) {
     return capture_content_template(adam, uri, ctx_out, state_out,
                                     rcx, rax, rdx, r9, rbp, NULL, with_refresh);
+}
+
+/* Owned-context bridge used by the library-mode bounded LRU.  The caller must
+ * serialize this with g_fp_call_mutex.  On success *owner retains the returned
+ * PContext reference unless the prefetch path moved that ownership into the
+ * static prefetch owner; fetched keys for ordinary lanes are released inside
+ * getKdContext_with_owner(); *key receives the persistent key that must stay
+ * alive while the context is used. */
+void *native_open_kd_context_owned(const char *adam, const char *uri,
+                                   struct shared_ptr *owner,
+                                   struct shared_ptr *key) {
+    struct shared_ptr fetched = {.obj = NULL, .ctrl_blk = NULL};
+    void *kd = getKdContext_with_owner(adam, uri, owner, NULL, &fetched);
+    /* The caller keeps the persistent key alive next to the context.  For the
+     * prefetch lane getKdContext_with_owner() already moved both references
+     * into the static prefetch owner and cleared `fetched`. */
+    if (key) {
+        *key = fetched;
+    } else {
+        release_persistent_key(&fetched);
+    }
+    return kd;
+}
+
+void native_release_context_owner(struct shared_ptr *owner) {
+    release_context_owner(owner);
+}
+
+void native_reset_decrypt_contexts(void) {
+    struct shared_ptr none = {.obj = NULL, .ctrl_blk = NULL};
+    release_decrypt_ctxs(&none);
 }
 
 

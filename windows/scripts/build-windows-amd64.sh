@@ -154,6 +154,10 @@ g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" \
   "$SRC_ROOT/key_capture_harness.cpp" \
   -lws2_32 -lwinpthread "${STACK_FLAGS[@]}" \
   -o "$RUNTIME_ROOT/key-capture-harness.exe"
+g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" \
+  "$SRC_ROOT/decrypt_sample_harness.cpp" \
+  -lws2_32 -lwinpthread "${STACK_FLAGS[@]}" \
+  -o "$RUNTIME_ROOT/decrypt-sample-harness.exe"
 g++ -O2 -std=c++17 -static -pthread \
   "$SRC_ROOT/m3u8_url_harness.cpp" \
   -lws2_32 -lwinpthread "${STACK_FLAGS[@]}" \

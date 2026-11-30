@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
@@ -20,6 +22,9 @@
 #ifdef _WIN32
 #include <io.h>
 #include <windows.h>
+#include <psapi.h>
+#include <tlhelp32.h>
+#include <process.h>
 #else
 #include <unistd.h>
 #endif
@@ -42,6 +47,9 @@ typedef char *(*get_account_fn)(void);
 typedef int (*key_capture_fn)(const char *, const char *, drm_key_capture_t *);
 typedef void (*key_capture_free_fn)(drm_key_capture_t *);
 typedef const char *(*last_error_fn)(void);
+typedef int (*decrypt_sample_fn)(const char *, const char *, uint8_t *, uint32_t);
+typedef int (*key_context_count_fn)(void);
+typedef unsigned (*key_context_epoch_fn)(void);
 
 
 #ifdef _WIN32
@@ -66,6 +74,9 @@ static get_account_fn p_get_account;
 static key_capture_fn p_key_capture;
 static key_capture_free_fn p_key_capture_free;
 static last_error_fn p_last_error;
+static decrypt_sample_fn p_decrypt_sample;
+static key_context_count_fn p_key_context_count;
+static key_context_epoch_fn p_key_context_epoch;
 
 static std::string g_runtime_dir;
 static std::string g_session_dir;
@@ -129,6 +140,144 @@ static std::string b64_encode(const uint8_t *data, size_t len) {
         out += (i + 2 < len) ? tbl[n & 63] : '=';
     }
     return out;
+}
+
+static int b64_value(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static bool b64_decode(const std::string &in, std::vector<uint8_t> &out) {
+    out.clear();
+    int val = 0, bits = -8;
+    for (char c : in) {
+        if (c == '=' || c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
+        int v = b64_value(c);
+        if (v < 0) return false;
+        val = (val << 6) | v;
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back((uint8_t)((val >> bits) & 0xff));
+            bits -= 8;
+        }
+    }
+    return true;
+}
+
+/* Guest calls are synchronous and have no safe cancellation primitive.  Run
+ * each network/lease-sensitive operation on a detached worker, bound the HTTP
+ * wait, and recycle the per-account process shortly after a timeout.  The
+ * supervisor contract owns the actual restart; exiting is the only safe way
+ * to abandon a thread that may still hold Apple's non-reentrant runtime state. */
+static std::atomic<bool> g_recycle_scheduled{false};
+
+static void schedule_process_recycle(const std::string &operation) {
+    if (g_recycle_scheduled.exchange(true)) return;
+    std::thread([operation] {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        fprintf(stderr, "[ERROR] guest call timeout in %s; exiting for supervisor restart\n", operation.c_str());
+        fflush(stderr);
+#ifdef _WIN32
+        _exit(124);
+#else
+        _Exit(124);
+#endif
+    }).detach();
+}
+
+template <typename T, typename F>
+static bool run_guest_bounded(const std::string &operation, int timeout_ms, F fn, T *out) {
+    struct State {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done = false;
+        std::optional<T> value;
+    };
+    auto state = std::make_shared<State>();
+    std::thread([state, fn]() mutable {
+        T value = fn();
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->value = std::move(value);
+            state->done = true;
+        }
+        state->cv.notify_one();
+    }).detach();
+
+    std::unique_lock<std::mutex> lock(state->mutex);
+    if (state->cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                           [&] { return state->done; })) {
+        if (out) *out = std::move(*state->value);
+        return true;
+    }
+    fprintf(stderr, "[ERROR] guest call timed out: %s (%d ms)\n", operation.c_str(), timeout_ms);
+    schedule_process_recycle(operation);
+    return false;
+}
+
+static int guest_timeout_ms(const char *name, int fallback) {
+    const char *raw = getenv(name);
+    if (!raw || !*raw) return fallback;
+    char *end = nullptr;
+    long v = strtol(raw, &end, 10);
+    if (end == raw || v < 1000 || v > 300000) return fallback;
+    return (int)v;
+}
+
+/* ── process watchdog log ────────────────────────────────────────────────────
+ * A long soak needs a bounded, periodic record of the things that can creep:
+ * resident memory, OS thread count, handle count, and the FairPlay kd cache.
+ * Values only; nothing account-specific is printed. */
+#ifdef _WIN32
+static unsigned process_thread_count() {
+    unsigned count = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    THREADENTRY32 entry;
+    entry.dwSize = sizeof(entry);
+    const DWORD pid = GetCurrentProcessId();
+    if (Thread32First(snap, &entry)) {
+        do {
+            if (entry.th32OwnerProcessID == pid) count++;
+        } while (Thread32Next(snap, &entry));
+    }
+    CloseHandle(snap);
+    return count;
+}
+
+static unsigned long process_rss_kb() {
+    PROCESS_MEMORY_COUNTERS counters;
+    memset(&counters, 0, sizeof(counters));
+    counters.cb = sizeof(counters);
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters))) return 0;
+    return (unsigned long)(counters.WorkingSetSize / 1024);
+}
+#else
+static unsigned process_thread_count() { return 0; }
+static unsigned long process_rss_kb() { return 0; }
+#endif
+
+static void start_stats_logger() {
+    int seconds = guest_timeout_ms("NATIVE_STATS_INTERVAL_MS", 60000) / 1000;
+    if (seconds <= 0) return;
+    std::thread([seconds] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(seconds));
+            unsigned handles = 0;
+#ifdef _WIN32
+            GetProcessHandleCount(GetCurrentProcess(), (LPDWORD)&handles);
+#endif
+            int ctx = p_key_context_count ? p_key_context_count() : -1;
+            unsigned epoch = p_key_context_epoch ? p_key_context_epoch() : 0;
+            fprintf(stderr, "[stats] rss_kb=%lu threads=%u handles=%u key_ctx=%d kd_epoch=%u\n",
+                    process_rss_kb(), process_thread_count(), handles, ctx, epoch);
+            fflush(stderr);
+        }
+    }).detach();
 }
 
 static std::string normalize_storefront_id(const std::string &raw) {
@@ -212,7 +361,13 @@ static void handle_m3u8(const httplib::Request &req, httplib::Response &res) {
     char *end = nullptr;
     unsigned long adam = strtoul(adamId.c_str(), &end, 10);
     if (!end || *end) { res.set_content(json_error(400, "invalid adamId"), "application/json"); return; }
-    char *m3u8 = p_get_m3u8(adam);
+    char *m3u8 = nullptr;
+    int timeout = guest_timeout_ms("NATIVE_GUEST_M3U8_TIMEOUT_MS", 30000);
+    if (!run_guest_bounded<char *>("m3u8", timeout, [adam] { return p_get_m3u8(adam); }, &m3u8)) {
+        res.status = 503;
+        res.set_content(json_error(503, "guest m3u8 timed out"), "application/json");
+        return;
+    }
     if (!m3u8 || !*m3u8) {
         if (m3u8) free(m3u8);
         res.set_content(json_error(404, "failed to get m3u8"), "application/json");
@@ -236,8 +391,23 @@ static void handle_key(const httplib::Request &req, httplib::Response &res) {
         return;
     }
 
-    drm_key_capture_t cap;
-    int rc = p_key_capture(adamId.c_str(), uri.c_str(), &cap);
+    struct KeyCallResult {
+        int rc = -1;
+        drm_key_capture_t cap{};
+    } call;
+    int timeout = guest_timeout_ms("NATIVE_GUEST_KEY_TIMEOUT_MS", 45000);
+    std::string adam_copy = adamId, uri_copy = uri;
+    if (!run_guest_bounded<KeyCallResult>("key", timeout, [adam_copy, uri_copy] {
+            KeyCallResult r;
+            r.rc = p_key_capture(adam_copy.c_str(), uri_copy.c_str(), &r.cap);
+            return r;
+        }, &call)) {
+        res.status = 503;
+        res.set_content(json_error(503, "guest key capture timed out"), "application/json");
+        return;
+    }
+    drm_key_capture_t &cap = call.cap;
+    int rc = call.rc;
     if (rc != 0 || !cap.content_key || !*cap.content_key) {
         if (rc == 0) p_key_capture_free(&cap);
         res.set_content(json_error(500, "key retrieval failed"), "application/json");
@@ -331,6 +501,54 @@ static void handle_license(const httplib::Request &req, httplib::Response &res) 
     cJSON_AddStringToObject(data, "license", license.c_str());
     cJSON_AddNumberToObject(data, "renew", renew);
     res.set_content(json_success(data), "application/json");
+}
+
+static void handle_decrypt_sample(const httplib::Request &req, httplib::Response &res) {
+    cJSON *root = cJSON_ParseWithLength(req.body.data(), req.body.size());
+    if (!root) { res.set_content(json_error(400, "invalid JSON body"), "application/json"); return; }
+    const char *adam_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "adamId"));
+    const char *uri_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "uri"));
+    const char *sample_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "sample"));
+    std::string adamId = adam_s ? adam_s : "", uri = uri_s ? uri_s : "";
+    auto sample = std::make_shared<std::vector<uint8_t>>();
+    bool valid = !adamId.empty() && !uri.empty() && sample_s && b64_decode(sample_s, *sample) && !sample->empty();
+    if (!valid) {
+        cJSON_Delete(root);
+        res.set_content(json_error(400, "missing adamId, uri, or sample"), "application/json");
+        return;
+    }
+    size_t aligned = sample->size() & ~size_t(15);
+    if (!aligned) {
+        cJSON_Delete(root);
+        res.set_content(json_error(400, "sample too short"), "application/json");
+        return;
+    }
+    struct DecryptCallResult { int rc = -1; } call;
+    int timeout = guest_timeout_ms("NATIVE_GUEST_DECRYPT_TIMEOUT_MS", 45000);
+    std::string adam_copy = adamId, uri_copy = uri;
+    if (!run_guest_bounded<DecryptCallResult>("decrypt-sample", timeout, [adam_copy, uri_copy, sample, aligned] {
+            DecryptCallResult r;
+            r.rc = p_decrypt_sample(adam_copy.c_str(), uri_copy.c_str(), sample->data(), (uint32_t)aligned);
+            return r;
+        }, &call)) {
+        cJSON_Delete(root);
+        res.status = 503;
+        res.set_content(json_error(503, "guest decrypt timed out"), "application/json");
+        return;
+    }
+    if (call.rc != 0) {
+        cJSON_Delete(root);
+        res.set_content(json_error(500, "key context creation failed"), "application/json");
+        return;
+    }
+    std::string encoded = b64_encode(sample->data(), sample->size());
+    cJSON *data = cJSON_CreateObject();
+    cJSON_AddStringToObject(data, "adamId", adamId.c_str());
+    cJSON_AddStringToObject(data, "keyUri", uri.c_str());
+    cJSON_AddNumberToObject(data, "decryptedBytes", (double)aligned);
+    cJSON_AddStringToObject(data, "sample", encoded.c_str());
+    res.set_content(json_success(data), "application/json");
+    cJSON_Delete(root);
 }
 
 static void handle_token(const httplib::Request &, httplib::Response &res) {
@@ -427,8 +645,25 @@ int main(int argc, char **argv) {
         else if (a == "--login") login_credentials = need_value("--login");
         else if (a == "--code-from-file") code_from_file = true;
         else if (a == "--proxy") proxy = need_value("--proxy");
+        else if (a == "--serve") {
+            /* Same shape as the contract's launcher: --serve <session-dir> <port> */
+            g_session_dir = need_value("--serve <session-dir>");
+            port = atoi(need_value("--serve <port>"));
+        }
+        else if (a == "--log-level") (void)need_value("--log-level");
         else { usage(argv[0]); return 2; }
     }
+#ifdef _WIN32
+    if (g_runtime_dir.empty()) {
+        char exe_path[MAX_PATH] = {};
+        DWORD n = GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
+        if (n && n < MAX_PATH) {
+            std::string full(exe_path, n);
+            size_t slash = full.find_last_of("\\/");
+            g_runtime_dir = slash == std::string::npos ? "." : full.substr(0, slash);
+        }
+    }
+#endif
     if (g_runtime_dir.empty() || g_session_dir.empty()) { usage(argv[0]); return 2; }
     if (!proxy.empty()) portable_setenv("all_proxy", proxy.c_str(), 1);
 
@@ -445,6 +680,9 @@ int main(int argc, char **argv) {
     p_key_capture = (key_capture_fn)must_sym(lib, "drm_lib_get_key_capture");
     p_key_capture_free = (key_capture_free_fn)must_sym(lib, "drm_lib_key_capture_free");
     p_last_error = (last_error_fn)must_sym(lib, "drm_lib_last_error");
+    p_decrypt_sample = (decrypt_sample_fn)must_sym(lib, "drm_lib_decrypt_sample");
+    p_key_context_count = (key_context_count_fn)platform_dlsym(lib, "drm_lib_key_context_count");
+    p_key_context_epoch = (key_context_epoch_fn)platform_dlsym(lib, "drm_lib_key_context_epoch");
 
     if (p_backend_init(linker.c_str(), lib64.c_str(), core.c_str()) != 0) {
         fprintf(stderr, "backend init failed\n"); return 1;
@@ -487,7 +725,13 @@ int main(int argc, char **argv) {
     }
     cfg.state_cb = native_state_cb;
     fprintf(stderr, "[INFO] native-lite initializing FairPlay/session\n");
-    if (p_drm_init(&cfg) != 0) {
+    int init_rc = -1;
+    int init_timeout = guest_timeout_ms("NATIVE_GUEST_INIT_TIMEOUT_MS", 90000);
+    if (!run_guest_bounded<int>("init", init_timeout, [&cfg] { return p_drm_init(&cfg); }, &init_rc)) {
+        fprintf(stderr, "[ERROR] native-lite init timed out; exiting for supervisor restart\n");
+        return 124;
+    }
+    if (init_rc != 0) {
         fprintf(stderr, "[ERROR] native-lite init failed: %s\n", p_last_error());
         return 1;
     }
@@ -509,7 +753,7 @@ int main(int argc, char **argv) {
     svr.set_write_timeout(30, 0);
     svr.set_keep_alive_max_count(256);
     svr.set_keep_alive_timeout(30);
-    svr.set_payload_max_length(1 << 20);
+    svr.set_payload_max_length(4 << 20);
     svr.set_tcp_nodelay(true);
     svr.Get("/m3u8", handle_m3u8);
     svr.Get("/key", handle_key);
@@ -517,6 +761,7 @@ int main(int argc, char **argv) {
     svr.Get("/webplayback", handle_webplayback);
     svr.Get("/token", handle_token);
     svr.Post("/license", handle_license);
+    svr.Post("/decrypt-sample", handle_decrypt_sample);
     svr.Get("/status", [](const httplib::Request &, httplib::Response &res) {
         cJSON *data = cJSON_CreateObject();
         cJSON *regions = cJSON_CreateArray();
@@ -534,6 +779,7 @@ int main(int argc, char **argv) {
         if (res.status == 404) res.set_content(json_error(404, "not found"), "application/json");
     });
     fprintf(stderr, "[INFO] native-lite listening on %s:%d\n", host.c_str(), port);
+    start_stats_logger();
     if (!svr.listen(host.c_str(), port)) {
         fprintf(stderr, "[ERROR] listen failed on %s:%d\n", host.c_str(), port);
         return 1;

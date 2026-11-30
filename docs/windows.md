@@ -116,3 +116,78 @@ Response bodies were intentionally not printed because `/m3u8` contains a signed
 Windows x64 native-lite is viable: the Apple Android x86_64 libraries load in a native Windows process, a copied signed-in session reaches RUNNING, `/m3u8` works, and `/key` capture is cryptographically verified against real samples. The main Windows-specific fixes required so far were the q-linker build selection, Dobby/winpthread link order, `libdl.so` ELF stub, UCRT64 DLL search path, large committed stack, and the Dobby SysV→Windows x64 closure-bridge ABI adapter.
 
 Remaining risks: Android libc initial-exec TLS is still handled by instruction rewriting rather than a complete bionic TLS implementation; guest threads/cancellation need auditing; `/key` performance and long-run stability are unmeasured; HTTP endpoints beyond the smoke tests are unverified; production use should run one account per helper process with serialized guest calls and watchdogs, per `docs/native-backend.md`.
+
+## Phase 2 — 2026-11-30 (goal 1: M4 parity)
+
+Resumed the previous worker's uncommitted tree instead of restarting it. `git diff`
+review kept: the `/decrypt-sample` handler and payload, the bounded guest-call
+watchdog wrapper, the `--serve` / `--log-level` argument shapes and the FairPlay key
+LRU. Two parts were changed during review (below): the LRU now stores the
+persistent key next to each context, and an epoch check drops contexts that the
+lease-recovery worker reset behind the cache's back.
+
+### Verification harness
+
+`windows/groundtruth/` is a Go harness in the shape of `macos/groundtruth`. It
+drives a running server over loopback and checks, in one pass:
+
+- `/status`, `/token` (`musicTokenLen=244`, region `cn`), `/lyrics` (5250 B),
+  `/m3u8` (129-byte signed URL), `/webplayback` (138-byte signed URL);
+- `/key` for the prefetch lane (`adamId=0`, `skd://itunes.apple.com/P000000000/s1/e1`,
+  segment 0) and the content lane (`adamId=1720704575`,
+  `skd://itunes.apple.com/p1494587610/c6`, segment 1) — 624/604-byte content key,
+  ~54 956 bytes of template;
+- `/decrypt-sample` byte-exactness: each ciphertext sample is decrypted twice —
+  once by the native runtime through the endpoint, once by pure-Go Temari using
+  the template `/key` returned for that same lane — and the aligned prefixes are
+  compared. Both lanes: 4/4 and 6/6 samples byte-exact, 0 mismatches, repeat
+  requests byte-stable, and the unaligned tail is left untouched by both;
+- `/license`: a Widevine L3 challenge from `amcore-go/widevine` is generated from
+  the KID in the `/webplayback` playlist, posted to the endpoint, and the returned
+  license is verified and parsed with the same session: 717 license bytes,
+  `renew=780`, 2 key containers, 1 content key, KID matches the playlist.
+
+Command shape (private work dir, values not printed):
+
+```sh
+verifygo-win-nlverify.exe -base http://127.0.0.1:12345 \
+  -work 'C:\Users\LYJW\native-lite-test\probes\gt-ok2' -samples 4
+# {"check":"decrypt-sample","lane":"prefetch",...,"verified":4,"mismatches":0,...}
+# {"check":"decrypt-sample","lane":"track",...,"verified":4,"mismatches":0,...}
+# {"check":"license","ok":true,"licenseBytes":717,"renew":780,"keyCount":2,
+#  "contentKeys":1,"kidMatches":true}
+# {"result":"pass"}
+```
+
+The harness needs `amcore-go`; it is not vendored. Build it in the host's Go
+environment with `go mod edit -replace github.com/AMDL-Web/amcore-go=<checkout>`
+first (the committed `go.mod` carries that placeholder), and pin `mp4ff` to a
+version present in the local module cache when the host is offline.
+
+### A first-run false failure worth recording
+
+The first harness run reported `verified=0, mismatches=N` for `/decrypt-sample`
+with plausible plaintext on both sides. It was a harness bug: it compared the
+decryptor's 9344-byte aligned prefix against a 9354-byte Temari buffer that still
+carried the 10-byte unaligned tail. Comparing aligned prefixes (and asserting
+Temari leaves the tail alone) makes both lanes byte-exact. A dedicated
+`decrypt-sample-harness.exe` (main-thread, one-shot) reproduced the endpoint's
+output hash exactly, which is what ruled out a worker-thread or cache problem
+before the comparison was fixed.
+
+### FairPlay context ownership
+
+- `drm_lib.c` keeps a bounded LRU keyed by `(adamId, uri)` (`NATIVE_KD_LRU`,
+  default 16). Each entry owns the PContext shared_ptr **and** the persistent key
+  the context was derived from, matching the macOS `Entry {key, owner, kd}` and
+  wrapper-lite holding the key for the duration of a capture.
+- Eviction is whole-cache: release the entry owners, call
+  `SVFootHillSessionCtrl::resetAllContexts()` (it owns the second reference), then
+  release the keys.
+- The lease-recovery worker calls `refresh_decrypt_ctx()` without knowing about
+  this cache. It bumps `g_decrypt_epoch`; the next request sees the mismatch,
+  drops its (now stale) kd pointers without resetting again, and re-opens.
+- While `is_recovery_active()` the cache refuses to open a new context, so a
+  request does not fight the recovery worker for a license.
+- All context open and `NfcRKVnxuKZy04KWbdFu71Ou` decrypt calls stay under the one
+  `g_fp_call_mutex`.
