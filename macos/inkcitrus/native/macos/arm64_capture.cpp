@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
+#include <string>
 #include <atomic>
 
 namespace {
@@ -175,6 +176,33 @@ struct TraceEntry {
     uint64_t sp, pc;
 };
 
+// Dump the table and the frame at the exact instant the trace starts, so a
+// template's memory and its registers come from one moment instead of two.
+unsigned dumpSerial = 0;
+
+void dumpStartMemory(const arm_thread_state64_t& state) {
+    const char* prefix = getenv("CAPTURE_TRACE_MEMORY");
+    if (!prefix || !*prefix) return;
+    const uintptr_t ctxBase = state.__x[13] >= 0x2ee0 ? uintptr_t(state.__x[13]) - 0x2ee0 : 0;
+    if (!ctxBase) return;
+    std::string suffix = "." + std::to_string(dumpSerial);
+    std::string ctxPath = std::string(prefix) + ".ctx";
+    std::string framePath = std::string(prefix) + suffix + ".frame";
+    dumpSerial++;
+    int ctxFd = open(ctxPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (ctxFd >= 0) {
+        unsigned char buffer[0x8000];
+        if (readMemory(ctxBase, buffer, sizeof(buffer))) write(ctxFd, buffer, sizeof(buffer));
+        close(ctxFd);
+    }
+    int frameFd = open(framePath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (frameFd >= 0) {
+        unsigned char buffer[0x20000];
+        if (readMemory(uintptr_t(state.__sp), buffer, sizeof(buffer))) write(frameFd, buffer, sizeof(buffer));
+        close(frameFd);
+    }
+}
+
 void patchInstruction(uintptr_t address, uint32_t instruction) {
     pthread_jit_write_protect_np(0);
     *reinterpret_cast<uint32_t*>(address) = instruction;
@@ -297,6 +325,7 @@ bool arm64_capture_trace_step(ucontext_t* context) {
         if (instruction != captureBRKInsn) patchInstruction(patchedAddress, captureBRKInsn);
         return true;
     }
+    if (uintptr_t(s.__pc) == captureAddress) dumpStartMemory(s);
     TraceEntry entry{};
     for (int i = 0; i < 29; i++) entry.x[i] = s.__x[i];
     entry.x[29] = s.__fp;

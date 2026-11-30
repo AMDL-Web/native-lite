@@ -81,6 +81,26 @@ Instrumentation used, all in this directory or the build tree:
 * the harness's `LIFT_SNAP`/`LIFT_DEBUG` checkpoints for a statement-level trace.
 * a comparison of the loop's post-block state against the capture of the next block.
 
+### What the trace-time dumps settled
+
+The capture and the trace are not the same instant: the marching tracer intercepts a
+trap before the capture handler records it, so comparing against the capture's frames
+compares two different moments. `CAPTURE_TRACE_MEMORY=<prefix>` now dumps the table
+and the frame *inside* the tracer, once per block (`<prefix>.ctx`, `<prefix>.<k>.frame`),
+and `LIFT_MEMORY=<prefix>` builds the template from those.
+
+With that, two things are proven and one is left:
+
+* the lifted block reproduces **every register at every one of its 4417 instructions**
+  (`LIFT_SNAP=1` plus a harness that compares each checkpoint against the trace) —
+  with every optimization switched off as well as on;
+* the frame after a block matches the runtime's own dump in all but **four bytes**,
+  at offsets `0x2610`, `0x2628`, `0x2630`, `0x2638`, one byte wrong in each.
+
+So the remaining error is not arithmetic and not the loop: it is those four stores.
+The next step is a mechanical diff of the store sequence — address, width and value
+per store — between the trace and the generated code.
+
 ## Not done yet
 
 * Wiring into `amcore-go/fairplay` and the macOS backend's `/key`, `/status`

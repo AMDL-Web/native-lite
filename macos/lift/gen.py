@@ -22,6 +22,17 @@ trace = full if cut is None else full[:cut + 1]
 entry = trace[0]
 print('trace body:', len(trace), 'instructions of', len(full), 'starting at', hex(entry['pc'] - base))
 spBase = cap['sp']; ctxBase = cap['ctxBase']
+# A trace-time memory dump is taken at the same instant the trace starts, so its
+# table and frame belong to the registers in hand; the capture's do not, because
+# the marching tracer intercepts traps before the capture handler sees them.
+mem_prefix = os.environ.get('LIFT_MEMORY')
+if mem_prefix:
+    cap['ctx'] = open(mem_prefix + '.ctx', 'rb').read()
+    frame_path = mem_prefix + '.0.frame'
+    if not os.path.exists(frame_path):
+        frame_path = mem_prefix + '.frame'
+    cap['stack'] = open(frame_path, 'rb').read()
+    print('using trace-time memory dump', mem_prefix)
 FRAME = 0x20000
 
 def reg_num(name):
@@ -250,7 +261,7 @@ def emit(s):
             operands = comment.strip().split(None, 1)
             if len(operands) > 1:
                 w32 = operands[1].lstrip().startswith('w')
-        if tail.endswith('& 0xffffffff') and exprIs32(tail, w32):
+        if tail.endswith('& 0xffffffff') and exprIs32(tail, w32) and not os.environ.get('LIFT_ALL_MASKS'):
             s = head + ' = ' + tail[:tail.rfind('& 0xffffffff')].strip() + comment
     if not os.environ.get('LIFT_NO_FOLD'):
         s = foldConstants(s)
