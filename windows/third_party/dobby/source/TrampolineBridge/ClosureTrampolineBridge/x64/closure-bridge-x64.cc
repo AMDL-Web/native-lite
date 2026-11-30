@@ -85,7 +85,7 @@ void *get_closure_bridge() {
   }
 
   // LABEL: call_bridge
-  _ CallFunction(ExternalReference((void *)intercept_routing_common_bridge_handler));
+  _ CallFunction(ExternalReference((void *)closure_bridge_sysv_dispatch));
 
   // jmp [restore_stack_register]
   __ EmitBuffer((void *)"\xE9\x12\x00\x00\x00", 5);
@@ -93,7 +93,7 @@ void *get_closure_bridge() {
   // LABEL: stack_align_call_bridge
   // push rax
   __ EmitBuffer((void *)"\x50", 1);
-  _ CallFunction(ExternalReference((void *)intercept_routing_common_bridge_handler));
+  _ CallFunction(ExternalReference((void *)closure_bridge_sysv_dispatch));
   // pop rax
   __ EmitBuffer((void *)"\x58", 1);
 

@@ -3,6 +3,13 @@
 
 #include "TrampolineBridge/ClosureTrampolineBridge/common-bridge-handler.h"
 
+#if defined(__x86_64__) || defined(_M_X64)
+extern "C" __attribute__((sysv_abi, noinline)) void closure_bridge_sysv_dispatch(RegisterContext *ctx,
+                                                                                  ClosureTrampolineEntry *entry) {
+  intercept_routing_common_bridge_handler(ctx, entry);
+}
+#endif
+
 PUBLIC void intercept_routing_common_bridge_handler(RegisterContext *ctx, ClosureTrampolineEntry *entry) {
   DLOG(0, "Catch common bridge handler, carry data: %p, carry handler: %p", (HookEntry *)entry->carry_data,
        entry->carry_handler);
