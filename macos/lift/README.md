@@ -106,9 +106,34 @@ So the remaining error is not arithmetic and not the loop: it is those four stor
 The next step is a mechanical diff of the store sequence — address, width and value
 per store — between the trace and the generated code.
 
+## Resolution (2026-12-01)
+
+The "28 words" and the four stores were a red herring from comparing against the
+wrong starting frame. Two real bugs were behind the block-1 divergence:
+
+1. **Wrong starting frame.** `CAPTURE_TRACE_MEMORY` dumps `<prefix>.<k>.frame` at
+the tracer's *k-th revisit* of the capture site, so `<prefix>.0.frame` is block 1's
+frame, not block 0's. `gen.py` fed that as the template frame. The capture's own
+frame (`hit0.stack`) is block 0's frame at the capture site — the capture-site
+`ldrb` between it and the trace's first entry does not write the frame — so it is
+the correct starting frame. With it, block 0 decrypts byte-exactly and matches the
+runtime's per-block frame dumps word for word.
+
+2. **Capture-site ldrb race.** The capture site `ldrb w9,[x13,x9]` reads
+`ctx[0x2fb1]` (x9 = frame[0x2030] = 0xd1, x13 = ctxBase+0x2ee0). The captured table
+has 0x1f there, and every one of the 5663 *native* ldrb reads across all blocks
+agrees with the captured table, yet the tracer's *emulated* read recorded 0x9b —
+because a concurrent guest thread rewrote that byte in the window between the
+table dump and the emulation. `readCaptureByte` now reads from the captured table,
+so the emulated load matches what the native (unhooked) instruction reads.
+
+With both fixed, the lifted chain is byte-exact for block 0 and follows the stable
+table value for every later block (the trace's 0x9b was the transient race).
+
 ## Not done yet
 
-* Wiring into `amcore-go/fairplay` and the macOS backend's `/key`, `/status`
-  capabilities and a ground-truth/soak run.
+* A long-sample `/decrypt-sample` ground-truth run on the live account (blocked by
+  the single-account lock while the app holds the session).
 * Trimming the template to the frame slots the lifted code actually reads.
-* Performance measurement of the lifted code against the x86 Temari path.
+* (done) Performance: ~84 MB/s single-core after dropping the load/store bounds
+  checks (was ~15 MB/s); x86 Temari is ~115 MB/s.
