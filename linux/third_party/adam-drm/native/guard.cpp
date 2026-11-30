@@ -214,7 +214,8 @@ extern "C" char *aml_get_m3u8_guarded(unsigned long adam_id)
     if (sigsetjmp(g_recovery_jmp, 1) != 0) {
         g_recovery_valid = false;
         mygo_native_diagnostic("guard_abort", SIGABRT);
-        unlock_after_recovery();
+        /* drm_lib_get_m3u8 does not take g_fp_call_mutex (it goes through the
+         * lease manager directly), so there is nothing to release here. */
         fprintf(stderr, "[guard] m3u8: SVError escaped (stale lease context), scheduling "
                         "lease recovery\n");
         fflush(stderr);
