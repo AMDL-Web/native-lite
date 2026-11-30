@@ -486,3 +486,107 @@ This satisfies the design/test-hook part of M5; real login remains untested beca
 - M6: achieved for the specified 45-minute light-rate multi-song soak with reused bounded contexts: zero crashes and zero plaintext mismatches.
 
 Remaining product caveat: concurrent Apple-account use elsewhere can still make lease/license acquisition slow or fail. The 45-minute soak and endpoint validations succeeded under light request rates; contention should be suspected before treating future lease hangs as loader regressions.
+
+## Phase 4: productizing the macOS backend (2026-11-30)
+
+Goal: bring the macOS arm64 backend to the shape Windows just finished —
+prefetch-lane correctness, supervisor watchdog semantics, a capability
+advertisement, a groundtruth validator with a soak mode, and a self-contained
+package. `/key` stays unsupported on arm64 and is out of scope for this phase.
+
+### Prefetch-lane cache (goal 1)
+
+Windows' `a70628a` fixed a real soak failure: the prefetch lane (adamId `0`)
+was an LRU entry, so after a reset the cache kept handing out a kd that Apple's
+global prefetch owner no longer owned; plaintext was correct until the first
+prefetch `/key`, then constantly wrong.
+
+macOS had the same cache shape: `resetLocked()` re-inserted the prefetch lane
+into the LRU, and `openCachedLocked()` treated adamId `0` like any other lane.
+It had not produced the Windows timeline because nothing external reset the
+contexts. Static evidence (llvm-objdump on the loaded `libandroidappmusic.so`,
+symbol `_ZN21SVFootHillSessionCtrl16resetAllContextsEv` = `0x20b1ac`): the only
+call sites inside the library are the JNI `reset` method (`0x1dd84c`) and the
+`SVFootHillSessionCtrl` destructor (`0x20b0d0`). The host paths that reset
+contexts are ours, and they already dropped the whole cache, so this was a
+latent bug rather than an observed one on macOS.
+
+The fix is the same discipline as Windows:
+
+- `common/key_lane_cache.hpp` is the shared policy: the prefetch lane is never
+  stored, and every reset bumps a generation so entries from an older
+  generation are dropped rather than reused (this is what Windows calls the kd
+  epoch).
+- `key_context.cpp` keeps the prefetch owner/key in a dedicated slot
+  (`prefetch`), never in the LRU. `resetLocked()` releases it, empties the
+  session controller's map, releases the remaining keys, bumps the generation,
+  and rebuilds the prefetch lane only on demand or when a refresh asked for it.
+- `/key` capture (`native_key_context_acquire_fresh`) drops the shared prefetch
+  slot before taking its own owner, so two owners can never coexist, and its
+  release still resets every context.
+
+`common/key_lane_cache_tests.cpp` reproduces the failure with the legacy cache
+shape (a cached prefetch kd is returned after the global owner was rebuilt) and
+proves the shared policy refuses to store the lane and drops stale generations:
+
+```sh
+cmake --build macos/inkcitrus/build --target key-lane-cache-tests
+macos/inkcitrus/build/key-lane-cache-tests        # exit 0, 18 checks
+{"prefetchLaneRegression":pass,"failures":0}
+```
+
+Live check after the change (same copied session, port 10032):
+
+```text
+{"check":"decrypt-sample","lane":"alac-prefetch",...,"plausible":3,"implausible":0,"repeatStable":true}
+{"check":"decrypt-sample","lane":"alac-track",...,"plausible":3,"implausible":0,"repeatStable":true}
+{"check":"decrypt-sample","lane":"aac-prefetch",...,"plausible":3,"implausible":0,"repeatStable":true}
+{"check":"decrypt-sample","lane":"aac-track",...,"plausible":3,"implausible":0,"repeatStable":true}
+[stats] rss_kb=99696 threads=19 key_ctx=1 kd_epoch=0 prefetch=1
+```
+
+`key_ctx=1` is expected: both ALAC and AAC variants of this stream use the same
+track key URI, and the prefetch lane no longer consumes a cache slot.
+
+### Watchdog, bounded guest threads, `[stats]` (goal 2)
+
+Same semantics as Windows, in `common/guest_watchdog.hpp`:
+
+- `/m3u8` and `/decrypt-sample` run the guest call on a worker with a deadline
+  (`NATIVE_GUEST_M3U8_TIMEOUT_MS` / `NATIVE_GUEST_DECRYPT_TIMEOUT_MS`, default
+  30 s, values clamped to 1 s..300 s) and answer HTTP 503 when it is missed.
+- A missed deadline schedules `_exit(124)` after a 2 s grace period so the 503
+  can be written. Apple's runtime has no cancellation primitive; recycling the
+  per-account process is the only safe recovery, and the supervisor treats 124
+  as "restart".
+- Startup has one deadline (`NATIVE_STARTUP_TIMEOUT_MS`, default 120 s) armed
+  before the runtime is created and disarmed once the loopback port is bound.
+  Readiness remains `GET /status` succeeding, never process start.
+- `pthread_create` is interposed in the guest libc map
+  (`guest_threads.cpp`); android-libc-shim still implements it, the wrapper
+  counts total/live/peak/refused and caps live guest threads at
+  `NATIVE_GUEST_MAX_THREADS` (default 256, same as Windows) returning `EAGAIN`.
+  The interposition avoids patching the fetched shim source and keeps the
+  counters with the backend.
+- Periodic stderr lines every `NATIVE_STATS_INTERVAL_MS` (default 60 s):
+
+```text
+[stats] rss_kb=84864 threads=19 key_ctx=0 kd_epoch=0 prefetch=0
+[threads] guest total=64 live=5 peak=11 refused=0
+```
+
+`/status` now binds the port with `bind_to_port()` and only then reports ready,
+so "listening" and "ready" cannot diverge.
+
+### Capability block (goal 3)
+
+`/status` gained the non-breaking block described in `docs/native-backend.md`:
+
+```json
+{"code":0,"data":{"regions":["cn"],"name":"","capabilities":{"key":false,"decryptSample":true}}}
+```
+
+macOS reports `key: false` because arm64 `/key` is still not a verified x86
+Temari template, and `decryptSample: true` because the endpoint is verified for
+ALAC and AAC-LC on both the prefetch and track lanes. Windows and Linux should
+report `key: true` once they emit the field.

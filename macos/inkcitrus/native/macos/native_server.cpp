@@ -190,6 +190,13 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
         if (!storefront.empty()) cJSON_AddItemToArray(regions, cJSON_CreateString(storefront.c_str()));
         cJSON_AddItemToObject(data, "regions", regions);
         cJSON_AddStringToObject(data, "name", "");
+        /* Non-breaking capability block: a supervisor/amhelper can choose the
+         * verified x86 Temari /key path or this backend's /decrypt-sample
+         * without guessing from the platform.  See docs/native-backend.md. */
+        cJSON* capabilities = cJSON_CreateObject();
+        cJSON_AddBoolToObject(capabilities, "key", false);
+        cJSON_AddBoolToObject(capabilities, "decryptSample", true);
+        cJSON_AddItemToObject(data, "capabilities", capabilities);
         res.set_content(jsonSuccess(data), "application/json");
     });
 

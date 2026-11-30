@@ -50,6 +50,50 @@ values such as `143465-2,31`; web API calls need the two-letter storefront
 (`cn` for that example). `/status` and `/token` should report the normalized
 region, as wrapper-lite does.
 
+### `/status` capability block
+
+A native backend whose verified `/key` support differs from another platform
+must say so in `/status` instead of letting a supervisor guess from the
+platform. The field is additive and optional for old clients; `data` keeps its
+existing `regions` and `name` members:
+
+```json
+{
+  "code": 0,
+  "data": {
+    "regions": ["cn"],
+    "name": "",
+    "capabilities": { "key": false, "decryptSample": true }
+  }
+}
+```
+
+- `key`: the backend can serve `/key` templates in the x86 Temari layout that
+  `amcore-go/fairplay` decrypts byte-exactly. A backend must report `false`
+  here unless that has been verified against real samples for the session it
+  is serving; an unverified capture is not a template.
+- `decryptSample`: the backend serves `POST /decrypt-sample` and the returned
+  plaintext is verified for the codecs it advertises (on macOS: ALAC and
+  AAC-LC, content and prefetch lanes).
+
+Current values by platform:
+
+- macOS arm64: `key: false`, `decryptSample: true` (arm64 `/key` is not
+  achieved; see docs/macos.md).
+- Windows x64: `key: true`, `decryptSample: true` — the x86 Dobby capture is
+  verified with Go Temari (161/161 ALAC samples), so the implementation must
+  report `key: true` once it emits the field.
+- Linux x86_64: `key: true` for the same reason (real Dobby `/key` verified
+  with Temari); `decryptSample: true` once its service is up.
+
+Clients pick the path per account process, not per platform string:
+
+- `key: true` → keep the existing `/key` + pure-Go Temari path unchanged.
+- `key: false` and `decryptSample: true` → batch encrypted samples by
+  `(adamId, uri)` and use `/decrypt-sample` (or the local bulk protocol).
+- Field absent → treat as the legacy behaviour, i.e. request `/key` and fall
+  back to `/decrypt-sample` only when the call fails.
+
 `/lyrics`, `/webplayback`, and `/license` require the music.apple.com web
 developer token scraped from the site's JavaScript, not the Android
 storeservices developer token. The web token may be cached in memory and
