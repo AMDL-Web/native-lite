@@ -30,6 +30,7 @@ struct Hit {
 Hit hits[maxHits];
 std::atomic<unsigned> hitCount{0};
 std::atomic<int> state{0};
+std::atomic<uintptr_t> captureThread{0};
 uintptr_t captureAddress = 0;
 uint32_t originalInstruction = 0;
 
@@ -78,11 +79,15 @@ void writeInstruction(uintptr_t address, uint32_t instruction) {
 }
 
 bool arm64_capture_install(uintptr_t address) {
-    if (!address || !readMemory(address, &originalInstruction, sizeof(originalInstruction))) return false;
-    if (originalInstruction != expectedInsn) return false;
+    if (state.load(std::memory_order_acquire) != 0) return false;
+    uint32_t insn = 0;
+    if (!address || !readMemory(address, &insn, sizeof(insn))) return false;
+    if (insn != expectedInsn) return false;
     for (auto& hit : hits) hit = Hit{};
     hitCount.store(0, std::memory_order_release);
+    originalInstruction = insn;
     captureAddress = address;
+    captureThread.store(reinterpret_cast<uintptr_t>(pthread_self()), std::memory_order_release);
     writeInstruction(address, captureBRK);
     state.store(1, std::memory_order_release);
     return true;
@@ -92,19 +97,23 @@ bool arm64_capture_handle(ucontext_t* context) {
     if (state.load(std::memory_order_acquire) != 1) return false;
     auto& s = context->uc_mcontext->__ss;
     if (s.__pc != captureAddress) return false;
-    unsigned n = hitCount.load(std::memory_order_relaxed);
-    if (n < maxHits) {
-        Hit& hit = hits[n];
-        for (int i = 0; i < 29; i++) hit.x[i] = s.__x[i];
-        hit.fp = s.__fp; hit.lr = s.__lr; hit.x[29] = s.__fp; hit.x[30] = s.__lr;
-        hit.sp = s.__sp; hit.pc = s.__pc;
-        uintptr_t table = s.__x[13];
-        if (table >= 0x2ee0) {
-            hit.ctxBase = table - 0x2ee0;
-            hit.ctxBytes = readMemory(hit.ctxBase, hit.ctx, ctxSize) ? ctxSize : 0;
+    uintptr_t owner = captureThread.load(std::memory_order_acquire);
+    bool isOwner = (owner == 0 || owner == reinterpret_cast<uintptr_t>(pthread_self()));
+    if (isOwner) {
+        unsigned n = hitCount.load(std::memory_order_relaxed);
+        if (n < maxHits) {
+            Hit& hit = hits[n];
+            for (int i = 0; i < 29; i++) hit.x[i] = s.__x[i];
+            hit.fp = s.__fp; hit.lr = s.__lr; hit.x[29] = s.__fp; hit.x[30] = s.__lr;
+            hit.sp = s.__sp; hit.pc = s.__pc;
+            uintptr_t table = s.__x[13];
+            if (table >= 0x2ee0) {
+                hit.ctxBase = table - 0x2ee0;
+                hit.ctxBytes = readMemory(hit.ctxBase, hit.ctx, ctxSize) ? ctxSize : 0;
+            }
+            hit.stackBytes = readMemory(hit.sp, hit.stack, stackSize) ? stackSize : 0;
+            hitCount.store(n + 1, std::memory_order_release);
         }
-        hit.stackBytes = readMemory(hit.sp, hit.stack, stackSize) ? stackSize : 0;
-        hitCount.store(n + 1, std::memory_order_release);
     }
     // The patched instruction is always ldrb w9, [x13, x9]. Emulating it keeps
     // the breakpoint installed so every round that reaches this site is captured.
@@ -112,7 +121,7 @@ bool arm64_capture_handle(ucontext_t* context) {
     if (!readCaptureByte(uintptr_t(s.__x[13] + s.__x[9]), &byte)) return false;
     s.__x[9] = byte;
     s.__pc += 4;
-    if (traceFd >= 0 && !traceDone && !patchedAddress) {
+    if (isOwner && traceFd >= 0 && !traceDone && !patchedAddress) {
         traceLow = captureAddress - 0x1e9a94;
         traceHigh = traceLow + 0x800000;
         uint32_t instruction = 0;
@@ -138,8 +147,11 @@ bool arm64_capture_snapshot_read(arm64_capture_snapshot* out) {
 }
 
 void arm64_capture_uninstall() {
-    if (captureAddress) writeInstruction(captureAddress, originalInstruction);
+    if (captureAddress && originalInstruction == expectedInsn) {
+        writeInstruction(captureAddress, originalInstruction);
+    }
     captureAddress = 0;
+    captureThread.store(0, std::memory_order_release);
     state.store(0, std::memory_order_release);
 }
 

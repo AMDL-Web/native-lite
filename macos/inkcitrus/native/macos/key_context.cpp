@@ -393,6 +393,28 @@ void native_key_context_release_fresh(NativeFreshKeyContext* context) {
     context->kd_context = nullptr;
 }
 
+bool native_key_context_with_fresh(const char* adam, const char* uri,
+                                   void (*fn)(void* kd_context, void* user),
+                                   void* user) {
+    if (!adam || !uri || !fn || !initialized) return false;
+    std::lock_guard<std::mutex> lock(fpMutex);
+    if (native_lite::isPrefetchLane(adam)) {
+        resetLocked(false, false);
+    }
+    Entry entry;
+    if (!acquireLocked(adam, uri, &entry, true)) return false;
+    const char* keyData = androidStringData(reinterpret_cast<const StdString*>(entry.key.obj));
+    void* kd = entry.kd;
+    bool hasKey = (keyData != nullptr && kd != nullptr);
+    releasePContext(&entry.owner);
+    releasePersistentKey(&entry.key);
+    if (hasKey) {
+        fn(kd, user);
+    }
+    resetLocked(false, false);
+    return hasKey;
+}
+
 int native_decrypt_fd(void* library, uintptr_t base, int fd) {
     if (!native_key_contexts_init(library, base) || fd < 0) return 1;
 
