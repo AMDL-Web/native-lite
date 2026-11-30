@@ -1,5 +1,6 @@
 #include "native_server.h"
 #include "native_apple_api.h"
+#include "key_context.h"
 #include "httplib.h"
 #include "arm-reference/cJSON.h"
 #include <mutex>
@@ -11,6 +12,8 @@
 #include <cstdio>
 #include <sys/stat.h>
 #include <time.h>
+#include <chrono>
+#include <cctype>
 
 extern "C" void* __loader_dlsym(void*, const char*, const void*);
 
@@ -78,18 +81,71 @@ bool b64decode(const std::string& in, std::vector<unsigned char>& out) {
     }
     return true;
 }
+
+#include "storefront_ids.inc"
+
+/* Android writes storefront identifiers like "143462-1,31"; Apple Music's
+ * web API expects the two-letter country code. */
+static std::string normalizeStorefrontId(const std::string& raw) {
+    if (raw.empty()) return "";
+    if (raw.size() == 2 && std::isalpha((unsigned char)raw[0]) &&
+        std::isalpha((unsigned char)raw[1])) {
+        return raw;
+    }
+    return builtin_storefront_region(raw.substr(0, raw.find('-')));
+}
+
 const char* cstr(cJSON* root, const char* name) {
     return cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, name));
+}
+
+struct WebTokenBundle {
+    std::string dev;
+    std::string music;
+    std::string region;
+    bool valid() const { return !dev.empty() && !music.empty(); }
+};
+
+std::mutex webTokenMutex;
+std::string cachedWebDevToken;
+std::chrono::steady_clock::time_point lastWebDevAttempt;
+
+/* Lyrics, webplayback and acquireWebPlaybackLicense use the WebPlay developer
+ * token embedded in music.apple.com's JavaScript.  The Android storeservices
+ * token in DEVELOPER_TOKEN is only a fallback; Apple rejects it for license. */
+WebTokenBundle readWebTokens(const std::string& sessionDir) {
+    WebTokenBundle out;
+    out.music = readFile(sessionDir + "/MUSIC_TOKEN");
+    out.region = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
+
+    std::lock_guard<std::mutex> lock(webTokenMutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (cachedWebDevToken.empty()) {
+        if (lastWebDevAttempt == std::chrono::steady_clock::time_point{} ||
+            now - lastWebDevAttempt > std::chrono::seconds(60)) {
+            lastWebDevAttempt = now;
+            cachedWebDevToken = AppleApi::getDevToken();
+        }
+    } else if (now - lastWebDevAttempt > std::chrono::hours(24)) {
+        lastWebDevAttempt = now;
+        std::string fresh = AppleApi::getDevToken();
+        if (!fresh.empty()) cachedWebDevToken = fresh;
+    }
+
+    out.dev = cachedWebDevToken;
+    if (out.dev.empty()) {
+        out.dev = readFile(sessionDir + "/DEVELOPER_TOKEN");
+        if (out.dev.empty()) out.dev = readFile(sessionDir + "/DEV_TOKEN");
+    }
+    return out;
 }
 }
 
 int native_server_run(void* library, uintptr_t base, NativeShared, const std::string& sessionDir, int port) {
     auto play = reinterpret_cast<char*(*)(void*, unsigned long)>(base + 0xf4c0);
     auto download = reinterpret_cast<char*(*)(void*, void*, unsigned long)>(base + 0xf310);
-    auto openKey = reinterpret_cast<void*(*)(const char*, const char*)>(base + 61628);
-    auto nfc = reinterpret_cast<void(*)(void*, uint32_t, void*, void*, size_t)>(__loader_dlsym(library, "NfcRKVnxuKZy04KWbdFu71Ou", nullptr));
-    if (!nfc) {
-        std::fprintf(stderr, "native server: decrypt symbol missing\n");
+    if (!native_key_contexts_init(library, base)) {
+        std::fprintf(stderr, "native server: key-context bridge unavailable\n");
         return 1;
     }
 
@@ -98,13 +154,13 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
     server.set_write_timeout(30, 0);
     server.set_keep_alive_max_count(256);
     server.set_keep_alive_timeout(30);
-    server.set_payload_max_length(1 << 20);
+    server.set_payload_max_length(4 << 20);
     server.set_tcp_nodelay(true);
 
     server.Get("/status", [sessionDir](const httplib::Request&, httplib::Response& res) {
         cJSON* data = cJSON_CreateObject();
         cJSON* regions = cJSON_CreateArray();
-        std::string storefront = readFile(sessionDir + "/STOREFRONT_ID");
+        std::string storefront = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
         if (!storefront.empty()) cJSON_AddItemToArray(regions, cJSON_CreateString(storefront.c_str()));
         cJSON_AddItemToObject(data, "regions", regions);
         cJSON_AddStringToObject(data, "name", "");
@@ -112,7 +168,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
     });
 
     server.Get("/token", [sessionDir](const httplib::Request&, httplib::Response& res) {
-        std::string region = readFile(sessionDir + "/STOREFRONT_ID");
+        std::string region = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
         std::string music = readFile(sessionDir + "/MUSIC_TOKEN");
         if (music.empty()) {
             res.status = 503;
@@ -150,11 +206,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
 
 
     auto webTokens=[sessionDir]() {
-        struct T{std::string dev,music,region; bool valid()const{return !dev.empty()&&!music.empty();}} t;
-        t.dev=readFile(sessionDir+"/DEVELOPER_TOKEN");
-        t.music=readFile(sessionDir+"/MUSIC_TOKEN");
-        t.region=readFile(sessionDir+"/STOREFRONT_ID");
-        return t;
+        return readWebTokens(sessionDir);
     };
 
     server.Get("/lyrics", [webTokens](const httplib::Request& req, httplib::Response& res) {
@@ -191,7 +243,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
     // Explicit native backend endpoint for consumers that cannot use x86 /key
     // templates. Input and output samples are base64. Decryption follows the
     // proven cbcs audio shape: the 16-byte-aligned prefix is transformed.
-    server.Post("/decrypt-sample", [openKey, nfc](const httplib::Request& req, httplib::Response& res) {
+    server.Post("/decrypt-sample", [](const httplib::Request& req, httplib::Response& res) {
         cJSON* root = cJSON_ParseWithLength(req.body.data(), req.body.size());
         if (!root) { res.set_content(jsonError(400, "invalid JSON body"), "application/json"); return; }
         const char* adam = cstr(root, "adamId");
@@ -210,15 +262,11 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
             res.set_content(jsonError(400, "sample too short"), "application/json");
             return;
         }
-        std::lock_guard<std::mutex> lock(playbackMutex);
-        void* slot = openKey(adam, uri);
-        void* kd = slot ? *reinterpret_cast<void**>(slot) : nullptr;
-        if (!kd) {
+        if (native_key_context_decrypt(adam, uri, sample.data(), aligned) != 0) {
             cJSON_Delete(root);
             res.set_content(jsonError(500, "key context creation failed"), "application/json");
             return;
         }
-        nfc(kd, 5, sample.data(), sample.data(), aligned);
         cJSON* data = cJSON_CreateObject();
         cJSON_AddStringToObject(data, "adamId", adam);
         cJSON_AddStringToObject(data, "keyUri", uri);

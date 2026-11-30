@@ -108,16 +108,23 @@ class NativeDecryptor:
 
     def close(self):
         try:
+            self.parent.sendall(b"\0")
+        except (BrokenPipeError, OSError):
+            pass
+        try:
             self.parent.close()
         except OSError:
             pass
         if self.proc.poll() is None:
             try:
-                self.proc.terminate()
-                self.proc.wait(timeout=3)
+                self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=3)
+                try:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=3)
 
     def finish_output(self):
         self.close()

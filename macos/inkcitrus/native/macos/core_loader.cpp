@@ -20,6 +20,7 @@
 #include "android_syscall_bridge.h"
 #include "native_tokens.h"
 #include "arm64_capture.h"
+#include "key_context.h"
 #include "native_server.h"
 #include <libc_shim.h>
 #include "z_symbols.inc"
@@ -175,19 +176,31 @@ int main(int argc,char**argv){if(argc<2)return 2;linker::init();std::unordered_m
   void* lskd=__loader_dlopen((std::string(argv[1])+"/libCoreLSKD.so").c_str(),RTLD_NOW,nullptr);
   uintptr_t lskdBase=lskd?linker::get_library_base(lskd):0;
   if(!lskdBase||!arm64_capture_install(lskdBase+0x1e9a94)){std::printf("{\"event\":\"templateCapture\",\"installed\":false}\n");return 1;}
-  auto open=(void*(*)(const char*,const char*))(base+61628);
-  void* slot=open(captureAdam,captureUri);
-  void* kd=slot?*reinterpret_cast<void**>(slot):nullptr;
-  if(!kd){std::printf("{\"event\":\"templateCapture\",\"installed\":true,\"contextCreated\":false}\n");return 1;}
+  if(!native_key_contexts_init(core,base)){std::printf("{\"event\":\"templateCapture\",\"installed\":true,\"contextCreated\":false,\"reason\":\"key_context_bridge\"}\n");return 1;}
+  NativeFreshKeyContext fresh{};
+  if(!native_key_context_acquire_fresh(captureAdam,captureUri,&fresh)||!fresh.kd_context){std::printf("{\"event\":\"templateCapture\",\"installed\":true,\"contextCreated\":false}\n");return 1;}
+  void* kd=*reinterpret_cast<void**>(fresh.kd_context);
   auto nfc=(void(*)(void*,uint32_t,void*,void*,size_t))__loader_dlsym(core,"NfcRKVnxuKZy04KWbdFu71Ou",nullptr);
-  if(!nfc){std::printf("{\"event\":\"templateCapture\",\"installed\":true,\"contextCreated\":true,\"decryptSymbol\":false}\n");return 1;}
-  unsigned char dummy[64]{};nfc(kd,5,dummy,dummy,sizeof(dummy));
+  if(!kd||!nfc){native_key_context_release_fresh(&fresh);std::printf("{\"event\":\"templateCapture\",\"installed\":true,\"contextCreated\":true,\"decryptSymbol\":%s}\n",nfc?"true":"false");return 1;}
+  std::vector<unsigned char> sample(64,0);
+  if(const char* samplePath=getenv("CAPTURE_SAMPLE")){
+   std::ifstream in(samplePath,std::ios::binary);if(!in){native_key_context_release_fresh(&fresh);return 2;}
+   sample.assign(std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>());
+   if(sample.empty()||sample.size()>(1u<<20)){native_key_context_release_fresh(&fresh);return 2;}
+   sample.resize(sample.size()&~size_t(15));
+  }
+  nfc(kd,5,sample.data(),sample.data(),sample.size());
+  if(const char* plaintextPath=getenv("CAPTURE_PLAINTEXT_OUT")){
+   std::ofstream out(plaintextPath,std::ios::binary|std::ios::trunc);out.write(reinterpret_cast<const char*>(sample.data()),sample.size());
+  }
   bool captured=arm64_capture_done();size_t bytes=captured?arm64_capture_write(captureOut):0;
-  std::printf("{\"event\":\"templateCapture\",\"installed\":true,\"contextCreated\":true,\"captured\":%s,\"bytes\":%zu,\"translatedSyscalls\":%u}\n",captured?"true":"false",bytes,android_syscall_count());
+  size_t contentKeyLength=fresh.content_key?std::strlen(fresh.content_key):0;
+  native_key_context_release_fresh(&fresh);
+  std::printf("{\"event\":\"templateCapture\",\"installed\":true,\"contextCreated\":true,\"captured\":%s,\"bytes\":%zu,\"sampleBytes\":%zu,\"contentKeyLength\":%zu,\"translatedSyscalls\":%u}\n",captured?"true":"false",bytes,sample.size(),contentKeyLength,android_syscall_count());
   return captured&&bytes?0:1;
  }
  if(ok && std::string(argv[3])=="--decrypt-fd"){
-  int fd=argc>5?atoi(argv[5]):-1;if(fd<3||fd>64)return 1;native_auth_stage("audio_decryption");std::printf("{\"event\":\"decryptPipeReady\",\"authenticated\":true}\n");std::fflush(stdout);((void(*)(int))(base+0xede0))(fd);close(fd);return 0;
+  int fd=argc>5?atoi(argv[5]):-1;if(fd<3||fd>64)return 1;native_auth_stage("audio_decryption");std::printf("{\"event\":\"decryptPipeReady\",\"authenticated\":true}\n");std::fflush(stdout);int rc=native_decrypt_fd(core,base,fd);close(fd);return rc;
  }
  return ok?0:1;
  }

@@ -376,3 +376,113 @@ The earlier `rc=-15` soak endings were harness termination, not crashes; this SI
 ### Endpoint and product implications
 
 The same-process HTTP prototype demonstrates M4 partially (`/status`, `/token`, `/m3u8`, `/decrypt-sample` validated; web endpoint validation incomplete). `/key` template capture is now technically possible on arm64 at the machine-code level, but x86-compatible `/key` output is not yet available because the state/register mapping is unproven and license-session randomization prevents using old x86 templates as a direct oracle. Productization should therefore expose per-sample native decrypt first, while `/key` remains either x86-wrapper-only or experimental arm64 work.
+
+## Phase 3 checkpoint: stable key contexts and web endpoint parity (2026-11-30)
+
+### FairPlay key-context ownership and bounded reuse
+
+`macos/inkcitrus/native/macos/key_context.cpp` now replaces upstream `wrapper-main`'s fire-and-forget `getKdContext` path for both the bulk decrypt socket and the HTTP `/decrypt-sample` endpoint. It ports the ownership discipline from `wrapper/lite/playback.cpp` to the arm64 runtime:
+
+- `getPersistentKey` results are owning shared pointers and are explicitly released;
+- non-prefetch persistent keys are dropped after `decryptContext` construction, while the prefetch key follows wrapper-lite's retained-key discipline;
+- each `SVFootHillPContext` owner reference is released when a context is discarded;
+- `SVFootHillSessionCtrl::resetAllContexts()` is called when entries are invalidated because the session controller keeps a second reference;
+- contexts are cached in a small LRU keyed by `(adamId, keyUri)`; the default bound is 16 and `NATIVE_KD_LRU` can override it;
+- because `resetAllContexts()` invalidates every kd pointer, the whole cache is reset before acquiring a new context once the bound is reached rather than pretending a single entry can be evicted;
+- all license/context acquisition and `NfcRKVnxuKZy04KWbdFu71Ou` decrypt calls are serialized with one mutex.
+
+The eviction order was adjusted after inspection: reset happens before paying for the next license acquisition, avoiding an otherwise wasted Apple round trip. `native_key_context_acquire_fresh()` is used only by the template-capture probe; its release path resets the controller map after the synchronous capture/decrypt use.
+
+### 45-minute stability soak
+
+The completed soak used two songs, both ALAC and AAC content keys, and the shared prefetch key. The driver repeatedly reused the key lanes, verified plaintext byte-for-byte, slept between small batches, and recorded RSS/CPU. Summary from the private run:
+
+```json
+{
+  "startupSeconds": 2.686,
+  "initialRssKb": 85088,
+  "iterations": 2651,
+  "samples": 21208,
+  "mismatches": 0,
+  "errors": [],
+  "peakRssKb": 85520,
+  "finished": true,
+  "processRc": 0,
+  "wallSeconds": 2704.403,
+  "childCpuSeconds": 20.573,
+  "childCpuPercentOfWall": 0.76
+}
+```
+
+The ndjson stream shows six lanes (`song1-alac-content`, `song1-aac-content`, `song2-alac-content`, `song2-aac-content`, `alac-prefetch`, `aac-prefetch`) with 441–442 batches each. This satisfies the phase-3 stability goal for light-rate use with context reuse. The RSS numbers near the end of the ndjson stream are low because macOS `ps` can no longer report a child after it exits; the in-run peak is the meaningful memory figure.
+
+### Web developer token and endpoint validation
+
+`native_apple_api.cpp` now scrapes the music.apple.com web developer token through host libcurl, like wrapper-lite, rather than relying on the Android storeservices developer token. `native_server.cpp` caches that token in memory and uses it for `/lyrics`, `/webplayback`, and `/license`; the Android token remains only a fallback. Android storefront IDs such as `143465-2,31` are normalized to two-letter MusicKit regions through `storefront_ids.inc` (`cn` for the copied session).
+
+The first host-libcurl implementation crashed inside `libcurl.4.dylib` in a worker thread. Root cause: `curl_easy_setopt` is variadic and several `CURLOPT_*` values require `long`; the macOS prototype initially passed 32-bit `int` through a non-variadic prototype. The prototype was corrected and `CURLOPT_POSTFIELDSIZE` now passes `long`; the crash did not recur.
+
+Validated against the final same-process server on loopback (values deliberately reported as lengths/booleans only):
+
+```text
+/status           code 0, regions ["cn"]
+/token            code 0, region cn, music token length 244
+/m3u8             code 0, signed device-HLS URL length 129
+/lyrics           code 0, lyrics length 4814
+/webplayback      code 0, web HLS URL length 138
+/decrypt-sample   code 0, 10800-byte aligned prefix, plaintext byte-exact
+/license          code 0, Widevine license bytes 717, renew 780, 2 key containers,
+                  1 content key, key ID matches the playlist KID
+```
+
+The `/license` validation was end-to-end rather than a status-code-only test: a temporary Go harness fetched `/webplayback`, parsed the Widevine key URI/KID from the playlist, generated a fresh Widevine L3 challenge with `amcore-go/widevine`, posted it to native `/license`, then verified and parsed the returned license with the same session object. No license, challenge, key, token, signed URL, or media bytes were printed or committed.
+
+`POST /decrypt-sample` now allows a 4 MiB HTTP body so the portable fallback has headroom above the documented 1 MiB minimum.
+
+### arm64 `/key` template status: captured, but not a working Temari template
+
+The same-license capture path was improved so `--capture-template` can consume a real encrypted sample (`CAPTURE_SAMPLE`) and write the plaintext produced by the exact same fresh decrypt context (`CAPTURE_PLAINTEXT_OUT`) while recording the arm64 white-box state. One validated capture had:
+
+```json
+{"captured":true,"bytes":1313168,"sampleBytes":736,"contentKeyLength":604,"translatedSyscalls":26}
+```
+
+`macos/temari-arm64/` is a research harness that parses this private `A64CAP02` capture and tests candidate x86-layout templates with `amcore-go/fairplay` against that exact ciphertext/plaintext pair. Important correction from the first scan: x86 captures show the effective initial `rax` is byte-sized, so the scanner now exhausts all 256 possible byte values instead of only trying register remaps. Results:
+
+```text
+contiguous direct/slice reverse-frame scan: no match, 164352 candidates
+sparse first-table-index alignment scan:    no match, 164608 candidates
+```
+
+The sparse experiment came from statically aligning the first `ctx+0x2ee0` table-index loads in the x86 and arm64 instruction streams. It confirms the instruction sequences are related, but the mapping is not a simple contiguous reversed frame and the first sparse hypothesis is insufficient. Later arm64 table reads copy the table base through many registers, so a complete automatic mapping needs dataflow-aware static analysis or a full arm64 round transliteration.
+
+Conclusion: arm64 `/key` is still **not achieved**. The backend must not expose unverified arm64 captures as x86 `/key` templates. Productization should use `/decrypt-sample` on macOS arm64 until either (a) the x86 logical state slots are mapped into the arm64 frame and proven byte-exact, or (b) an arm64-native Temari implementation is derived and verified.
+
+### In-process login/2FA fake-SDK test
+
+`native_auth_fake_sdk_tests.cpp` implements only the storeservices surface used by `native_auth.cpp`; it uses no real credentials or network. It drives one HSA2 challenge and verifies that the response keeps the username shape, appends a six-digit verification code to the password, and submits the expected response type. Current output:
+
+```json
+{"fakeSdkAccepted":true,"twoFactorRequested":true,"twoFactorSubmitted":true,"challengeCount":1,"passwordShape":true,"userNameShape":true,"responseType":2}
+```
+
+Build and run:
+
+```sh
+cmake --build macos/inkcitrus/build --target native-auth-fake-sdk-tests
+printf '%s\n' '{"method":"verify-code","challenge":1,"code":"001234"}' |
+  macos/inkcitrus/build/native-auth-fake-sdk-tests
+```
+
+This satisfies the design/test-hook part of M5; real login remains untested because credentials are unavailable by design.
+
+### Updated milestone assessment
+
+- M1: achieved.
+- M2: achieved.
+- M3: **not achieved for `/key`/Temari on arm64**; native per-sample decrypt is achieved and byte-exact.
+- M4: substantially achieved on macOS for `/status`, `/token`, `/m3u8`, `/lyrics`, `/webplayback`, `/license`, plus native `/decrypt-sample`; `/key` is intentionally unsupported.
+- M5: fake-SDK in-process login/2FA test hook achieved; real-account login untested.
+- M6: achieved for the specified 45-minute light-rate multi-song soak with reused bounded contexts: zero crashes and zero plaintext mismatches.
+
+Remaining product caveat: concurrent Apple-account use elsewhere can still make lease/license acquisition slow or fail. The 45-minute soak and endpoint validations succeeded under light request rates; contention should be suspected before treating future lease hangs as loader regressions.

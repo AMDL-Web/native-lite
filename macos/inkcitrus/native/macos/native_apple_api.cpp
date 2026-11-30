@@ -46,11 +46,11 @@ CurlEasy::~CurlEasy() {
     }
 }
 
-bool CurlEasy::setOptInt(int opt, int val) {
+bool CurlEasy::setOptInt(int opt, long val) {
     if (!handle) return false;
     void* lib = getCurl();
     if (!lib) return false;
-    typedef int (*curl_easy_setopt_t)(void*, int, int);
+    typedef int (*curl_easy_setopt_t)(void*, int, ...);
     curl_easy_setopt_t setopt = (curl_easy_setopt_t)dlsym(lib, "curl_easy_setopt");
     return setopt && setopt(handle, opt, val) == 0;
 }
@@ -59,7 +59,7 @@ bool CurlEasy::setOptStr(int opt, const char* str) {
     if (!handle) return false;
     void* lib = getCurl();
     if (!lib) return false;
-    typedef int (*curl_easy_setopt_t)(void*, int, const char*);
+    typedef int (*curl_easy_setopt_t)(void*, int, ...);
     curl_easy_setopt_t setopt = (curl_easy_setopt_t)dlsym(lib, "curl_easy_setopt");
     return setopt && setopt(handle, opt, str) == 0;
 }
@@ -482,7 +482,7 @@ bool AppleApi::getLicense(const std::string& adamId,
     curl.setOptInt(CURLOPT_TIMEOUT_MS, 15000);
     curl.setOptStr(CURLOPT_POSTFIELDS, postBody.c_str());
     curl.setOptInt(CURLOPT_POST, 1);
-    curl.setOptInt(CURLOPT_POSTFIELDSIZE, (int)postBody.size());
+    curl.setOptInt(CURLOPT_POSTFIELDSIZE, (long)postBody.size());
 
     CurlSlist headers;
     headers.append(strfmt("Authorization: Bearer %s", devToken.c_str()).c_str());

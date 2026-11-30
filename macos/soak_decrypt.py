@@ -10,12 +10,25 @@ from pathlib import Path
 from native_decrypt import NativeDecryptor, load_pairs
 
 
-def rss_kb(pid):
+def proc_stats(pid):
     try:
-        out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True).strip()
-        return int(out)
+        out = subprocess.check_output(["ps", "-o", "rss=,%cpu=,time=", "-p", str(pid)], text=True).strip().split()
+        rss = int(out[0]) if len(out) > 0 else 0
+        cpu_percent = float(out[1]) if len(out) > 1 else 0.0
+        cpu_seconds = 0.0
+        if len(out) > 2:
+            parts = out[2].split(":")
+            if len(parts) == 3:
+                cpu_seconds = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+            elif len(parts) == 2:
+                cpu_seconds = int(parts[0]) * 60 + float(parts[1])
+        return {"rssKb": rss, "cpuPercentLifetime": cpu_percent, "cpuSeconds": cpu_seconds}
     except Exception:
-        return 0
+        return {"rssKb": 0, "cpuPercentLifetime": 0.0, "cpuSeconds": 0.0}
+
+
+def rss_kb(pid):
+    return proc_stats(pid)["rssKb"]
 
 
 def main():
@@ -68,10 +81,11 @@ def main():
                             raise RuntimeError("plaintext mismatch")
                     dec.close_key()
                     rec["iterations"] += 1
-                    rss = rss_kb(dec.proc.pid)
+                    stats = proc_stats(dec.proc.pid)
+                    rss = stats["rssKb"]
                     rec["peakRssKb"] = max(rec["peakRssKb"], rss)
                     with out.open("a") as f:
-                        f.write(json.dumps({"t": round(time.monotonic() - started, 3), "event": "batch", "label": spec["label"], "iterations": rec["iterations"], "samples": rec["samples"], "rssKb": rss}) + "\n")
+                        f.write(json.dumps({"t": round(time.monotonic() - started, 3), "event": "batch", "label": spec["label"], "iterations": rec["iterations"], "samples": rec["samples"], "rssKb": rss, "cpuSeconds": stats["cpuSeconds"], "cpuPercentLifetime": stats["cpuPercentLifetime"]}) + "\n")
                     time.sleep(args.pause)
                 except Exception as e:
                     rec["errors"].append({"kind": type(e).__name__, "label": spec["label"], "message": str(e)[:200]})
@@ -81,7 +95,9 @@ def main():
         rc, stderr = dec.finish_output()
         rec["processRc"] = rc
         rec["stderrBytes"] = len(stderr)
-        rec["finalRssKb"] = rss_kb(dec.proc.pid) if rc is None else rec.get("finalRssKb", 0)
+        final_stats = proc_stats(dec.proc.pid) if rc is None else {"rssKb": 0, "cpuSeconds": 0.0, "cpuPercentLifetime": 0.0}
+        rec["finalRssKb"] = final_stats["rssKb"]
+        rec["finalCpuSeconds"] = final_stats["cpuSeconds"]
         rec["wallSeconds"] = time.monotonic() - started
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
         rec["childCpuSeconds"] = usage.ru_utime + usage.ru_stime

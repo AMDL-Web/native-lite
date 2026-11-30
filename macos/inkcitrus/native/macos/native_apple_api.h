@@ -38,7 +38,7 @@ struct CurlEasy {
     bool ok;
     CurlEasy();
     ~CurlEasy();
-    bool setOptInt(int opt, int val);
+    bool setOptInt(int opt, long val);
     bool setOptPtr(int opt, void* ptr);
     bool setOptStr(int opt, const char* str);
     bool perform();
