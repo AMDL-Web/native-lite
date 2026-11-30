@@ -29,7 +29,8 @@ void address(char* data,size_t& length,uintptr_t pc){
 }
 void handler(int signal,siginfo_t*,void* context){
  auto state=static_cast<ucontext_t*>(context);uintptr_t pc=state->uc_mcontext->__ss.__pc,frame=state->uc_mcontext->__ss.__fp;
- if(signal==SIGTRAP&&handle_android_syscall(state))return;
+ if(signal==SIGTRAP&&arm64_capture_trace_step(state))return;
+ if(signal==SIGTRAP&&handle_android_syscall(state)){arm64_capture_trace_resume(state);return;}
  if(signal==SIGTRAP&&arm64_capture_handle(state))return;
  char data[16384]{};size_t length=0;char head[240];snprintf(head,sizeof(head),"{\"event\":\"nativeCrash\",\"signal\":%d,\"stage\":\"%s\",\"androidSyscall\":%d,\"translatedSyscalls\":%u,\"frames\":[",signal,stage.load(std::memory_order_relaxed),android_syscall_number(state),android_syscall_count());append(data,length,head);address(data,length,pc);
  for(int i=0;i<30&&frame&&!(frame&7);++i){uintptr_t pair[2]{};mach_vm_size_t copied=0;if(mach_vm_read_overwrite(mach_task_self(),frame,sizeof(pair),reinterpret_cast<mach_vm_address_t>(pair),&copied)!=KERN_SUCCESS||copied!=sizeof(pair))break;

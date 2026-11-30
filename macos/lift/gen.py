@@ -1,0 +1,369 @@
+"""Lift an arm64 marching trace into Go source."""
+import os, sys, re, struct
+def uint32(v): return v & 0xffffffff
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from asm import A, MDA  # arm64 ELF + capstone handle
+from parse import load_trace, load_capture
+
+if len(sys.argv) < 4:
+    raise SystemExit('usage: gen.py TRACE CAPTURE OUTPUT_GO   (see README.md)')
+TRACE, CAP, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
+
+full = load_trace(TRACE)
+cap = load_capture(CAP)[0]
+base = full[0]['pc'] - 0x1e9a98
+# One block body runs from just after the capture site back to it: everything up
+# to and including the next visit is the loop body.
+cut = next((i for i, st in enumerate(full) if st['pc'] - base == 0x1e9a94), None)
+trace = full if cut is None else full[:cut + 1]
+print('trace body:', len(trace), 'instructions of', len(full))
+spBase = cap['sp']; ctxBase = cap['ctxBase']
+FRAME = 0x20000
+
+def reg_num(name):
+    if name in ('sp', 'wsp'): return 31
+    if name in ('xzr', 'wzr'): return 32
+    m = re.fullmatch(r'([wx])(\d+)', name)
+    if not m: raise SystemExit('unhandled reg ' + name)
+    return int(m.group(2))
+
+def is32(name): return name.startswith('w')
+
+def rv(name, xs, sp):
+    r = reg_num(name)
+    if r == 31: return sp
+    if r == 32: return 0
+    v = xs[r]
+    return v & 0xffffffff if is32(name) else v
+
+def split_ops(text):
+    parts, depth, cur = [], 0, ''
+    for ch in text:
+        if ch == '[': depth += 1
+        if ch == ']': depth -= 1
+        if ch == ',' and depth == 0:
+            parts.append(cur.strip()); cur = ''
+        else:
+            cur += ch
+    if cur.strip(): parts.append(cur.strip())
+    return parts
+
+CONDS = {
+    'eq': 'flZ', 'ne': '!flZ', 'cs': 'flC', 'hs': 'flC', 'cc': '!flC', 'lo': '!flC',
+    'mi': 'flN', 'pl': '!flN', 'vs': 'flV', 'vc': '!flV',
+    'hi': 'flC && !flZ', 'ls': '!flC || flZ', 'ge': 'flN == flV', 'lt': 'flN != flV',
+    'gt': '!flZ && flN == flV', 'le': 'flZ || flN != flV', 'al': 'true', 'nv': 'true',
+}
+
+def cond_expr(name):
+    if name not in CONDS: raise SystemExit('unknown condition ' + name)
+    return CONDS[name]
+
+def imm(text):
+    t = text.strip().lstrip('#')
+    neg = t.startswith('-')
+    if neg: t = t[1:]
+    v = int(t, 16) if t.startswith('0x') else int(t)
+    return -v if neg else v
+
+class Region:
+    def __init__(self, name, base):
+        self.name, self.base = name, base
+
+def lib_range():
+    lo, hi = None, None
+    for seg in A.segs:
+        a, b, _ = seg
+        lo = a if lo is None else min(lo, a)
+        hi = b if hi is None else max(hi, b)
+    return lo, hi
+
+LIB_LO, LIB_HI = lib_range()
+
+def classify(ea):
+    if spBase <= ea < spBase + FRAME: return 'frame', spBase
+    if ctxBase <= ea < ctxBase + 0x8000: return 'ctx', ctxBase
+    if LIB_LO <= ea - base < LIB_HI: return 'rodata', LIB_LO
+    return 'blk', None   # the 16-byte block being encrypted/decrypted
+
+lines = []
+keyAddrs = {}
+SNAP_EVERY = int(os.environ.get('LIFT_SNAP', '0'))  # >0 emits register checkpoints for verification
+
+def emit(s): lines.append('    ' + s)
+
+for idx, step in enumerate(trace):
+    if SNAP_EVERY and idx % SNAP_EVERY == 0:
+        lines.append('    if dbg != nil { snap(%d, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30) }' % idx)
+    pc, xs, sp = step['pc'], step['x'], step['sp']
+    insn = list(MDA.disasm(A.read(pc - base, 4), pc - base))[0]
+    mn, ops = insn.mnemonic, insn.op_str
+    parts = split_ops(ops)
+    def dest(name):
+        r = reg_num(name)
+        return ('x%d' % r) if r < 31 else None
+    def widen(expr, name):
+        return '(%s) & 0xffffffff' % expr if is32(name) else expr
+    src = ' // %s %s' % (mn, ops)
+    if mn in ('mov', 'movz', 'movn'):
+        d = parts[0]
+        if parts[1].startswith('#'):
+            v = imm(parts[1])
+            if mn == 'movn': v = ~v & (0xffffffff if is32(d) else 0xffffffffffffffff)
+            emit('%s = %s%s' % (dest(d), widen('0x%x' % (v & 0xffffffffffffffff), d), src))
+        else:
+            emit('%s = %s%s' % (dest(d), widen('x%d' % reg_num(parts[1]), d), src))
+    elif mn == 'movk':
+        d = parts[0]; v = imm(parts[1]); shift = 0
+        for extra in parts[2:]:
+            m2 = re.fullmatch(r'lsl #?(\S+)', extra)
+            if m2: shift = imm('#' + m2.group(1))
+        mask = (0xffff << shift) & (0xffffffff if is32(d) else 0xffffffffffffffff)
+        emit('%s = (%s & 0x%x) | 0x%x%s' % (dest(d), dest(d), ~mask & (0xffffffff if is32(d) else 0xffffffffffffffff), (v & 0xffff) << shift, src))
+    elif mn in ('eor', 'orr', 'and', 'bic', 'ands', 'bics', 'add', 'sub', 'adds', 'subs', 'lsl', 'lsr', 'asr', 'ror'):
+        d = parts[0]
+        dname = dest(d) or 'wzr'
+        def operand(p, size32):
+            p = p.strip()
+            if p.startswith('#'): return '0x%x' % (imm(p) & 0xffffffffffffffff)
+            return 'x%d' % reg_num(p)
+        # forms: Rd, Rn, Rm [, shift #n] | Rd, Rn, #imm [, lsl #n]
+        a = operand(parts[1], is32(d)); b = operand(parts[2], is32(d))
+        shifted = False
+        if len(parts) > 3:
+            m = re.fullmatch(r'(lsl|lsr|asr|ror) #?(\S+)', parts[3])
+            if m:
+                b = '((%s) %s %s)' % (b, {'lsl':'<<','lsr':'>>','asr':'>>','ror':'rot'}[m.group(1)], m.group(2))
+                shifted = True
+        if mn in ('lsl','lsr','asr','ror'):
+            if mn == 'ror': raise SystemExit('ror unsupported')
+            sh = parts[2].strip()
+            sh = str(imm(sh)) if sh.startswith('#') else 'x%d' % reg_num(sh)
+            expr = '(%s %s %s)' % (a, {'lsl':'<<','lsr':'>>','asr':'>>'}[mn], sh)
+        else:
+            op = {'eor':'^','orr':'|','and':'&','bic':'&^','ands':'&','bics':'&^','add':'+','sub':'-','adds':'+','subs':'-'}[mn]
+            expr = '(%s %s %s)' % (a, op, b)
+        if dname == 'wzr' or reg_num(d) == 32:
+            pass
+        else:
+            emit('%s = %s%s' % (dname, widen(expr, d), src))
+        if mn in ('adds', 'subs', 'ands', 'bics'):
+            w32 = '1' if is32(d) else '0'
+            if mn == 'adds':
+                emit('flN, flZ, flC, flV = setFlagsAdd(%s, %s, %s)' % (a, b, w32))
+            elif mn == 'subs':
+                emit('flN, flZ, flC, flV = setFlagsSub(%s, %s, %s)' % (a, b, w32))
+            elif mn == 'ands':
+                emit('flN, flZ, flC, flV = setFlagsAnd(%s, %s, false, %s)' % (a, b, w32))
+            else:
+                emit('flN, flZ, flC, flV = setFlagsAnd(%s, %s, true, %s)' % (a, b, w32))
+    elif mn in ('neg', 'negs', 'mvn'):
+        d = parts[0]
+        src_reg = 'x%d' % reg_num(parts[1])
+        expr = '(0 - %s)' % src_reg if mn != 'mvn' else '(0xffffffffffffffff ^ %s)' % src_reg
+        emit('%s = %s%s' % (dest(d), widen(expr, d), src))
+    elif mn == 'cmp':
+        a = 'x%d' % reg_num(parts[0]); b = 'x%d' % reg_num(parts[1]) if not parts[1].startswith('#') else '0x%x' % (imm(parts[1]) & 0xffffffffffffffff)
+        emit('flN, flZ, flC, flV = setFlagsSub(%s, %s, %d)%s' % (a, b, 1 if parts[0].startswith('w') else 0, src))
+    elif mn == 'ubfx':
+        d, n, lsb, width = parts[0], parts[1], imm(parts[2]), imm(parts[3])
+        emit('%s = (%s >> %d) & 0x%x%s' % (dest(d), 'x%d' % reg_num(n), lsb, (1 << width) - 1, src))
+    elif mn == 'ubfiz':
+        d, n, lsb, width = parts[0], parts[1], imm(parts[2]), imm(parts[3])
+        emit('%s = (%s & 0x%x) << %d%s' % (dest(d), 'x%d' % reg_num(n), (1 << width) - 1, lsb, src))
+    elif mn == 'bfi':
+        d, n, lsb, width = parts[0], parts[1], imm(parts[2]), imm(parts[3])
+        keep = ((1 << width) - 1) << lsb
+        emit('%s = (%s & 0x%x) | ((%s << %d) & 0x%x)%s' % (dest(d), dest(d), ~keep & (0xffffffff if is32(d) else 0xffffffffffffffff), 'x%d' % reg_num(n), lsb, keep, src))
+    elif mn == 'bfxil':
+        d, n, lsb, width = parts[0], parts[1], imm(parts[2]), imm(parts[3])
+        bits = 32 if is32(d) else 64
+        field = ((1 << width) - 1) << lsb
+        emit('%s = ((%s & 0x%x) | (((x%d >> %d) << %d) & 0x%x)) & 0x%x%s' % (dest(d), dest(d), ~field & ((1 << bits) - 1), reg_num(n), lsb, lsb, field, (1 << bits) - 1, src))
+    elif mn == 'extr':
+        d, hi, lo, n = parts[0], parts[1], parts[2], imm(parts[3])
+        bits = 32 if is32(d) else 64
+        expr = '((x%d >> %d) | (x%d << (%d - %d)))' % (reg_num(lo), n, reg_num(hi), bits, n)
+        emit('%s = %s%s' % (dest(d), widen(expr, d), src))
+    elif mn in ('madd', 'msub', 'mul', 'mneg'):
+        d = parts[0]
+        if mn == 'madd':
+            emit('%s = %s%s' % (dest(d), widen('(x%d + x%d * x%d)' % (reg_num(parts[3]), reg_num(parts[1]), reg_num(parts[2])), d), src))
+        elif mn == 'msub':
+            emit('%s = %s%s' % (dest(d), widen('(x%d - x%d * x%d)' % (reg_num(parts[3]), reg_num(parts[1]), reg_num(parts[2])), d), src))
+        elif mn == 'mul':
+            emit('%s = %s%s' % (dest(d), widen('(x%d * x%d)' % (reg_num(parts[1]), reg_num(parts[2])), d), src))
+        else:
+            emit('%s = %s%s' % (dest(d), widen('(0 - x%d * x%d)' % (reg_num(parts[1]), reg_num(parts[2])), d), src))
+    elif mn in ('csel', 'cset', 'cinc', 'csinc', 'cinv', 'cneg'):
+        d = parts[0]
+        if mn == 'csel':
+            cond = parts[3]
+            emit('%s = %s%s' % (dest(d), widen('sel(%s, %s, %s)' % ('x%d' % reg_num(parts[1]), 'x%d' % reg_num(parts[2]), cond_expr(cond)), d), src))
+        elif mn == 'cset':
+            emit('%s = %s%s' % (dest(d), widen('b2i(%s)' % cond_expr(parts[1]), d), src))
+        elif mn == 'cinc':
+            emit('%s = %s%s' % (dest(d), widen('(x%d + b2i(%s))' % (reg_num(parts[1]), cond_expr(parts[2])), d), src))
+        else:
+            raise SystemExit('condition op ' + mn)
+    elif mn in ('ldr', 'str', 'ldrb', 'strb', 'ldrh', 'strh', 'ldrsb', 'ldrsh', 'ldrsw', 'ldur', 'stur'):
+        fields = [f.strip() for f in parts[1][1:-1].split(',')]
+        basereg = fields[0]
+        rest = fields[1:]
+        disp = 0
+        index = None
+        shiftkind = None
+        shiftamt = None
+        for f in rest:
+            if f.startswith('#'):
+                disp = imm(f)
+            elif re.fullmatch(r'(lsl|uxtw|sxtw|sxtx|uxtx)( #?\S+)?', f):
+                shiftkind = f.split()[0]
+                shiftamt = f.split()[1].lstrip('#') if len(f.split()) > 1 else '0'
+            else:
+                index = f
+        bval = rv(basereg, xs, sp)
+        if index is None:
+            ea_obs = bval + disp
+            idxexpr = None
+        else:
+            iv = rv(index, xs, sp)
+            if shiftkind:
+                sh = int(shiftamt, 16 if shiftamt.startswith('0x') else 10)
+                iv = (iv << sh) & 0xffffffffffffffff
+                idxexpr = '(x%d << %d)' % (reg_num(index), sh)
+            else:
+                idxexpr = 'x%d' % reg_num(index)
+            ea_obs = bval + iv
+        region, rbase = classify(ea_obs)
+        if region == 'rodata' and idxexpr is None:
+            widthmap0 = {'ldrb': 1, 'ldrh': 2, 'ldrsw': 4}
+            width0 = widthmap0.get(mn, 4 if is32(parts[0]) else 8)
+            raw = A.read(ea_obs - base, width0)
+            value = int.from_bytes(raw, 'little')
+            emit('%s = 0x%x%s' % (dest(parts[0]), value, src))
+            continue
+        if region == 'rodata':
+            # A jump-table read: its value only selects the next block, and the
+            # trace already followed that path, so fold the observed value.
+            nxt = trace[idx+1] if idx+1 < len(trace) else None
+            r = reg_num(parts[0])
+            value = (nxt['x'][r] if nxt else 0) & 0xffffffffffffffff
+            if mn == 'ldrsw':
+                value = uint32(value)
+                if value & 0x80000000: value -= 1 << 32
+                value &= 0xffffffffffffffff
+            emit('%s = 0x%x%s' % (dest(parts[0]), value, src))
+            continue
+        if idxexpr is None:
+            if region == 'blk':
+                index_src = 'uint64(x%d + %d - m.blkBase)' % (reg_num(basereg), disp)
+            else:
+                index_src = '0x%x' % ((bval + disp) - rbase)
+        else:
+            if region == 'blk':
+                index_src = 'uint64(x%d + %d + %s - m.blkBase)' % (reg_num(basereg), disp, idxexpr)
+            else:
+                index_src = 'uint64(x%d - m.%sBase + %d + %s)' % (reg_num(basereg), region, disp, idxexpr)
+        dname = parts[0]
+        widthmap = {'ldrb': 1, 'strb': 1, 'ldrh': 2, 'strh': 2, 'ldrsb': 1, 'ldrsh': 2, 'ldrsw': 4}
+        width = widthmap.get(mn, 4 if is32(dname) else 8)
+        buf = 'm.%s' % region
+        if mn.startswith('ldr') or mn == 'ldur':
+            if mn == 'ldrsw':
+                expr = 'uint64(int64(int32(ld4(%s, %s))))' % (buf, index_src)
+            elif mn in ('ldrsb', 'ldrsh'):
+                expr = 'uint64(int64(int%d(ld%d(%s, %s)) << %d) >> %d)' % ('8' if width == 1 else '16', width, buf, index_src, 64 - 8*width, 64 - 8*width)
+            else:
+                expr = 'ld%d(%s, %s)' % (width, buf, index_src)
+            emit('%s = %s%s' % (dest(dname), widen(expr, dname), src))
+        else:
+            emit('st%d(%s, %s, x%d)%s' % (width, buf, index_src, reg_num(dname), src))
+        if region == 'blk':
+            keyAddrs[ea_obs] = (ea_obs, width)
+    elif mn == 'adrp':
+        # A page address inside the library: only used to reach a jump table
+        # whose value is folded, so take the observed address.
+        nxt = trace[idx+1] if idx+1 < len(trace) else None
+        r = reg_num(parts[0])
+        value = (nxt['x'][r] if nxt else 0) & 0xffffffffffffffff
+        emit('%s = 0x%x%s' % (dest(parts[0]), value, src))
+    elif mn in ('br', 'bl', 'blr', 'b', 'ret', 'nop'):
+        emit('// control flow: %s %s (trace order is the execution order)' % (mn, ops))
+    else:
+        raise SystemExit('unsupported instruction: %s %s' % (mn, ops))
+
+blkBase = (min(keyAddrs) // 16) * 16 if keyAddrs else 0
+# NOTE: key region base is the observed pointer; record it for the template.
+print('instructions lifted:', len(trace), 'block accesses:', len(keyAddrs), 'blkBase', hex(blkBase))
+print('initial regs captured at pc', hex(trace[0]['pc']), 'sp', hex(trace[0]['sp']))
+
+header = '''// Code generated by lift.py from an arm64 marching trace; DO NOT EDIT.
+package main
+
+func ld1(b []byte, i uint64) uint64 { return uint64(b[i]) }
+func ld2(b []byte, i uint64) uint64 { return uint64(b[i]) | uint64(b[i+1])<<8 }
+func ld4(b []byte, i uint64) uint64 { return uint64(b[i]) | uint64(b[i+1])<<8 | uint64(b[i+2])<<16 | uint64(b[i+3])<<24 }
+func ld8(b []byte, i uint64) uint64 {
+    return uint64(b[i]) | uint64(b[i+1])<<8 | uint64(b[i+2])<<16 | uint64(b[i+3])<<24 |
+        uint64(b[i+4])<<32 | uint64(b[i+5])<<40 | uint64(b[i+6])<<48 | uint64(b[i+7])<<56
+}
+func st1(b []byte, i, v uint64) { b[i] = byte(v) }
+func st2(b []byte, i, v uint64) { b[i] = byte(v); b[i+1] = byte(v >> 8) }
+func st4(b []byte, i, v uint64) {
+    b[i] = byte(v); b[i+1] = byte(v >> 8); b[i+2] = byte(v >> 16); b[i+3] = byte(v >> 24)
+}
+func st8(b []byte, i, v uint64) {
+    st4(b, i, v); st4(b, i+4, v>>32)
+}
+
+type mem struct {
+    frame []byte
+    ctx   []byte
+    blk   []byte
+    spBase, frameBase, ctxBase, blkBase uint64
+}
+
+func (m *mem) reset(frame, ctx []byte) {
+    copy(m.frame, frame)
+    copy(m.ctx, ctx)
+    // the block buffer is provided per block by the caller
+}
+'''
+
+body = []
+body.append('func decryptBlock(m *mem, r *regs, ct []byte) {')
+body.append('    x0, x1, x2, x3, x4, x5, x6, x7 := r.x[0], r.x[1], r.x[2], r.x[3], r.x[4], r.x[5], r.x[6], r.x[7]')
+body.append('    x8, x9, x10, x11, x12, x13, x14, x15 := r.x[8], r.x[9], r.x[10], r.x[11], r.x[12], r.x[13], r.x[14], r.x[15]')
+body.append('    x16, x17, x18, x19, x20, x21, x22, x23 := r.x[16], r.x[17], r.x[18], r.x[19], r.x[20], r.x[21], r.x[22], r.x[23]')
+body.append('    x24, x25, x26, x27, x28, x29, x30 := r.x[24], r.x[25], r.x[26], r.x[27], r.x[28], r.x[29], r.x[30]')
+body.append('    x31 := uint64(0) // sp placeholder')
+body.append('    flN, flZ, flC, flV := false, false, false, false')
+body.append('    _, _, _, _, _, _ = x0, x31, flN, flZ, flC, flV')
+body.extend(lines)
+body.append('    r.x[0], r.x[1], r.x[2], r.x[3], r.x[4], r.x[5], r.x[6], r.x[7] = x0, x1, x2, x3, x4, x5, x6, x7')
+body.append('    r.x[8], r.x[9], r.x[10], r.x[11], r.x[12], r.x[13], r.x[14], r.x[15] = x8, x9, x10, x11, x12, x13, x14, x15')
+body.append('    r.x[16], r.x[17], r.x[18], r.x[19], r.x[20], r.x[21], r.x[22], r.x[23] = x16, x17, x18, x19, x20, x21, x22, x23')
+body.append('    r.x[24], r.x[25], r.x[26], r.x[27], r.x[28], r.x[29], r.x[30] = x24, x25, x26, x27, x28, x29, x30')
+body.append('}')
+
+open(OUT, 'w').write(header + '\n' + '\n'.join(body) + '\n')
+print('wrote', OUT, 'lines', len(body))
+
+# Emit the harness: template data from the capture plus the sample pair.
+import base64, json, os
+spec = {
+    'snapEvery': SNAP_EVERY,
+    'traceSnaps': [{'idx': idx, 'regs': [int(v) for v in trace[idx]['x']]} for idx in range(0, len(trace), SNAP_EVERY)] if SNAP_EVERY else [],
+    'spBase': spBase, 'ctxBase': ctxBase, 'blkBase': blkBase,
+    'entryRegs': [int(v) for v in trace[0]['x']],
+    'entryPC': trace[0]['pc'],
+    'capturePC': cap['pc'],
+    'ctxLen': len(cap['ctx']), 'frameLen': len(cap['stack']),
+}
+dataDir = os.path.join(os.path.dirname(os.path.abspath(OUT)), 'data')
+os.makedirs(dataDir, exist_ok=True)
+open(os.path.join(dataDir, 'spec.json'),'w').write(json.dumps(spec))
+open(os.path.join(dataDir, 'ctx.bin'),'wb').write(cap['ctx'])
+open(os.path.join(dataDir, 'frame.bin'),'wb').write(cap['stack'])
+print('wrote harness data')

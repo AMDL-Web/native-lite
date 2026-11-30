@@ -210,6 +210,7 @@ linker::init();std::unordered_map<std::string,void*> libc={
   void* lskd=__loader_dlopen((std::string(argv[1])+"/libCoreLSKD.so").c_str(),RTLD_NOW,nullptr);
   uintptr_t lskdBase=lskd?linker::get_library_base(lskd):0;
   if(!lskdBase||!arm64_capture_install(lskdBase+0x1e9a94)){std::printf("{\"event\":\"templateCapture\",\"installed\":false}\n");return 1;}
+  bool traceOpen=arm64_capture_trace_open();
   if(!native_key_contexts_init(core,base)){std::printf("{\"event\":\"templateCapture\",\"installed\":true,\"contextCreated\":false,\"reason\":\"key_context_bridge\"}\n");return 1;}
   NativeFreshKeyContext fresh{};
   if(!native_key_context_acquire_fresh(captureAdam,captureUri,&fresh)||!fresh.kd_context){std::printf("{\"event\":\"templateCapture\",\"installed\":true,\"contextCreated\":false}\n");return 1;}
@@ -227,10 +228,11 @@ linker::init();std::unordered_map<std::string,void*> libc={
   if(const char* plaintextPath=getenv("CAPTURE_PLAINTEXT_OUT")){
    std::ofstream out(plaintextPath,std::ios::binary|std::ios::trunc);out.write(reinterpret_cast<const char*>(sample.data()),sample.size());
   }
+  bool traceClosed=traceOpen?arm64_capture_trace_close():false;
   bool captured=arm64_capture_done();size_t bytes=captured?arm64_capture_write(captureOut):0;
   size_t contentKeyLength=fresh.content_key?std::strlen(fresh.content_key):0;
   native_key_context_release_fresh(&fresh);
-  std::printf("{\"event\":\"templateCapture\",\"installed\":true,\"contextCreated\":true,\"captured\":%s,\"bytes\":%zu,\"sampleBytes\":%zu,\"contentKeyLength\":%zu,\"translatedSyscalls\":%u}\n",captured?"true":"false",bytes,sample.size(),contentKeyLength,android_syscall_count());
+  std::printf("{\"event\":\"templateCapture\",\"installed\":true,\"contextCreated\":true,\"captured\":%s,\"bytes\":%zu,\"sampleBytes\":%zu,\"contentKeyLength\":%zu,\"traceClosed\":%s,\"translatedSyscalls\":%u}\n",captured?"true":"false",bytes,sample.size(),contentKeyLength,traceClosed?"true":"false",android_syscall_count());
   return captured&&bytes?0:1;
  }
  if(ok && std::string(argv[3])=="--decrypt-fd"){

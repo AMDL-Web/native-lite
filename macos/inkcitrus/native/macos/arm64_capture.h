@@ -7,3 +7,11 @@ bool arm64_capture_install(uintptr_t address);
 bool arm64_capture_handle(ucontext_t* context);
 bool arm64_capture_done();
 size_t arm64_capture_write(const char* path);
+
+// Marching tracer: from the capture site on, the thread runs one instruction at
+// a time by moving a brk breakpoint ahead of it, so the executed path of the
+// obfuscated round chain can be recorded without ptrace or debug entitlements.
+bool arm64_capture_trace_open();
+bool arm64_capture_trace_step(ucontext_t* context); // returns true when it handled the trap
+bool arm64_capture_trace_resume(ucontext_t* context); // re-arm after another handler advanced pc
+bool arm64_capture_trace_close();

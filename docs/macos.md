@@ -811,3 +811,25 @@ Residual risks (unchanged or newly measured):
 - macOS reports guest-image pages as reclaimable file-backed memory, so RSS can
   fall after a long run (85 MB -> 24 MB here). Use the peak (87 MB) as the
   memory figure, not the last sample.
+
+### arm64 `/key` by lifting the executed path (2026-12-01)
+
+The x86-template mapping stayed blocked, so the arm64 white-box routine is now
+lifted instead of translated positionally. `macos/lift/` holds the tooling: a
+marching tracer in `arm64_capture.cpp` (one `brk` kept one instruction ahead of
+the guest thread, register file recorded at every step, branch decisions made in
+the handler from the real registers and flags, instructions never emulated), a
+generator that turns one block of that trace into Go, and a harness that checks
+the result against plaintext produced by the same runtime.
+
+Evidence: the executed instruction sequence of a block is identical across
+samples (zero-filled and random ciphertext) and across the four blocks of a
+64-byte sample; 782 of the 815 memory accesses per block land in the captured
+frame, 16 are the 16-byte block buffer, one is a folded jump-table read, and
+nothing else is touched. The lifted Go loop over four blocks reproduces the
+runtime's plaintext byte for byte.
+
+A macOS template is therefore `ctx` (0x8000) + the frame image (0x20000) + the
+register file at the capture site, decrypted by plain Go: no VM, no Rosetta and
+no per-sample RPC. Wiring it into `/key`, `amcore-go/fairplay` and the
+ground-truth harness is the next step.

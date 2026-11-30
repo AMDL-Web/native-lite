@@ -1,0 +1,70 @@
+# macos/lift — arm64 `/key` without a VM, by lifting the executed path
+
+The macOS arm64 backend could not serve `/key`: the template wrapper-lite captures
+is an x86-64 stack image, and no byte permutation of the arm64 frame maps onto it.
+
+This directory takes a different route. The arm64 white-box routine is obfuscated
+straight-line code (a jump table dispatches between a few variants), so instead of
+guessing its control flow we record it:
+
+1. `arm64_capture.cpp` keeps one `brk` one instruction ahead of the guest thread,
+   records the register file at every step, restores the real instruction, decodes
+   where execution continues (the handler has the registers and flags, so it can
+   decide branches itself) and patches that address. Every instruction runs
+   natively; nothing is emulated. `CAPTURE_TRACE` names the trace file, and
+   `CAPTURE_TRACE_PAST_CAPTURE=1` keeps marching through block boundaries.
+2. `gen.py` parses one block of that trace, decodes each instruction with Capstone
+   and emits Go: registers become local variables, stack slots become one frame
+   slice, `ctx` becomes one table slice, and the 16-byte in/out block is a caller
+   provided buffer. Control flow is dropped — the trace order is the execution
+   order, which is sound because consecutive blocks and different samples execute
+   the identical instruction sequence (verified below).
+3. The generated Go decrypts a 16-byte block per call, carrying the frame and
+   registers forward, which is exactly how the runtime loops over a sample.
+
+A template is therefore `ctx` (0x8000) + the frame image (0x20000) + the register
+file at the capture site, and decryption is plain Go — no VM, no Rosetta, no
+per-sample RPC.
+
+## Reproduce
+
+```sh
+# 1. one capture with a marching trace over several blocks
+cd ../inkcitrus/build
+CAPTURE_ADAM=<id> CAPTURE_URI=skd://… CAPTURE_OUT=/tmp/cap.bin \
+CAPTURE_SAMPLE=/tmp/sample.bin CAPTURE_PLAINTEXT_OUT=/tmp/plain.bin \
+CAPTURE_TRACE=/tmp/trace.bin CAPTURE_TRACE_PAST_CAPTURE=1 \
+./core-loader ../native/macos/android-arm64 wrapper-main --capture-template <session-dir>
+
+# 2. lift the first block body
+python3 ../lift/gen.py /tmp/trace.bin /tmp/cap.bin /tmp/run/lifted.go
+#    (needs pyelftools + capstone; writes ctx/frame/spec next to lifted.go)
+
+# 3. verify byte-exactly against the plaintext the same runtime produced
+cp ../lift/harness.go.txt /tmp/run/main.go   # expect /tmp/run/data/*
+cd /tmp/run && go mod init lift && go build -o liftprog . && \
+  ./liftprog /tmp/sample.bin /tmp/plain.bin    # prints PASS
+```
+
+`LIFT_SNAP=1` makes the generator emit per-instruction register checkpoints; the
+harness then reports the first instruction whose lifted state diverges from the
+trace, which is how the lifter was debugged (`LIFT_DEBUG=1`).
+
+## Evidence
+
+* The instruction sequence of one block is identical for a zero sample and for a
+  random one, and identical across the four blocks of a 64-byte sample
+  (`multi.bin`: block bodies 4417 instructions each, byte-identical), so lifting
+  one body covers every block and every sample.
+* Lifting 4417 instructions and looping over four blocks reproduces the runtime's
+  plaintext for a random 64-byte input byte for byte (`PASS`, 0 mismatches).
+* 815 memory accesses per block: 782 land in the captured frame, 16 are the block
+  buffer, 1 is a jump table in the library image (folded), and nothing else — the
+  template needs no heap beyond the frame image and the ctx table.
+
+## Not done yet
+
+* Wiring into `amcore-go/fairplay` and the macOS backend's `/key`, `/status`
+  capabilities and a ground-truth/soak run.
+* Trimming the template to the frame slots the lifted code actually reads.
+* Performance measurement of the lifted code against the x86 Temari path.
