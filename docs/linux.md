@@ -673,3 +673,23 @@ answered normally right after that probe.
 
 - The guest's own log is available through `queue_trace_harness`'s hooks; treat
   its output as secret (device GUIDs, ADI material, tokens).
+
+### Phase 5 close-out
+
+Commits: `a3366e2` (absolute session directory — the fix), `21d1f49`
+(`/decrypt-sample` + groundtruth/soak harness), `df0d30f` (shared
+`absolute_dir()` for every entry point), `1db7f23` (SIGABRT recovery points +
+bounded playback mutex), `a10aeb1` (retry after recovery), `21f1547` (no unlock
+in the m3u8 guard), `7b229d9` (retry on completed-but-failed calls, recovery
+throttle).
+
+Operational notes for whoever wires this into wrapper-manager:
+
+- `--base-dir` must be writable: the guest creates `<base_dir>/mpl_db/` and keeps
+  the account store and URL bag cache there. The server now resolves a relative
+  path and refuses an unwritable directory instead of starting into a hang.
+- one process per account, guest calls serialised (already enforced), and a
+  supervisor that restarts on exit: a lease reacquisition takes a few seconds and
+  the process serves 503/504 for the endpoints that need the guest while it runs.
+- `linux/groundtruth` is duplicated from `windows/groundtruth`; a `common/`
+  harness would remove the copy (the macOS worker has started one).
