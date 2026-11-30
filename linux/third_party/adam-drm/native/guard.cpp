@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <csignal>
 #include <exception>
+#include <pthread.h>
 
 extern "C" {
 #include "drm_lib.h"
@@ -94,6 +95,147 @@ extern "C" void *aml_open_kd_ctx_guarded(const char *adam, const char *uri)
         fflush(stderr);
     }
 
+    g_recovery_valid = false;
+    sigaction(SIGABRT, &old_sa, nullptr);
+    return result;
+}
+
+/* Lease reacquisition (the recovery worker's refresh_decrypt_ctx()) is the
+ * other place Apple code can throw with no recovery point: it requests a new
+ * playback lease from the network.  Arm the guard there as well. */
+extern "C" void refresh_decrypt_ctx(void);
+
+extern "C" int aml_recover_refresh_guarded(void)
+{
+    struct sigaction sa{}, old_sa{};
+    sa.sa_handler = sigabrt_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NODEFER;
+    sigaction(SIGABRT, &sa, &old_sa);
+
+    g_recovery_valid = true;
+    if (sigsetjmp(g_recovery_jmp, 1) != 0) {
+        g_recovery_valid = false;
+        mygo_native_diagnostic("guard_abort", SIGABRT);
+        fprintf(stderr, "[guard] lease refresh: SVError escaped\n");
+        fflush(stderr);
+        sigaction(SIGABRT, &old_sa, nullptr);
+        return -1;
+    }
+    try {
+        refresh_decrypt_ctx();
+    } catch (const std::exception &e) {
+        mygo_native_diagnostic("guard_cpp_exception", 1);
+        fprintf(stderr, "[guard] lease refresh exception: %s\n", e.what());
+        fflush(stderr);
+    } catch (...) {
+        mygo_native_diagnostic("guard_cpp_exception", 2);
+        fprintf(stderr, "[guard] lease refresh: unknown C++ exception\n");
+        fflush(stderr);
+    }
+    g_recovery_valid = false;
+    sigaction(SIGABRT, &old_sa, nullptr);
+    return 0;
+}
+
+/* Decrypt and key capture run Apple code that throws SVError when its key
+ * context has gone stale (a new lease invalidates every content key context).
+ * Without a recovery point that exception reaches the bionic terminate handler
+ * and aborts the whole process — observed after ~11 minutes of continuous
+ * /key + /decrypt-sample traffic on Linux, on the first request after the
+ * playback lease rotated.  Both entry points therefore arm the same SIGABRT
+ * recovery point as aml_open_kd_ctx_guarded, and report failure instead of
+ * dying.  The failing call is serialised by g_fp_call_mutex in drm_lib.c; a
+ * siglongjmp skips its unlock, so the guard releases it on the recovery path
+ * (the mutex is held by this thread: drm_lib takes it before touching Apple
+ * code). */
+extern pthread_mutex_t g_fp_call_mutex;
+extern "C" void drm_lib_schedule_recovery(int code);
+
+static void unlock_after_recovery()
+{
+    /* drm_lib takes g_fp_call_mutex before any Apple call, and only the thread
+     * inside the call can reach this recovery point, so this thread owns it.
+     * siglongjmp skipped the matching unlock; release it here or every later
+     * FairPlay call would block forever. */
+    pthread_mutex_unlock(&g_fp_call_mutex);
+}
+
+extern "C" int aml_decrypt_sample_guarded(const char *adam, const char *uri,
+                                          uint8_t *sample, uint32_t size)
+{
+    struct sigaction sa{}, old_sa{};
+    sa.sa_handler = sigabrt_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NODEFER;
+    sigaction(SIGABRT, &sa, &old_sa);
+
+    int result = -1;
+    g_recovery_valid = true;
+    if (sigsetjmp(g_recovery_jmp, 1) != 0) {
+        g_recovery_valid = false;
+        mygo_native_diagnostic("guard_abort", SIGABRT);
+        unlock_after_recovery();
+        fprintf(stderr, "[guard] decrypt: SVError escaped (stale key context), scheduling "
+                        "lease recovery\n");
+        fflush(stderr);
+        drm_lib_schedule_recovery(-1);
+        sigaction(SIGABRT, &old_sa, nullptr);
+        return -1;
+    }
+    try {
+        result = drm_lib_decrypt_sample(adam, uri, sample, size);
+    } catch (const std::exception &e) {
+        mygo_native_diagnostic("guard_cpp_exception", 1);
+        fprintf(stderr, "[guard] decrypt exception: %s\n", e.what());
+        fflush(stderr);
+        result = -1;
+    } catch (...) {
+        mygo_native_diagnostic("guard_cpp_exception", 2);
+        fprintf(stderr, "[guard] decrypt: unknown C++ exception\n");
+        fflush(stderr);
+        result = -1;
+    }
+    g_recovery_valid = false;
+    sigaction(SIGABRT, &old_sa, nullptr);
+    return result;
+}
+
+extern "C" int aml_key_capture_guarded(const char *adam, const char *uri,
+                                       drm_key_capture_t *out)
+{
+    struct sigaction sa{}, old_sa{};
+    sa.sa_handler = sigabrt_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NODEFER;
+    sigaction(SIGABRT, &sa, &old_sa);
+
+    int result = -1;
+    g_recovery_valid = true;
+    if (sigsetjmp(g_recovery_jmp, 1) != 0) {
+        g_recovery_valid = false;
+        mygo_native_diagnostic("guard_abort", SIGABRT);
+        unlock_after_recovery();
+        fprintf(stderr, "[guard] key capture: SVError escaped (stale key context), scheduling "
+                        "lease recovery\n");
+        fflush(stderr);
+        drm_lib_schedule_recovery(-1);
+        sigaction(SIGABRT, &old_sa, nullptr);
+        return -1;
+    }
+    try {
+        result = drm_lib_get_key_capture(adam, uri, out);
+    } catch (const std::exception &e) {
+        mygo_native_diagnostic("guard_cpp_exception", 1);
+        fprintf(stderr, "[guard] key capture exception: %s\n", e.what());
+        fflush(stderr);
+        result = -1;
+    } catch (...) {
+        mygo_native_diagnostic("guard_cpp_exception", 2);
+        fprintf(stderr, "[guard] key capture: unknown C++ exception\n");
+        fflush(stderr);
+        result = -1;
+    }
     g_recovery_valid = false;
     sigaction(SIGABRT, &old_sa, nullptr);
     return result;

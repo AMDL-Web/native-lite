@@ -63,6 +63,9 @@
 #include <vector>
 
 extern "C" void refresh_decrypt_ctx(void);
+/* Armed recovery point for the refresh itself; falls back to the plain call on
+ * builds that do not link the guard. */
+extern "C" int aml_recover_refresh_guarded(void) __attribute__((weak));
 extern "C" int  is_preshare_ctx_ready(void);
 extern "C" void handle(int fd);
 
@@ -192,7 +195,8 @@ static void recovery_worker()
 
         // Single-threaded by design: the worker is the only caller of
         // refresh_decrypt_ctx().  No other code path calls it directly.
-        refresh_decrypt_ctx();
+        if (aml_recover_refresh_guarded) aml_recover_refresh_guarded();
+        else refresh_decrypt_ctx();
 
         // ── Evaluate success ────────────────────────────────────────────────
         // is_preshare_ctx_ready() reads preshareCtx under g_ctx_mutex (main.c).
@@ -267,6 +271,15 @@ extern "C" uint8_t handle_key_request_cpp(int fd) {
 // CONTRACT: return as fast as possible.  Do NOT call any library function,
 // perform I/O, or acquire any lock that the lease manager might also hold.
 // ---------------------------------------------------------------------------
+
+/* Lease recovery can also be triggered from outside the lease callbacks: when a
+ * key context turns out to be stale (the guest throws SVError "Invalid CKC"),
+ * the only cure is the same refresh cycle a playback error starts.  Kept as a
+ * thin C wrapper so drm_lib/guard code never needs the recovery internals. */
+extern "C" void drm_lib_schedule_recovery(int code)
+{
+    schedule_recovery(code);
+}
 
 static void endLeaseCb(int const &c)
 {

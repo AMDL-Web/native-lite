@@ -42,6 +42,7 @@ typedef char *(*get_account_fn)(void);
 typedef int (*key_capture_fn)(const char *, const char *, drm_key_capture_t *);
 typedef void (*key_capture_free_fn)(drm_key_capture_t *);
 typedef int (*decrypt_sample_fn)(const char *, const char *, uint8_t *, uint32_t);
+typedef int (*recovery_active_fn)(void);
 typedef const char *(*last_error_fn)(void);
 
 static backend_init_fn p_backend_init;
@@ -51,6 +52,7 @@ static get_account_fn p_get_account;
 static key_capture_fn p_key_capture;
 static key_capture_free_fn p_key_capture_free;
 static decrypt_sample_fn p_decrypt_sample;
+static recovery_active_fn p_recovery_active;
 static last_error_fn p_last_error;
 
 static std::string g_runtime_dir;
@@ -60,7 +62,7 @@ static std::string g_region;
 static std::string g_android_dev_token;
 static std::string g_web_dev_token;
 static std::mutex g_tokens_mutex;
-static std::mutex g_playback_mutex;
+static std::timed_mutex g_playback_mutex;
 static std::atomic<time_t> g_music_token_refreshed_at{0};
 static std::atomic<time_t> g_next_token_refresh_at{0};
 
@@ -87,7 +89,19 @@ static bool guest_call_bounded(const char *what, Fn fn, int timeout_ms = -1)
 {
     if (timeout_ms <= 0) timeout_ms = g_guest_call_timeout_ms;
     if (g_guest_stuck.load()) return false;
-    g_playback_mutex.lock();
+    /* A lease refresh invalidates every key context; serving a guest call in the
+     * middle of one returns stale keys or aborts the runtime. */
+    if (p_recovery_active && p_recovery_active()) {
+        fprintf(stderr, "[INFO] guest call %s skipped: lease recovery in progress\n", what);
+        return false;
+    }
+    /* Bounded: an abandoned guest call keeps this mutex locked forever, and an
+     * unbounded lock here would park every request thread and saturate the HTTP
+     * worker pool (observed as ECONNREFUSED from the client at ~11 minutes). */
+    if (!g_playback_mutex.try_lock_for(std::chrono::milliseconds(timeout_ms))) {
+        fprintf(stderr, "[ERROR] guest call %s: playback mutex busy for %d ms\n", what, timeout_ms);
+        return false;
+    }
     if (g_guest_stuck.load()) {
         g_playback_mutex.unlock();
         return false;
@@ -586,12 +600,19 @@ int main(int argc, char **argv) {
     void *lib = dlopen(client.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!lib) { fprintf(stderr, "dlopen client failed: %s\n", dlerror()); return 1; }
     p_backend_init = (backend_init_fn)must_sym(lib, "hybris_backend_init");
-    p_drm_init = (drm_init_fn)must_sym(lib, "drm_lib_init");
+    p_drm_init = (drm_init_fn)dlsym(lib, "aml_lib_init_guarded");
+    if (!p_drm_init) p_drm_init = (drm_init_fn)must_sym(lib, "drm_lib_init");
     p_get_m3u8 = (get_m3u8_fn)must_sym(lib, "drm_lib_get_m3u8");
     p_get_account = (get_account_fn)must_sym(lib, "drm_lib_get_account");
-    p_key_capture = (key_capture_fn)must_sym(lib, "drm_lib_get_key_capture");
+    /* The guarded wrappers arm a SIGABRT recovery point: Apple throws SVError
+     * when a key context is stale, and without one the bionic terminate handler
+     * aborts the process. */
+    p_key_capture = (key_capture_fn)dlsym(lib, "aml_key_capture_guarded");
+    if (!p_key_capture) p_key_capture = (key_capture_fn)must_sym(lib, "drm_lib_get_key_capture");
     p_key_capture_free = (key_capture_free_fn)must_sym(lib, "drm_lib_key_capture_free");
-    p_decrypt_sample = (decrypt_sample_fn)must_sym(lib, "drm_lib_decrypt_sample");
+    p_decrypt_sample = (decrypt_sample_fn)dlsym(lib, "aml_decrypt_sample_guarded");
+    if (!p_decrypt_sample) p_decrypt_sample = (decrypt_sample_fn)must_sym(lib, "drm_lib_decrypt_sample");
+    p_recovery_active = (recovery_active_fn)dlsym(lib, "drm_lib_is_recovery_active");
     p_last_error = (last_error_fn)must_sym(lib, "drm_lib_last_error");
 
     if (p_backend_init(linker.c_str(), lib64.c_str(), core.c_str()) != 0) {
