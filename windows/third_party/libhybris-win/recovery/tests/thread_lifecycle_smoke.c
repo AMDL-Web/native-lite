@@ -61,6 +61,7 @@ static int (SYSV *pkey_create)(pthread_key_t *, void (*)(void *));
 static int (SYSV *pkey_delete)(pthread_key_t);
 static int (SYSV *psetspecific)(pthread_key_t, const void *);
 static void *(SYSV *pgetspecific)(pthread_key_t);
+static char *(SYSV *pstrerror)(int);
 
 static DWORD handle_count(void)
 {
@@ -75,18 +76,29 @@ static void *SYSV worker_sleep_ret(void *arg) { Sleep(120); return arg; }
 static void *SYSV worker_touch_key(void *arg)
 {
     /* arg: pthread_key_t value through a pointer; the value is heap memory
-     * that only the destructor may free. */
+     * that only the destructor may free.  Also simulate an uninitialized
+     * bionic libc.so TLS key (key 0, e.g. __bionic_tls_strerror_key) writing
+     * "Unknown error 58" — it must be rejected and never clobber key k. */
     void *keyinfo = arg;
     pthread_key_t k = *(pthread_key_t *)keyinfo;
     void *mem = malloc(32);
     memset(mem, 0x5a, 32);
     psetspecific(k, mem);
+    int rc0 = psetspecific((pthread_key_t)0, "Unknown error 58");
+    if (rc0 != 22 || pgetspecific((pthread_key_t)0) != NULL || pgetspecific(k) != mem) {
+        return (void *)(uintptr_t)1;
+    }
     return NULL;
 }
 
 static int g_dtor_calls;
+static int g_dtor_bad_value;
 static void SYSV tls_dtor(void *value)
 {
+    if (!value || ((unsigned char *)value)[0] != 0x5a) {
+        g_dtor_bad_value++;
+        return;
+    }
     free(value);
     g_dtor_calls++;
 }
@@ -109,6 +121,7 @@ int main(void)
     pkey_delete = R("pthread_key_delete");
     psetspecific = R("pthread_setspecific");
     pgetspecific = R("pthread_getspecific");
+    pstrerror = R("strerror");
     if (g_fail) { printf("%d hooks missing; aborting\n", g_fail); return 2; }
 
     /* attr round-trip: bionic JOINABLE=0 / DETACHED=1 must survive the
@@ -168,18 +181,24 @@ int main(void)
     Sleep(200);
     CHECK(pjoin(tid2, NULL) != 0, "join of a detached thread fails");
 
-    /* 5. TLS destructor bridging: the SysV destructor must run at thread exit. */
+    /* 5. TLS destructor bridging + key-0 reservation + strerror hook. */
     pthread_key_t key = 0;
     g_dtor_calls = 0;
-    CHECK(pkey_create(&key, (void (*)(void *))tls_dtor) == 0, "key_create with destructor");
+    g_dtor_bad_value = 0;
+    CHECK(pkey_create(&key, (void (*)(void *))tls_dtor) == 0 && key > 0, "key_create returns non-zero key");
+    CHECK(pkey_delete((pthread_key_t)0) == 22, "key_delete(0) rejected with EINVAL");
+    CHECK(psetspecific((pthread_key_t)0, "Unknown error 58") == 22, "setspecific(0) rejected with EINVAL");
+    CHECK(pgetspecific((pthread_key_t)0) == NULL, "getspecific(0) returns NULL");
+    const char *es58 = pstrerror(58);
+    CHECK(es58 != NULL && es58[0] != '\0', "strerror(58) hooked and non-empty");
     pthread_key_t keycopy = key;
     uintptr_t tid3 = 0;
     pattr_setdetachstate(&attr, B_PTHREAD_CREATE_JOINABLE);
     CHECK(pcreate(&tid3, &attr, (guest_start_fn)worker_touch_key, &keycopy) == 0, "create key-touching thread");
     void *ret = NULL;
-    CHECK(pjoin(tid3, &ret) == 0, "join key-touching thread");
+    CHECK(pjoin(tid3, &ret) == 0 && ret == NULL, "join key-touching thread (key 0 did not clobber real key)");
     Sleep(100);
-    CHECK(g_dtor_calls == 1, "SysV TLS destructor ran at thread exit");
+    CHECK(g_dtor_calls == 1 && g_dtor_bad_value == 0, "SysV TLS destructor ran cleanly with intact value");
     pkey_delete(key);
 
     printf("%s (%d failures in %d checks)\n", g_fail ? "FAIL" : "PASS", g_fail, g_n);
