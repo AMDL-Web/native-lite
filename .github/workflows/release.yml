@@ -1,0 +1,404 @@
+name: Release native-runtime
+
+# Builds self-contained native-runtime archives for darwin-arm64, linux-amd64,
+# and windows-amd64 (fetching checksum-pinned Android .so libraries only during
+# packaging; zero proprietary binaries are tracked in git).
+#
+# - pull_request: builds and verifies all three archives without publishing.
+# - push to main: publishes a commit-pinned release `runtime-<commit12>` when
+#   runtime sources or this workflow changed.
+# - push of v* tag: publishes a versioned release (prerelease if suffixed).
+# - workflow_dispatch: publishes with the given tag, or `runtime-<commit12>`.
+on:
+  pull_request:
+    paths:
+      - 'common/**'
+      - 'linux/**'
+      - 'macos/**'
+      - 'windows/**'
+      - '.github/workflows/release.yml'
+  push:
+    branches: ['main']
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag (defaults to runtime-<commit12>)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: Plan build
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether runtime sources changed
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          BEFORE_SHA: ${{ github.event.before }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "push" ] || [ "$REF_TYPE" = "tag" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "$(git diff --name-only "$BEFORE_SHA..$COMMIT_SHA" -- \
+            common linux macos windows .github/workflows/release.yml)" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No runtime source changes in $BEFORE_SHA..$COMMIT_SHA; skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-linux-amd64:
+    name: Build linux-amd64
+    needs: plan
+    if: needs.plan.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify no proprietary .so files are tracked in git
+        run: test -z "$(git ls-files '*.so')"
+
+      - name: Build and package linux-amd64 runtime
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/linux-work"
+          RT="$RUNNER_TEMP/linux-rt"
+          PKG="$RUNNER_TEMP/linux-pkg"
+          STAGE="$RUNNER_TEMP/linux-stage"
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$STAGE" "$OUT"
+
+          bash linux/scripts/build-linux-amd64.sh "$WORK" "$RT"
+          bash linux/scripts/package-linux-amd64.sh "$RT" download "$PKG"
+
+          mv "$PKG/native-lite-linux-amd64" "$STAGE/native-runtime"
+          chmod 755 "$STAGE/native-runtime/native-lite-server"
+          (cd "$STAGE/native-runtime" && sha256sum --check SHA256SUMS)
+
+          for rel in \
+            native-lite-server \
+            libdrm_client.so \
+            libhybris-core.so \
+            hybris-linker/q.so \
+            rootfs/system/lib64/libCoreFP.so \
+            rootfs/system/lib64/libdl.so \
+            SHA256SUMS; do
+            test -f "$STAGE/native-runtime/$rel" || { echo "missing $rel" >&2; exit 1; }
+          done
+
+          (cd "$STAGE" && zip -q -r "$OUT/native-runtime-linux-amd64.zip" native-runtime)
+          (cd "$OUT" && sha256sum native-runtime-linux-amd64.zip > native-runtime-linux-amd64.zip.sha256)
+
+          listing=$(unzip -Z "$OUT/native-runtime-linux-amd64.zip")
+          echo "$listing" | grep -qE "^-rwxr-xr-x .* native-runtime/native-lite-server$" || {
+            echo "native-runtime/native-lite-server missing +x in zip" >&2
+            exit 1
+          }
+          (cd "$OUT" && sha256sum --check native-runtime-linux-amd64.zip.sha256)
+          ls -lh "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-runtime-linux-amd64
+          path: ${{ runner.temp }}/out/native-runtime-linux-amd64.zip*
+          retention-days: 1
+
+  build-darwin-arm64:
+    name: Build darwin-arm64
+    needs: plan
+    if: needs.plan.outputs.should_build == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify no proprietary .so files are tracked in git
+        run: test -z "$(git ls-files '*.so')"
+
+      - name: Build and package darwin-arm64 runtime
+        run: |
+          set -euo pipefail
+          BUILD="$RUNNER_TEMP/macos-build"
+          PKG="$RUNNER_TEMP/macos-pkg"
+          STAGE="$RUNNER_TEMP/macos-stage"
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$STAGE" "$OUT"
+
+          bash macos/scripts/build-macos-arm64.sh "$BUILD"
+          bash macos/scripts/package-macos-arm64.sh "$BUILD" download "$PKG"
+
+          mv "$PKG/native-lite-macos-arm64" "$STAGE/native-runtime"
+          chmod 755 "$STAGE/native-runtime/native-lite-server"
+          # package-macos-arm64.sh already ad-hoc signs native-lite-server before
+          # writing SHA256SUMS; verify both signature and internal checksums intact.
+          codesign --verify --strict "$STAGE/native-runtime/native-lite-server"
+          (cd "$STAGE/native-runtime" && shasum -a 256 -c SHA256SUMS)
+
+          for rel in \
+            native-lite-server \
+            runtime/wrapper-main \
+            runtime/libCoreFP.so \
+            SHA256SUMS; do
+            test -f "$STAGE/native-runtime/$rel" || { echo "missing $rel" >&2; exit 1; }
+          done
+
+          (cd "$STAGE" && zip -q -r "$OUT/native-runtime-darwin-arm64.zip" native-runtime)
+          (cd "$OUT" && shasum -a 256 native-runtime-darwin-arm64.zip > native-runtime-darwin-arm64.zip.sha256)
+
+          listing=$(unzip -Z "$OUT/native-runtime-darwin-arm64.zip")
+          echo "$listing" | grep -qE "^-rwxr-xr-x .* native-runtime/native-lite-server$" || {
+            echo "native-runtime/native-lite-server missing +x in zip" >&2
+            exit 1
+          }
+          (cd "$OUT" && shasum -a 256 -c native-runtime-darwin-arm64.zip.sha256)
+          ls -lh "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-runtime-darwin-arm64
+          path: ${{ runner.temp }}/out/native-runtime-darwin-arm64.zip*
+          retention-days: 1
+
+  build-windows-amd64:
+    name: Build windows-amd64
+    needs: plan
+    if: needs.plan.outputs.should_build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            make
+            python
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-make
+
+      - name: Verify no proprietary .so files are tracked in git
+        shell: bash
+        run: test -z "$(git ls-files '*.so')"
+
+      - name: Build, test, and package windows-amd64 runtime
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          export PATH="/ucrt64/bin:/usr/bin:$PATH"
+          WORK="$(cygpath -u "$RUNNER_TEMP")/win-work"
+          RT="$(cygpath -u "$RUNNER_TEMP")/win-rt"
+          PKG="$(cygpath -u "$RUNNER_TEMP")/win-pkg"
+          STAGE="$(cygpath -u "$RUNNER_TEMP")/win-stage"
+          OUT="$(cygpath -u "$RUNNER_TEMP")/out"
+          mkdir -p "$STAGE" "$OUT"
+
+          bash windows/scripts/build-windows-amd64.sh "$WORK" "$RT"
+
+          # Run host unit tests that require no Apple account or session.
+          "$RT/auth-fake-sdk-tests.exe"
+          "$RT/abort-recovery-tests.exe"
+
+          # Fetch and slim the 22 checksum-pinned Android x86_64 libraries + libdl.so stub.
+          python3 windows/scripts/fetch-wrapper-lib64.py "$RT/rootfs/system/lib64"
+
+          NATIVE_PACKAGE_RUNTIME_ONLY=1 UCRT_BIN=/ucrt64/bin \
+            bash windows/scripts/package-windows-amd64.sh "$WORK" "$RT" "$PKG"
+
+          mv "$PKG" "$STAGE/native-runtime"
+          (cd "$STAGE/native-runtime" && sha256sum --check SHA256SUMS)
+
+          for rel in \
+            native-lite-server.exe \
+            libdrm_client.dll \
+            libhybris-core.dll \
+            hybris-linker/q.so \
+            libstdc++-6.dll \
+            libgcc_s_seh-1.dll \
+            libwinpthread-1.dll \
+            rootfs/system/lib64/libCoreFP.so \
+            rootfs/system/lib64/libdl.so \
+            SHA256SUMS; do
+            test -f "$STAGE/native-runtime/$rel" || { echo "missing $rel" >&2; exit 1; }
+          done
+
+          python3 - "$STAGE" "$OUT/native-runtime-windows-amd64.zip" <<'PY'
+          import os, sys, zipfile
+          stage, out_zip = sys.argv[1], sys.argv[2]
+          root = os.path.join(stage, "native-runtime")
+          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for dirpath, dirnames, filenames in os.walk(root):
+                  dirnames.sort()
+                  for fn in sorted(filenames):
+                      full = os.path.join(dirpath, fn)
+                      rel = os.path.relpath(full, stage).replace(os.sep, "/")
+                      zf.write(full, rel)
+          PY
+
+          (cd "$OUT" && sha256sum native-runtime-windows-amd64.zip > native-runtime-windows-amd64.zip.sha256)
+          (cd "$OUT" && sha256sum --check native-runtime-windows-amd64.zip.sha256)
+          ls -lh "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-runtime-windows-amd64
+          path: ${{ runner.temp }}/out/native-runtime-windows-amd64.zip*
+          retention-days: 1
+
+  publish:
+    name: Publish release assets
+    if: github.event_name != 'pull_request' && needs.plan.outputs.should_build == 'true'
+    needs: [plan, build-linux-amd64, build-darwin-arm64, build-windows-amd64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-runtime-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify archives and write manifest.json
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum --check native-runtime-*.zip.sha256
+          for zip in native-runtime-darwin-arm64.zip native-runtime-linux-amd64.zip; do
+            unzip -Z "$zip" | grep -qE "^-rwxr-xr-x .* native-runtime/native-lite-server$" || {
+              echo "$zip: native-runtime/native-lite-server missing +x" >&2
+              exit 1
+            }
+          done
+
+          SHORT_SHA="${COMMIT_SHA:0:12}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="runtime-${SHORT_SHA}"
+          fi
+
+          PRERELEASE="false"
+          MAKE_LATEST="false"
+          if [[ "$TAG" == v* ]]; then
+            if [[ "$TAG" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              MAKE_LATEST="true"
+            fi
+          fi
+
+          python3 - "$REPO" "$TAG" "$COMMIT_SHA" <<'PY'
+          import datetime, hashlib, json, os, sys
+          repo, tag, commit = sys.argv[1:4]
+          platforms = {}
+          for plat in ("darwin-arm64", "linux-amd64", "windows-amd64"):
+              asset = f"native-runtime-{plat}.zip"
+              size = os.path.getsize(asset)
+              h = hashlib.sha256()
+              with open(asset, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              platforms[plat] = {
+                  "asset": asset,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{asset}",
+                  "sha256": h.hexdigest(),
+                  "size": size,
+              }
+          manifest = {
+              "repo": repo,
+              "tag": tag,
+              "commit": commit,
+              "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+          with open("manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PY
+          cat manifest.json
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "make_latest=$MAKE_LATEST" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          MAKE_LATEST: ${{ steps.meta.outputs.make_latest }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Refuse to overwrite or attach assets to an existing tag pointing at a different commit.
+          peeled=$(git ls-remote --tags origin "refs/tags/${TAG}^{}" | awk '{print $1}' | head -n1)
+          direct=$(git ls-remote --tags origin "refs/tags/${TAG}" | awk '{print $1}' | head -n1)
+          existing="${peeled:-$direct}"
+          if [ -n "$existing" ] && [ "$existing" != "$COMMIT_SHA" ]; then
+            echo "::error::Tag $TAG already points to $existing, refusing to upload assets built from $COMMIT_SHA"
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              dist/native-runtime-*.zip dist/native-runtime-*.zip.sha256 dist/manifest.json
+          else
+            args=(--title "$TAG" --target "$COMMIT_SHA" --notes "Self-contained native-lite runtimes built from \`${COMMIT_SHA:0:12}\`.")
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            elif [ "$MAKE_LATEST" = "true" ]; then
+              args+=(--latest)
+            else
+              args+=(--latest=false)
+            fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${args[@]}" \
+              dist/native-runtime-*.zip dist/native-runtime-*.zip.sha256 dist/manifest.json
+          fi

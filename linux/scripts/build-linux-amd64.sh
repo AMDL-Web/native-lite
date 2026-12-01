@@ -93,6 +93,7 @@ cp -f "$LINKER_BUILD/q.so" "$RUNTIME_ROOT/hybris-linker/q.so"
 DOBBY_BUILD="$WORK_ROOT/dobby"
 cmake -S "$SRC_ROOT/third_party/dobby" -B "$DOBBY_BUILD" \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
   -DDOBBY_GENERATE_SHARED=OFF -DDOBBY_DEBUG=OFF >/dev/null
 cmake --build "$DOBBY_BUILD" -j "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)" >/dev/null
 

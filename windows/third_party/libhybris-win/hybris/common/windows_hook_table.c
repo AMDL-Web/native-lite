@@ -521,8 +521,8 @@ static int __attribute__((sysv_abi)) _bionic_pthread_detach_impl(uintptr_t tid)
   EnterCriticalSection(&g_gt_cs);
   if (!_gt_lookup(r)) {
     rc = 3; /* ESRCH */
-  } else if (r->detached) {
-    rc = 22; /* EINVAL: already detached (mirrors winpthread) */
+  } else if (r->detached || r->joined) {
+    rc = 22; /* EINVAL: already detached or claimed by a joiner */
   } else {
     r->detached = 1;
     if (r->completed) {   /* POSIX: detaching an exited thread reaps it */
@@ -697,7 +697,11 @@ static int __attribute__((sysv_abi)) _bionic_pthread_create(void *tid, const voi
   if (attr) {
     const struct _gt_attr *ga = (const struct _gt_attr *)attr;
     rec->detached = (ga->detachstate == B_PTHREAD_CREATE_DETACHED) ? 1 : 0;
-    stksz = ga->stacksize;
+    /* Keep the PE default 8 MiB pre-committed stack (stack_size=0) unless the
+     * guest asks for even more: SysV guest frames do not emit Windows __chkstk
+     * guard-page probes, so honoring a small request like libdispatch's 64 KiB
+     * would risk skipping the guard page on large frames. */
+    if (ga->stacksize > (8u << 20)) stksz = ga->stacksize;
   }
   t->fn = fn; t->arg = arg; t->rec = rec;
   EnterCriticalSection(&g_gt_cs);
