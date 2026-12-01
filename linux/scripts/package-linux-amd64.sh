@@ -231,9 +231,9 @@ native-lite-server --runtime-dir DIR --base-dir SESSION_DIR --host 127.0.0.1 --p
 
 ## Endpoints
 
-`GET /status` (`capabilities: {"key":true,"decryptSample":true}`, `keyEpoch`) ·
+`GET /status` (`capabilities: {"key":true}`, `keyEpoch`) ·
 `GET /token` · `GET /m3u8?adamId=` · `GET /key?adamId=&uri=` ·
-`POST /decrypt-sample` · `GET /lyrics` · `GET /webplayback` · `POST /license`.
+`GET /lyrics` · `GET /webplayback` · `POST /license`.
 
 ## Verification
 

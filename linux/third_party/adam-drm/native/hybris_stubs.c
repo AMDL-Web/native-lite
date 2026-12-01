@@ -766,6 +766,18 @@ void _ZNSt6__ndk119__shared_weak_count16__release_sharedEv(void *cb) {
     }
 }
 
+void _ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev(void *str) {
+    static void (__attribute__((sysv_abi)) *fn)(void *) = NULL;
+    static int resolved = 0;
+    if (!str) return;
+    if (!resolved) {
+        resolved = 1;
+        if (have_export("_ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev"))
+            fn = sym("_ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev");
+    }
+    if (fn) fn(str);
+}
+
 void **_ZNK18SVFootHillPContext9kdContextEv(void *obj) {
     static void **(__attribute__((sysv_abi)) *fn)(void*) = NULL;
     if (!fn) fn = sym("_ZNK18SVFootHillPContext9kdContextEv");

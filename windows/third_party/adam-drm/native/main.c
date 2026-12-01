@@ -1067,6 +1067,12 @@ inline static int new_socket() {
 }
 
 
+static void free_guest_std_string(union std_string *s) {
+    if (!s) return;
+    _ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev(s);
+    free(s);
+}
+
 /* out_key: if non-NULL, receives a strdup'd downloadKey string (caller must free).
  * Set to NULL on failure or if the asset carries no downloadKey. */
 const char* get_m3u8_method_download(struct shared_ptr reqCtx, unsigned long adam, char **out_key) {
@@ -1080,6 +1086,7 @@ const char* get_m3u8_method_download(struct shared_ptr reqCtx, unsigned long ada
     sprintf(buyParametersStr, "salableAdamId=%lu&price=0&pricingParameters=SUBS&productType=S", adam);
     union std_string buyParameters = new_std_string(buyParametersStr);
     _ZN17storeservicescore15PurchaseRequest16setBuyParametersERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE(purchase_request, &buyParameters);
+    free(buyParametersStr);
     _ZN17storeservicescore15PurchaseRequest3runEv(purchase_request);
     struct shared_ptr *response = _ZNK17storeservicescore15PurchaseRequest8responseEv(purchase_request);
     struct shared_ptr *error = _ZN17storeservicescore16PurchaseResponse5errorEv(response->obj);;
@@ -1093,7 +1100,7 @@ const char* get_m3u8_method_download(struct shared_ptr reqCtx, unsigned long ada
         const char *url = std_string_data(url_str);
         if (url) {
             char *result = strdup(url);
-            free(url_str);
+            free_guest_std_string(url_str);
             if (out_key) {
                 union std_string *key_str = malloc(sizeof(union std_string));
                 _ZNK17storeservicescore13PurchaseAsset11downloadKeyEv(key_str, lastAsset->obj);
@@ -1104,10 +1111,11 @@ const char* get_m3u8_method_download(struct shared_ptr reqCtx, unsigned long ada
                 } else {
                     DRM_DEBUG("[.] downloadKey for %lu: empty\n", adam);
                 }
-                free(key_str);
+                free_guest_std_string(key_str);
             }
             return result;
         }
+        free_guest_std_string(url_str);
     }
     return NULL;
 }
@@ -1120,57 +1128,51 @@ const char* get_m3u8_method_play(uint8_t leaseMgr[16], unsigned long adam, char 
     union std_string HLS = new_std_string_short_mode("HLS");
     struct std_vector HLSParam = new_std_vector(&HLS);
     static uint8_t z0 = 0;
-    struct shared_ptr ptr_result;
+    struct shared_ptr ptr_result = {0};
     _ZN22SVPlaybackLeaseManager12requestAssetERKmRKNSt6__ndk16vectorINS2_12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEENS7_IS9_EEEERKb(
         &ptr_result, leaseMgr, &adam, &HLSParam, &z0
     );
 
     if (ptr_result.obj == NULL) {
+        release_persistent_key(&ptr_result);
         return NULL;
     }
 
+    char *result = NULL;
     if (_ZNK23SVPlaybackAssetResponse13hasValidAssetEv(ptr_result.obj)) {
         struct shared_ptr *playbackAsset = _ZNK23SVPlaybackAssetResponse13playbackAssetEv(ptr_result.obj);
-        if (playbackAsset == NULL || playbackAsset->obj == NULL) {
-            return NULL;
-        }
+        if (playbackAsset != NULL && playbackAsset->obj != NULL) {
+            void *playbackObj = playbackAsset->obj;
 
-        void *playbackObj = playbackAsset->obj;
-
-        union std_string *m3u8 = malloc(sizeof(union std_string));
-        if (m3u8 == NULL) {
-            return NULL;
-        }
-        _ZNK17storeservicescore13PlaybackAsset9URLStringEv(m3u8, playbackObj);
-
-        if (std_string_data(m3u8) == NULL) {
-            free(m3u8);
-            return NULL;
-        }
-
-        const char *m3u8_str = std_string_data(m3u8);
-        char *result = m3u8_str ? strdup(m3u8_str) : NULL;
-        free(m3u8);
-
-        if (result && out_key) {
-            union std_string *key_str = malloc(sizeof(union std_string));
-            if (key_str) {
-                _ZNK17storeservicescore13PlaybackAsset11downloadKeyEv(key_str, playbackObj);
-                const char *key = std_string_data(key_str);
-                if (key && *key) {
-                    *out_key = strdup(key);
-                    DRM_DEBUG("[.] lease downloadKey for %lu: %.16s...\n", adam, *out_key);
-                } else {
-                    DRM_DEBUG("[.] lease downloadKey for %lu: empty\n", adam);
+            union std_string *m3u8 = malloc(sizeof(union std_string));
+            if (m3u8 != NULL) {
+                _ZNK17storeservicescore13PlaybackAsset9URLStringEv(m3u8, playbackObj);
+                const char *m3u8_str = std_string_data(m3u8);
+                if (m3u8_str != NULL) {
+                    result = strdup(m3u8_str);
                 }
-                free(key_str);
+                free_guest_std_string(m3u8);
+            }
+
+            if (result && out_key) {
+                union std_string *key_str = malloc(sizeof(union std_string));
+                if (key_str) {
+                    _ZNK17storeservicescore13PlaybackAsset11downloadKeyEv(key_str, playbackObj);
+                    const char *key = std_string_data(key_str);
+                    if (key && *key) {
+                        *out_key = strdup(key);
+                        DRM_DEBUG("[.] lease downloadKey for %lu: %.16s...\n", adam, *out_key);
+                    } else {
+                        DRM_DEBUG("[.] lease downloadKey for %lu: empty\n", adam);
+                    }
+                    free_guest_std_string(key_str);
+                }
             }
         }
-
-        return result;
-    } else {
-        return NULL;
     }
+
+    release_persistent_key(&ptr_result);
+    return result;
 }
 
 /* Request video flavors from the lease manager matching the real Android app behavior:
@@ -1189,19 +1191,21 @@ static const char* request_video_flavors(uint8_t leaseMgr[16], unsigned long ada
         .end_capacity = (char*)flavors + sizeof(flavors),
     };
     static uint8_t z1 = 1;
-    struct shared_ptr ptr_result;
+    struct shared_ptr ptr_result = {0};
     _ZN22SVPlaybackLeaseManager12requestAssetERKmRKNSt6__ndk16vectorINS2_12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEENS7_IS9_EEEERKb(
         &ptr_result, leaseMgr, &adam, &flavParam, &z1
     );
 
     if (ptr_result.obj == NULL) {
         fprintf(stderr, "[!] video: requestAsset NULL for %lu\n", adam);
+        release_persistent_key(&ptr_result);
         return NULL;
     }
 
     if (!(_ZNK23SVPlaybackAssetResponse13hasValidAssetEv(ptr_result.obj) & 0xFF)) {
         int ec = _ZNK23SVPlaybackAssetResponse9errorCodeEv(ptr_result.obj);
         fprintf(stderr, "[!] video: hasValidAsset=false errorCode=%d for %lu\n", ec, adam);
+        release_persistent_key(&ptr_result);
         return NULL;
     }
 
@@ -1214,24 +1218,29 @@ static const char* request_video_flavors(uint8_t leaseMgr[16], unsigned long ada
             adam);
     if (playbackAsset == NULL || playbackAsset->obj == NULL) {
         fprintf(stderr, "[!] video: playbackAsset NULL for %lu\n", adam);
+        release_persistent_key(&ptr_result);
         return NULL;
     }
 
     void *playbackObj = playbackAsset->obj;
 
     union std_string *url_str = malloc(sizeof(union std_string));
-    if (url_str == NULL) return NULL;
+    if (url_str == NULL) {
+        release_persistent_key(&ptr_result);
+        return NULL;
+    }
     _ZNK17storeservicescore13PlaybackAsset9URLStringEv(url_str, playbackObj);
 
     const char *url = std_string_data(url_str);
     if (url == NULL || *url == '\0') {
         fprintf(stderr, "[!] video: URLString empty for %lu\n", adam);
-        free(url_str);
+        free_guest_std_string(url_str);
+        release_persistent_key(&ptr_result);
         return NULL;
     }
 
     char *result = strdup(url);
-    free(url_str);
+    free_guest_std_string(url_str);
 
     /* Extract downloadKey (may be empty for MV — that's OK) */
     if (result && out_key) {
@@ -1245,7 +1254,7 @@ static const char* request_video_flavors(uint8_t leaseMgr[16], unsigned long ada
             } else {
                 DRM_DEBUG("[.] video: downloadKey empty for %lu (expected for MV)\n", adam);
             }
-            free(key_str);
+            free_guest_std_string(key_str);
         }
     }
 
@@ -1312,6 +1321,7 @@ static const char* request_video_flavors(uint8_t leaseMgr[16], unsigned long ada
     }
 
     DRM_DEBUG("[.] video: URL for %lu = %.80s...\n", adam, result);
+    release_persistent_key(&ptr_result);
     return result;
 }
 

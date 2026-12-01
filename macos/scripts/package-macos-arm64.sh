@@ -186,22 +186,13 @@ native-lite-server --serve <account-session-dir> <loopback-port>
 
 ## Endpoints
 
-`GET /status` (regions, name, capabilities) · `GET /token` ·
-`GET /m3u8?adamId=` · `GET /lyrics?adamId=&language=&syllable=&script=` ·
-`GET /webplayback?adamId=` · `POST /license` ·
-`POST /decrypt-sample` (`{"adamId","uri","sample":base64}`).
+`GET /status` (`capabilities: {"key":true}`, `keyEpoch`) · `GET /token` ·
+`GET /m3u8?adamId=` · `GET /key?adamId=&uri=` ·
+`GET /lyrics?adamId=&language=&syllable=&script=` ·
+`GET /webplayback?adamId=` · `POST /license`.
 
-`/key` is intentionally absent on arm64: the captured arm64 white-box state is
-not the x86 Temari layout, and an unverified capture must not be served as a
-template. `/status` says so:
-
-```json
-{"capabilities":{"key":false,"decryptSample":true}}
-```
-
-A supervisor should use `/decrypt-sample` for this backend and keep the
-existing `/key` + pure-Go Temari path for backends that report `key: true`.
-See `docs/native-backend.md` in the repository.
+`/key` serves the arm64 lifted white-box template consumed by
+`amcore-go/fairplay`. See `docs/native-backend.md` in the repository.
 
 ## Environment
 
@@ -210,7 +201,7 @@ See `docs/native-backend.md` in the repository.
 | `NATIVE_LITE_RUNTIME_DIR` | `<exe dir>/runtime` | Android library directory |
 | `NATIVE_STARTUP_TIMEOUT_MS` | 120000 | startup deadline before exit 124 |
 | `NATIVE_GUEST_M3U8_TIMEOUT_MS` | 30000 | playlist guest-call deadline |
-| `NATIVE_GUEST_DECRYPT_TIMEOUT_MS` | 30000 | decrypt guest-call deadline |
+| `NATIVE_GUEST_KEY_TIMEOUT_MS` | 30000 | `/key` guest-call deadline |
 | `NATIVE_GUEST_MAX_THREADS` | 256 | live guest thread cap (EAGAIN above) |
 | `NATIVE_STATS_INTERVAL_MS` | 60000 | `[stats]`/`[threads]` log interval |
 | `NATIVE_KD_LRU` | 16 | cached key-lane bound (prefetch lane is not cached) |
