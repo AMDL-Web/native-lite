@@ -78,110 +78,23 @@ existing `regions` and `name` members:
 
 Current values by platform:
 
-- macOS arm64: `key: false`, `decryptSample: true` (arm64 `/key` is not
-  achieved; see docs/macos.md).
-- Windows x64: `key: true`, `decryptSample: true` — the x86 Dobby capture is
-  verified with Go Temari (161/161 ALAC samples), so the implementation must
-  report `key: true` once it emits the field.
-- Linux x86_64: `key: true` for the same reason (real Dobby `/key` verified
-  with Temari); `decryptSample: true` once its service is up.
+- macOS arm64: `key: true` (lifted arm64 white-box template verified with `amcore-go/fairplay`).
+- Windows x64: `key: true` (x86_64 Dobby capture verified with Go Temari).
+- Linux x86_64: `key: true` (x86_64 Dobby capture verified with Go Temari).
 
-Clients pick the path per account process, not per platform string:
-
-- `key: true` → keep the existing `/key` + pure-Go Temari path unchanged.
-- `key: false` and `decryptSample: true` → batch encrypted samples by
-  `(adamId, uri)` and use `/decrypt-sample` (or the local bulk protocol).
-- Field absent → treat as the legacy behaviour, i.e. request `/key` and fall
-  back to `/decrypt-sample` only when the call fails.
+All clients use the standard `wrapper-lite` `/key` + pure-Go `amcore-go/fairplay`
+decryption path across all three platforms.
 
 `/lyrics`, `/webplayback`, and `/license` require the music.apple.com web
 developer token scraped from the site's JavaScript, not the Android
 storeservices developer token. The web token may be cached in memory and
 refreshed after failure or expiry.
 
-### Native decrypt fallback route
-
-When `/key` templates are unavailable or not yet verified on a platform, the
-native backend must still provide sample decryption:
-
-```text
-POST /decrypt-sample
-Content-Type: application/json
-
-{
-  "adamId": "1720704575",
-  "uri": "skd://itunes.apple.com/...",
-  "sample": "<base64 encrypted sample bytes>"
-}
-```
-
-Success:
-
-```json
-{
-  "code": 0,
-  "data": {
-    "adamId": "1720704575",
-    "keyUri": "skd://itunes.apple.com/...",
-    "decryptedBytes": 735,
-    "sample": "<base64 decrypted sample bytes>"
-  }
-}
-```
-
-Semantics:
-
-- `sample` is the encrypted media sample bytes exactly as extracted from the
-  fmp4 sample entry. For the tested Apple Music ALAC/AAC streams there are no
-  subsample clear/protected ranges to strip.
-- The backend decrypts the 16-byte-aligned prefix in place and leaves the
-  short unaligned tail unchanged.
-- `decryptedBytes` is the aligned prefix length.
-- The response `sample` is the complete sample byte string, including any
-  unaligned tail.
-- Maximum request size is implementation-defined but must be at least 1 MiB;
-  the macOS prototype currently accepts a 4 MiB HTTP body. Larger streaming
-  plaintext should use the optional bulk protocol below or a chunked streaming
-  HTTP variant if one is added.
-
-This endpoint is intentionally simple and stateless at the HTTP level. The
-backend should internally cache bounded key contexts by `(adamId, uri)`;
-clients must not assume every request performs a fresh license acquisition.
-
-### Optional local bulk-decrypt protocol
-
-For in-process or same-machine high-volume use, the macOS prototype also has a
-small length-prefixed protocol over a connected socket/pipe:
-
-```text
-[len adam:u8][adam bytes][len uri:u8][uri bytes]
-then repeated:
-  [sample byte count:u32le][ciphertext] -> [plaintext same length]
-  sample byte count 0 ends this key lane
-adam length 0 ends the protocol
-```
-
-This is not required for cross-platform parity. It is useful for local soak
-tests because it avoids HTTP/base64 overhead, but `/decrypt-sample` is the
-portable fallback contract.
-
 ## `/key` availability matrix
 
-`/key` is architecturally special because the existing template format is not
-merely a serialized logical key. It captures x86_64 register/frame layout and
-the pure-Go Temari rounds transcribe that layout exactly.
-
-- Linux x86_64: real `/key` templates are available and verified with Temari.
-- macOS arm64: machine-code capture is possible, but the captured arm64 stack
-  layout is not the x86 template layout. Exhaustive byte-valued register scans
-  over contiguous reverse-frame candidates and a sparse table-index hypothesis
-  did not decrypt the same-license oracle pair. Until a verified transliteration
-  or arm64-native Temari exists, the backend must report `/key` as unsupported
-  and clients must use `/decrypt-sample` (or keep using an x86 wrapper backend).
-
-A native backend must not return an unverified arm64 capture as if it were an
-x86 `/key` template: consumers would accept the shape and then produce bad
-plaintext silently.
+- Linux x86_64: real x86_64 Dobby `/key` templates verified with Go Temari.
+- Windows x64: real x86_64 Dobby `/key` templates verified with Go Temari.
+- macOS arm64: lifted arm64 `/key` templates verified with `amcore-go/fairplay` (`arch: "arm64"`).
 
 ## wrapper-manager changes
 
@@ -209,26 +122,13 @@ backend or a native backend if wrapper-manager presents the same manager API.
 The productization boundary should therefore be below wrapper-manager whenever
 possible.
 
-Two changes are still needed for full native support:
+One integration change is needed for full native support:
 
 1. **Backend selection/process assets.** `wrapperhost` currently prepares and
-   starts the vz-backed local wrapper. Add a `native` local backend mode that
-   installs/selects the native runtime and starts wrapper-manager configured
-   for native account processes. Keep `auto` conservative until stability and
-   `/key` support are proven.
-2. **Decrypt fallback for platforms without `/key`.** amhelper's fmp4 decrypt
-   path currently expects `/key` templates and pure-Go Temari. It needs a
-   backend capability branch:
-   - if manager/native backend advertises or returns verified `/key`, keep the
-     existing Temari path unchanged;
-   - otherwise extract encrypted samples as today, batch them by `(adamId,
-     uri)`, call `/decrypt-sample`, and write the returned plaintext into the
-     decrypt stream pipeline.
-
-   The batching layer should live in amcore-go, not in every host app. It
-   should preserve codec plausibility checks and test the ALAC/AAC/prefetch
-   cases. A future streaming endpoint can replace per-sample HTTP if profiling
-   shows overhead, but correctness should come first.
+   starts the vz/QEMU-backed local wrapper. Add a `native` local backend mode
+   that installs/selects the native runtime and starts wrapper-manager
+   configured for native account processes. All three platforms serve verified
+   `/key` templates consumed by `amcore-go/fairplay`.
 
 ## Security and privacy requirements
 

@@ -104,20 +104,37 @@ struct GuestExecutor {
     std::mutex mu;
     std::condition_variable cv_work;
     std::condition_variable cv_done;
+    std::thread worker;
     std::function<void()> task;
     bool has_task = false;
     bool done = false;
+    bool stop = false;
     bool started = false;
+
+    ~GuestExecutor() {
+        if (!started) return;
+        if (g_guest_stuck.load()) {
+            if (worker.joinable()) worker.detach();
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            stop = true;
+        }
+        cv_work.notify_all();
+        if (worker.joinable()) worker.join();
+    }
 
     void start_locked() {
         if (started) return;
         started = true;
-        std::thread([this]() {
+        worker = std::thread([this]() {
             for (;;) {
                 std::function<void()> job;
                 {
                     std::unique_lock<std::mutex> lock(mu);
-                    cv_work.wait(lock, [this] { return has_task; });
+                    cv_work.wait(lock, [this] { return has_task || stop; });
+                    if (stop && !has_task) return;
                     job = std::move(task);
                     has_task = false;
                 }
@@ -128,7 +145,7 @@ struct GuestExecutor {
                 }
                 cv_done.notify_all();
             }
-        }).detach();
+        });
     }
 
     template <typename Fn>
