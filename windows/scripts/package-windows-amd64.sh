@@ -36,14 +36,20 @@ if [ ! -d "$RUNTIME_ROOT/rootfs/system/lib64" ]; then
 fi
 
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR/hybris-linker" "$OUT_DIR/rootfs/system/lib64" "$OUT_DIR/notices" "$OUT_DIR/tools"
+mkdir -p "$OUT_DIR/hybris-linker" "$OUT_DIR/rootfs/system/lib64" "$OUT_DIR/notices"
 
-# Host executables and the two host DLLs.
-for exe in native-lite-server.exe native-helper.exe key-capture-harness.exe \
-           m3u8-url-harness.exe decrypt-sample-harness.exe auth-fake-sdk-tests.exe \
-           abort-recovery-tests.exe; do
-  [ -f "$RUNTIME_ROOT/$exe" ] && cp -f "$RUNTIME_ROOT/$exe" "$OUT_DIR/$exe" || true
-done
+# Host executables and the two host DLLs. With NATIVE_PACKAGE_RUNTIME_ONLY=1,
+# ship only native-lite-server.exe so consumer downloads stay slim.
+if [ "${NATIVE_PACKAGE_RUNTIME_ONLY:-0}" = "1" ]; then
+  cp -f "$RUNTIME_ROOT/native-lite-server.exe" "$OUT_DIR/native-lite-server.exe"
+else
+  mkdir -p "$OUT_DIR/tools"
+  for exe in native-lite-server.exe native-helper.exe key-capture-harness.exe \
+             m3u8-url-harness.exe decrypt-sample-harness.exe auth-fake-sdk-tests.exe \
+             abort-recovery-tests.exe; do
+    [ -f "$RUNTIME_ROOT/$exe" ] && cp -f "$RUNTIME_ROOT/$exe" "$OUT_DIR/$exe" || true
+  done
+fi
 cp -f "$RUNTIME_ROOT/libdrm_client.dll" "$RUNTIME_ROOT/libhybris-core.dll" "$OUT_DIR/"
 cp -f "$RUNTIME_ROOT/hybris-linker/q.so" "$OUT_DIR/hybris-linker/q.so"
 
