@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -40,10 +41,11 @@ func TestMain(m *testing.M) {
 
 func fakeLite(args []string) int {
 	opts := map[string]string{}
+	authenticate := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
-		case "--code-from-file":
-			opts["code-from-file"] = "1"
+		case "--authenticate":
+			authenticate = true
 		default:
 			if i+1 < len(args) {
 				opts[strings.TrimPrefix(args[i], "--")] = args[i+1]
@@ -53,42 +55,62 @@ func fakeLite(args []string) int {
 	}
 	cwd, _ := os.Getwd()
 	dir := filepath.Join(cwd, "rootfs", opts["base-dir"])
-	if login, ok := opts["login"]; ok {
-		return fakeLogin(dir, opts["base-dir"], login, opts["proxy"])
+	if authenticate {
+		return fakeLogin(dir, opts["proxy"])
 	}
 	return fakeService(dir, opts)
 }
 
 func has(dir, name string) bool { _, err := os.Stat(filepath.Join(dir, name)); return err == nil }
 
-func fakeLogin(dir, baseDir, cred, proxy string) int {
-	user, _, _ := strings.Cut(cred, ":")
-	fmt.Println("[INFO] wrapper-lite login mode")
+func fakeLogin(dir, proxy string) int {
+	sc := bufio.NewScanner(os.Stdin)
+	if !sc.Scan() {
+		fmt.Println(`{"event":"authResult","ok":false,"reason":"missing credentials JSON on stdin"}`)
+		return 2
+	}
+	var creds struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.Unmarshal(sc.Bytes(), &creds); err != nil || creds.Username == "" || creds.Password == "" {
+		fmt.Println(`{"event":"authResult","ok":false,"reason":"invalid credentials JSON"}`)
+		return 2
+	}
+	user := creds.Username
+	fmt.Fprintln(os.Stderr, "[INFO] native-lite authenticate mode")
 	if proxy != "" {
 		_ = os.WriteFile(filepath.Join(dir, "login-proxy"), []byte(proxy), 0o644)
 	}
 	switch {
 	case strings.Contains(user, "fail"):
-		fmt.Println("[WARN] auth error: code=-5000, message=bad password")
+		fmt.Fprintln(os.Stderr, "[WARN] auth error: code=-5000, message=bad password")
+		fmt.Println(`{"event":"authResult","ok":false,"reason":"bad password"}`)
 		return 1
 	case strings.Contains(user, "notokens"):
+		fmt.Printf("{\"event\":\"authResult\",\"ok\":true,\"account\":%q,\"region\":\"us\"}\n", user)
 		return 0
 	case strings.Contains(user, "hang"):
 		time.Sleep(5 * time.Minute)
-		return 1
+		return 124
 	case strings.Contains(user, "2fa"):
-		fmt.Fprintf(os.Stderr, "[WARN] Enter your 2FA code into %s/2fa.txt\n", baseDir)
+		_ = os.Remove(filepath.Join(dir, "2fa.txt"))
+		fmt.Println(`{"event":"twoFactorRequired","challenge":"1","timeoutSeconds":180}`)
 		code := ""
 		for range 200 {
 			if raw, err := os.ReadFile(filepath.Join(dir, "2fa.txt")); err == nil {
-				code = strings.TrimSpace(string(raw))
-				_ = os.Remove(filepath.Join(dir, "2fa.txt"))
-				break
+				trimmed := strings.TrimSpace(string(raw))
+				if trimmed != "" {
+					code = trimmed
+					_ = os.Remove(filepath.Join(dir, "2fa.txt"))
+					break
+				}
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
 		if code != "123456" {
-			fmt.Println("[WARN] 2FA code timeout (60s), aborting login")
+			fmt.Fprintln(os.Stderr, "[WARN] 2FA code rejected or timed out")
+			fmt.Println(`{"event":"authResult","ok":false,"reason":"verification_rejected"}`)
 			return 1
 		}
 	}
@@ -98,7 +120,8 @@ func fakeLogin(dir, baseDir, cred, proxy string) int {
 	}
 	_ = os.WriteFile(filepath.Join(dir, "STOREFRONT_ID"), []byte(region), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "MUSIC_TOKEN"), []byte("music-"+user), 0o644)
-	fmt.Println("[INFO] login complete, exiting")
+	fmt.Printf("{\"event\":\"authResult\",\"ok\":true,\"account\":%q,\"region\":%q}\n", user, region)
+	fmt.Fprintln(os.Stderr, "[INFO] login complete, exiting")
 	if strings.Contains(user, "late") {
 		time.Sleep(2 * time.Second)
 	}

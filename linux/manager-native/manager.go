@@ -270,9 +270,9 @@ func (m *Manager) startService(a *account, stop <-chan struct{}) (*process, erro
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"--base-dir", "/data/instances/" + a.id, "--host", "127.0.0.1", "--port", strconv.Itoa(port), "--log-level", "info"}
+	args := []string{"--base-dir", "/data/instances/" + a.id, "--host", "127.0.0.1", "--port", strconv.Itoa(port)}
 	if m.cfg.launcher == "native" {
-		args = append([]string{"--runtime-dir", m.cfg.nativeRuntime, "--base-dir", m.accountDir(a.id)}, args[2:]...)
+		args = []string{"--runtime-dir", m.cfg.nativeRuntime, "--base-dir", m.accountDir(a.id), "--host", "127.0.0.1", "--port", strconv.Itoa(port)}
 	}
 	if m.cfg.proxy != "" {
 		args = append(args, "--proxy", m.cfg.proxy)

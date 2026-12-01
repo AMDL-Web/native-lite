@@ -209,14 +209,8 @@ WebTokenBundle readWebTokens(const std::string& sessionDir) {
 }
 
 int native_server_run(void* library, uintptr_t base, NativeShared context, const std::string& sessionDir,
-                      const std::string& runtimeDir, int port) {
-    /* The runtime directory comes from the command line; the environment variable
-     * is only a fallback for a launcher that cannot pass it. */
-    std::string runtime_dir = runtimeDir;
-    if (runtime_dir.empty()) {
-        const char* env = std::getenv("NATIVE_RUNTIME_DIR");
-        if (env) runtime_dir = env;
-    }
+                      const std::string& runtimeDir, const std::string& bindHost, int port) {
+    const std::string runtime_dir = runtimeDir;
     if (runtime_dir.empty()) {
         std::fprintf(stderr, "[WARN] no runtime directory: /key capture will be unavailable\n");
     }
@@ -502,8 +496,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
         if (res.status == 404) res.set_content(jsonError(404, "not found"), "application/json");
     });
 
-    const char* hostEnv = std::getenv("NATIVE_BIND_HOST");
-    const std::string host = hostEnv && *hostEnv ? hostEnv : "127.0.0.1";
+    const std::string host = bindHost.empty() ? "127.0.0.1" : bindHost;
     if (!server.bind_to_port(host.c_str(), port)) {
         std::fprintf(stderr, "[ERROR] listen failed on %s:%d\n", host.c_str(), port);
         tokenScheduler.stop();
@@ -544,8 +537,8 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
     /* Bound reached: the port is bound, so GET /status is now what the
      * supervisor should treat as readiness. */
     native_lite::startup_watchdog_complete();
-    std::printf("{\"event\":\"nativeServerReady\",\"host\":\"%s\",\"port\":%d}\n", host.c_str(), port);
-    std::fflush(stdout);
+    std::fprintf(stderr, "[INFO] native-lite listening on %s:%d\n", host.c_str(), port);
+    std::fflush(stderr);
     bool listenOk = !shutdownRequested.load(std::memory_order_relaxed) &&
                     server.listen_after_bind();
 

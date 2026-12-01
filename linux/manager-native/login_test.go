@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const pw = "s3cret-Passw0rd"
+const pw = "s3cret:Passw0rd"
 
 func (h *harness) login(user string, code ...string) map[string]any {
 	h.t.Helper()
@@ -72,7 +72,7 @@ func TestLoginWithoutCode(t *testing.T) {
 	}
 	args, _ := os.ReadFile(filepath.Join(h.accountDir(id), "service-args"))
 	if !strings.Contains(string(args), "--base-dir /data/instances/"+id+" --host 127.0.0.1 --port ") ||
-		!strings.HasSuffix(string(args), "--log-level info --proxy http://proxy.invalid:3128") {
+		!strings.HasSuffix(string(args), " --proxy http://proxy.invalid:3128") {
 		t.Errorf("service args %q", args)
 	}
 	if env := h.login(user); env["msg"] != "already login" {
@@ -157,7 +157,7 @@ func TestLoginValidation(t *testing.T) {
 	}{
 		{map[string]any{"username": "a"}, "missing username or password"},
 		{map[string]any{"password": "a", "code": "1"}, "missing username or password"},
-		{map[string]any{"username": "a:b", "password": "c"}, "colon"},
+		{map[string]any{"username": "a\nb", "password": "c"}, "line break"},
 		{map[string]any{"username": "a", "password": "c\nd"}, "line break"},
 		{[]int{1}, "invalid JSON body"},
 	} {

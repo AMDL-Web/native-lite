@@ -216,18 +216,21 @@ One process per signed-in Apple Music account. It loads Apple's Android x86_64
 libraries in-process via libhybris (no VM, chroot, proot, or QEMU), resumes a
 copied `0700` session directory, and serves wrapper-lite's HTTP API on loopback.
 
-## Supervisor contract
+## Supervisor contract (CLI protocol v2)
 
 ```sh
-native-lite-server --runtime-dir DIR --base-dir SESSION_DIR --host 127.0.0.1 --port PORT --log-level info
+native-lite-server [--runtime-dir DIR] [--base-dir SESSION_DIR] [--host 127.0.0.1] [--port 12340]
+native-lite-server [--runtime-dir DIR] --base-dir SESSION_DIR --authenticate
 ```
 
-- `--runtime-dir` defaults to the directory containing `native-lite-server` (or
-  `NATIVE_LITE_RUNTIME_DIR`).
-- `--base-dir` must be writable (the guest stores `<base-dir>/mpl_db/`).
+- `--runtime-dir` defaults to the directory containing `native-lite-server`.
+- `--base-dir` defaults to `data` and must be writable (the guest stores `<base-dir>/mpl_db/`).
 - Readiness is `GET /status` returning `{"code":0,"data":{"regions":[...],...}}`.
-- Exit code `124` means a guest call timed out; the supervisor should restart
-  the account process promptly.
+- In `--authenticate` mode, write `{"username":"...","password":"..."}` to stdin,
+  read single-line JSON events (`twoFactorRequired`, `authResult`) from stdout,
+  and deliver any 6-digit 2FA code by atomically writing `<base-dir>/2fa.txt`.
+- Exit codes: `0` success, `1` auth/runtime failure, `2` CLI/stdin input error,
+  `124` auth/2FA (180s) or guest watchdog timeout.
 
 ## Endpoints
 

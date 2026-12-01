@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -64,13 +65,13 @@ func (l *login) waitChild(d time.Duration) {
 	}
 }
 
-// checkCredentials refuses what lite cannot take as user:pass on one line.
+// checkCredentials refuses empty credentials or control line breaks/NULs.
 func checkCredentials(username, password string) string {
 	if username == "" || password == "" {
 		return "missing username or password"
 	}
-	if strings.ContainsAny(username, ":\x00\r\n") {
-		return "the username must not contain a colon or a control line break"
+	if strings.ContainsAny(username, "\x00\r\n") {
+		return "the username must not contain a NUL or a line break"
 	}
 	if strings.ContainsAny(password, "\x00\r\n") {
 		return "the password must not contain a NUL or a line break"
@@ -149,18 +150,29 @@ func (m *Manager) beginLogin(l *login, password string) error {
 	if err := os.MkdirAll(l.dir, 0o777); err != nil {
 		return err
 	}
-	args := []string{"--login", l.username + ":" + password, "--code-from-file", "--base-dir", "/data/instances/" + l.id}
+	args := []string{"--base-dir", "/data/instances/" + l.id, "--authenticate"}
 	if m.cfg.launcher == "native" {
-		args = []string{"--runtime-dir", m.cfg.nativeRuntime, "--login", l.username + ":" + password, "--code-from-file", "--base-dir", l.dir}
+		args = []string{"--runtime-dir", m.cfg.nativeRuntime, "--base-dir", l.dir, "--authenticate"}
 	}
 	if m.cfg.proxy != "" {
 		args = append(args, "--proxy", m.cfg.proxy)
 	}
-	p, err := startProcess(m.launcherPath, m.wrapperDir, args, func(line string) {
-		if strings.Contains(strings.ToLower(line), "enter your 2fa code") {
+	credLine, err := json.Marshal(struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}{Username: l.username, Password: password})
+	if err != nil {
+		return err
+	}
+	credLine = append(credLine, '\n')
+	p, err := startProcessWithInput(m.launcherPath, m.wrapperDir, args, credLine, func(line string) {
+		var evt struct {
+			Event string `json:"event"`
+		}
+		if json.Unmarshal([]byte(line), &evt) == nil && evt.Event == "twoFactorRequired" {
 			l.promptOnce.Do(func() { close(l.prompted) })
 		}
-	})
+	}, nil)
 	if err != nil {
 		return err
 	}

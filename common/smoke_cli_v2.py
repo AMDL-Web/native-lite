@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Cross-platform CLI protocol v2 smoke tests for compiled native-lite-server."""
+
+import json
+import subprocess
+import sys
+
+
+def run_bin(binary, args, stdin_bytes=b""):
+    return subprocess.run(
+        [binary, *args],
+        input=stdin_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+    )
+
+
+def assert_auth_error(proc, label, forbidden_secret=None):
+    assert proc.returncode == 2, f"{label}: expected exit 2, got {proc.returncode}; stderr={proc.stderr!r}"
+    stdout_text = proc.stdout.decode("utf-8", errors="replace")
+    lines = [ln for ln in stdout_text.splitlines() if ln.strip()]
+    assert len(lines) == 1, f"{label}: expected exactly 1 stdout JSON line, got {lines!r}"
+    event = json.loads(lines[0])
+    assert event.get("event") == "authResult", f"{label}: unexpected event {event!r}"
+    assert event.get("ok") is False, f"{label}: expected ok=false, got {event!r}"
+    assert isinstance(event.get("reason"), str) and event["reason"], f"{label}: missing reason in {event!r}"
+    if forbidden_secret:
+        assert forbidden_secret not in stdout_text, f"{label}: secret leaked to stdout"
+        assert forbidden_secret not in proc.stderr.decode("utf-8", errors="replace"), f"{label}: secret leaked to stderr"
+
+
+def main():
+    if len(sys.argv) != 2:
+        print(f"usage: {sys.argv[0]} <native-lite-server>", file=sys.stderr)
+        return 2
+    binary = sys.argv[1]
+
+    # 1. --help and -h exit 0 with unified usage text.
+    for flag in ("--help", "-h"):
+        proc = run_bin(binary, [flag])
+        assert proc.returncode == 0, f"{flag}: expected exit 0, got {proc.returncode}; stderr={proc.stderr!r}"
+        out = proc.stdout.decode("utf-8", errors="replace")
+        for token in ("--runtime-dir", "--base-dir", "--host", "--port", "--authenticate"):
+            assert token in out, f"{flag}: missing {token} in help output: {out!r}"
+
+    # 2. Removed legacy flags, unknown flags, and invalid/missing values exit 2.
+    bad_arg_cases = [
+        ["--serve"],
+        ["--serve", "session", "12340"],
+        ["--login", "user:pass"],
+        ["--code-from-file"],
+        ["--log-level", "info"],
+        ["--unknown-flag"],
+        ["--port"],
+        ["--port", "0"],
+        ["--port", "not-a-port"],
+        ["--port", "70000"],
+        ["--runtime-dir"],
+        ["--base-dir"],
+        ["--host"],
+    ]
+    for args in bad_arg_cases:
+        proc = run_bin(binary, args)
+        assert proc.returncode == 2, f"args {args}: expected exit 2, got {proc.returncode}"
+        assert proc.stdout == b"", f"args {args}: expected empty stdout, got {proc.stdout!r}"
+        assert proc.stderr.strip() != b"", f"args {args}: expected error on stderr"
+
+    # 3. --authenticate with empty / invalid / incomplete stdin JSON exits 2 and
+    #    emits exactly one authResult error JSON line on stdout.
+    assert_auth_error(run_bin(binary, ["--authenticate"], b""), "empty stdin")
+    assert_auth_error(run_bin(binary, ["--authenticate"], b"not-json\n"), "malformed json")
+    assert_auth_error(
+        run_bin(binary, ["--authenticate"], b'{"username":"alice@example.com"}\n'),
+        "missing password",
+    )
+    assert_auth_error(
+        run_bin(binary, ["--authenticate"], b'{"username":"","password":"top-secret-pw"}\n'),
+        "empty username",
+        forbidden_secret="top-secret-pw",
+    )
+    assert_auth_error(
+        run_bin(binary, ["--authenticate"], b'{"username":"alice@example.com","password":""}\n'),
+        "empty password",
+    )
+
+    print(f"smoke_cli_v2: all checks passed for {binary}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,304 @@
+#include "cli_v2.hpp"
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace cli = native_lite::cli_v2;
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] line %d: %s\n", line, expr);
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+bool parse_vec(const std::vector<const char*>& argv, cli::CliConfig& cfg, std::string& err) {
+    return cli::parse_cli_args(static_cast<int>(argv.size()), argv.data(), cfg, err);
+}
+
+void test_cli_defaults_and_help() {
+    cli::CliConfig cfg;
+    std::string err;
+
+    CHECK(parse_vec({"native-lite-server"}, cfg, err));
+    CHECK(!cfg.help);
+    CHECK(!cfg.authenticate);
+    CHECK(cfg.runtime_dir.empty());
+    CHECK(cfg.base_dir == "data");
+    CHECK(cfg.host == "127.0.0.1");
+    CHECK(cfg.port == 12340);
+    CHECK(cfg.proxy.empty());
+
+    CHECK(parse_vec({"native-lite-server", "--help"}, cfg, err));
+    CHECK(cfg.help);
+
+    CHECK(parse_vec({"native-lite-server", "-h"}, cfg, err));
+    CHECK(cfg.help);
+
+    const std::string usage = cli::format_usage("native-lite-server");
+    CHECK(usage.find("--authenticate") != std::string::npos);
+    CHECK(usage.find("--runtime-dir") != std::string::npos);
+    CHECK(usage.find("--base-dir") != std::string::npos);
+    CHECK(usage.find("--host") != std::string::npos);
+    CHECK(usage.find("--port") != std::string::npos);
+    CHECK(usage.find("--serve") == std::string::npos);
+    CHECK(usage.find("--login") == std::string::npos);
+    CHECK(usage.find("--code-from-file") == std::string::npos);
+    CHECK(usage.find("--log-level") == std::string::npos);
+}
+
+void test_cli_valid_options() {
+    cli::CliConfig cfg;
+    std::string err;
+
+    CHECK(parse_vec({
+        "native-lite-server",
+        "--runtime-dir", "/opt/native-runtime",
+        "--base-dir", "/tmp/session-1",
+        "--host", "127.0.0.1",
+        "--port", "23456",
+        "--proxy", "http://127.0.0.1:8888",
+    }, cfg, err));
+    CHECK(!cfg.help);
+    CHECK(!cfg.authenticate);
+    CHECK(cfg.runtime_dir == "/opt/native-runtime");
+    CHECK(cfg.base_dir == "/tmp/session-1");
+    CHECK(cfg.host == "127.0.0.1");
+    CHECK(cfg.port == 23456);
+    CHECK(cfg.proxy == "http://127.0.0.1:8888");
+
+    CHECK(parse_vec({
+        "native-lite-server",
+        "--runtime-dir", "/opt/rt",
+        "--base-dir", "/tmp/sess",
+        "--authenticate",
+    }, cfg, err));
+    CHECK(cfg.authenticate);
+    CHECK(cfg.runtime_dir == "/opt/rt");
+    CHECK(cfg.base_dir == "/tmp/sess");
+}
+
+void test_cli_invalid_options() {
+    cli::CliConfig cfg;
+    std::string err;
+
+    const std::vector<std::vector<const char*>> bad_cases = {
+        {"native-lite-server", "--serve"},
+        {"native-lite-server", "--serve", "/tmp/sess", "12340"},
+        {"native-lite-server", "--login", "user:pass"},
+        {"native-lite-server", "--code-from-file"},
+        {"native-lite-server", "--log-level", "info"},
+        {"native-lite-server", "--unknown"},
+        {"native-lite-server", "/tmp/rt", "/tmp/sess"},
+        {"native-lite-server", "--runtime-dir"},
+        {"native-lite-server", "--runtime-dir", ""},
+        {"native-lite-server", "--base-dir"},
+        {"native-lite-server", "--base-dir", ""},
+        {"native-lite-server", "--host"},
+        {"native-lite-server", "--port"},
+        {"native-lite-server", "--port", "0"},
+        {"native-lite-server", "--port", "-1"},
+        {"native-lite-server", "--port", "65536"},
+        {"native-lite-server", "--port", "123abc"},
+        {"native-lite-server", "--proxy"},
+    };
+    for (const auto& args : bad_cases) {
+        CHECK(!parse_vec(args, cfg, err));
+        CHECK(!err.empty());
+    }
+}
+
+void test_credentials_json_parsing() {
+    cli::AuthCredentials creds;
+    std::string err;
+
+    // Passwords with colons, quotes, backslashes, unicode escapes, and extra fields.
+    CHECK(cli::parse_auth_credentials_json(
+        "  {\"username\":\"alice+tag@example.com\",\"password\":\"p@ss:with:colons\\\"\\\\\\u003a!\\u4e2d\\uD83D\\uDE00\",\"extra\":[1,true,null]}  \r\n",
+        creds, err));
+    CHECK(creds.username == "alice+tag@example.com");
+    CHECK(creds.password == "p@ss:with:colons\"\\:!\xE4\xB8\xAD\xF0\x9F\x98\x80");
+
+    // Stream reader handles EOF without trailing newline and strips CRLF.
+    FILE* tmp = std::tmpfile();
+    CHECK(tmp != nullptr);
+    if (tmp) {
+        const std::string payload = "{\"username\":\"bob@example.com\",\"password\":\"a:b:c\"}\r\n";
+        std::fwrite(payload.data(), 1, payload.size(), tmp);
+        std::rewind(tmp);
+        CHECK(cli::read_auth_credentials_from_stream(tmp, creds, err));
+        CHECK(creds.username == "bob@example.com");
+        CHECK(creds.password == "a:b:c");
+        std::fclose(tmp);
+    }
+
+    // Empty stdin fails cleanly.
+    FILE* empty = std::tmpfile();
+    CHECK(empty != nullptr);
+    if (empty) {
+        CHECK(!cli::read_auth_credentials_from_stream(empty, creds, err));
+        CHECK(!err.empty());
+        std::fclose(empty);
+    }
+
+    // Invalid JSON / missing fields / empty fields / wrong types / embedded NUL.
+    const std::vector<std::string> bad_inputs = {
+        "",
+        "   ",
+        "not-json",
+        "[]",
+        "{}",
+        "{\"username\":\"a@b.com\"}",
+        "{\"password\":\"secret-123\"}",
+        "{\"username\":\"\",\"password\":\"secret-123\"}",
+        "{\"username\":\"a@b.com\",\"password\":\"\"}",
+        "{\"username\":123,\"password\":\"secret-123\"}",
+        "{\"username\":\"a@b.com\",\"password\":null}",
+        "{\"username\":\"a@b.com\",\"password\":\"secret-123\"} trailing",
+        "{\"username\":\"a@b.com\",\"password\":\"bad\\u0000nul\"}",
+        "{\"username\":\"a@b.com\",\"password\":\"raw\nnewline\"}",
+    };
+    for (const auto& input : bad_inputs) {
+        CHECK(!cli::parse_auth_credentials_json(input, creds, err));
+        CHECK(!err.empty());
+        CHECK(err.find("secret-123") == std::string::npos);
+        CHECK(creds.username.empty());
+        CHECK(creds.password.empty());
+    }
+}
+
+void test_event_formatting_and_escaping() {
+    const std::string tf = cli::format_two_factor_required_event("1", 180);
+    CHECK(tf == "{\"event\":\"twoFactorRequired\",\"challenge\":\"1\",\"timeoutSeconds\":180}");
+
+    const std::string ok = cli::format_auth_result_ok_event("user@example.com", "jp");
+    CHECK(ok == "{\"event\":\"authResult\",\"ok\":true,\"account\":\"user@example.com\",\"region\":\"jp\"}");
+
+    const std::string err = cli::format_auth_result_error_event("bad \"quote\" \\ path\nline\t\x01");
+    CHECK(err == "{\"event\":\"authResult\",\"ok\":false,\"reason\":\"bad \\\"quote\\\" \\\\ path\\nline\\t\\u0001\"}");
+
+    const std::string empty_err = cli::format_auth_result_error_event("");
+    CHECK(empty_err == "{\"event\":\"authResult\",\"ok\":false,\"reason\":\"authentication failed\"}");
+}
+
+void test_two_factor_file_polling_and_timeout() {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path temp_dir = fs::temp_directory_path() / ("native-lite-cli-v2-test-" + std::to_string(stamp));
+    std::error_code ec;
+    fs::create_directories(temp_dir, ec);
+    CHECK(!ec);
+
+    const fs::path code_path = temp_dir / "2fa.txt";
+
+    // Case 1: stale 2fa.txt is deleted before announcing twoFactorRequired, then
+    // a freshly written 2fa.txt is consumed and immediately deleted.
+    {
+        std::ofstream stale(code_path, std::ios::binary);
+        stale << "999999\n";
+    }
+    CHECK(fs::exists(code_path));
+
+    FILE* event_capture = std::tmpfile();
+    CHECK(event_capture != nullptr);
+
+    std::atomic<bool> writer_done{false};
+    std::thread writer([&]() {
+        // Wait briefly so wait_for_two_factor_code_file clears stale file first.
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        // Write empty file first to verify empty content is ignored, then atomic replace.
+        {
+            std::ofstream empty_f(code_path, std::ios::binary | std::ios::trunc);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        const fs::path tmp_code = temp_dir / "2fa.txt.tmp";
+        {
+            std::ofstream out(tmp_code, std::ios::binary | std::ios::trunc);
+            out << "  042619 \r\n";
+        }
+        std::error_code ren_ec;
+        fs::rename(tmp_code, code_path, ren_ec);
+        writer_done.store(true);
+    });
+
+    std::string code;
+    const bool got = cli::wait_for_two_factor_code_file(
+        temp_dir.string(), "1", code, /*timeout_seconds=*/3, /*poll_interval_ms=*/25, event_capture);
+    writer.join();
+
+    CHECK(writer_done.load());
+    CHECK(got);
+    CHECK(code == "042619");
+    CHECK(!fs::exists(code_path));
+
+    if (event_capture) {
+        std::rewind(event_capture);
+        char buf[512]{};
+        size_t n = std::fread(buf, 1, sizeof(buf) - 1, event_capture);
+        std::string emitted(buf, n);
+        CHECK(emitted == "{\"event\":\"twoFactorRequired\",\"challenge\":\"1\",\"timeoutSeconds\":3}\n");
+        std::fclose(event_capture);
+    }
+
+    // Case 2: timeout returns false (caller maps to exit code 124).
+    FILE* timeout_events = std::tmpfile();
+    CHECK(timeout_events != nullptr);
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string timed_out_code;
+    const bool got_timeout = cli::wait_for_two_factor_code_file(
+        temp_dir.string(), "2", timed_out_code, /*timeout_seconds=*/1, /*poll_interval_ms=*/25, timeout_events);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    CHECK(!got_timeout);
+    CHECK(timed_out_code.empty());
+    CHECK(elapsed_ms >= 900);
+    if (timeout_events) {
+        std::rewind(timeout_events);
+        char buf[512]{};
+        size_t n = std::fread(buf, 1, sizeof(buf) - 1, timeout_events);
+        std::string emitted(buf, n);
+        CHECK(emitted == "{\"event\":\"twoFactorRequired\",\"challenge\":\"2\",\"timeoutSeconds\":1}\n");
+        std::fclose(timeout_events);
+    }
+
+    fs::remove_all(temp_dir, ec);
+}
+
+void test_executable_dir_nonempty() {
+    const std::string dir = cli::executable_dir();
+    CHECK(!dir.empty());
+}
+
+} // namespace
+
+int main() {
+    test_cli_defaults_and_help();
+    test_cli_valid_options();
+    test_cli_invalid_options();
+    test_credentials_json_parsing();
+    test_event_formatting_and_escaping();
+    test_two_factor_file_polling_and_timeout();
+    test_executable_dir_nonempty();
+
+    if (g_failures != 0) {
+        std::fprintf(stderr, "cli_v2_tests: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("cli_v2_tests: all passed\n");
+    return 0;
+}

@@ -30,25 +30,28 @@ server looks for its runtime assets next to `native-lite-server.exe`, so it can
 live anywhere — a different drive, a directory with spaces, or a profile that
 has never had a compiler installed.
 
-## Start command (supervisor)
+## Start command (CLI protocol v2)
 
 ```
-native-lite-server.exe --serve <session-dir> <loopback-port>
+native-lite-server.exe [--runtime-dir ROOT] [--base-dir SESSION] [--host 127.0.0.1] [--port 12340]
+native-lite-server.exe [--runtime-dir ROOT] --base-dir SESSION --authenticate
 ```
 
-* `<session-dir>` is that account's private session copy (its `ANDROID_ID`,
-  `APPLE_ID`, `mpl_db/` and cached tokens). Create it per account, keep it
-  `0700`-equivalent (an ACL granting only the service account), and never point
-  two processes at the same directory.
-* `<loopback-port>` is bound on `127.0.0.1` only.
+* `--runtime-dir` defaults to the directory containing `native-lite-server.exe`.
+* `--base-dir` (default `data`) is that account's private session directory
+  (`ANDROID_ID`, `APPLE_ID`, `mpl_db/`, `token_cache.json`, and cached tokens).
+  Create it per account, keep it `0700`-equivalent (an ACL granting only the
+  service account), and never point two processes at the same directory.
+* `--host` defaults to `127.0.0.1` and `--port` defaults to `12340`.
 * Readiness is a successful `GET /status`, not the process starting: a cold
   start loads ~20 Android images and takes several seconds.
-* Exit code `124` means a guest call hit its watchdog and the process gave up so
-  the supervisor can restart it; treat it as "restart", not "crash".
-* Sign-in is a separate, one-shot invocation (the manager owns the prompt):
-  `native-lite-server.exe --serve <session-dir> <port> --login user:pass
-  --code-from-file` writes `<session-dir>/2fa.txt` polling instructions to stderr
-  and exits after caching the tokens.
+* Sign-in is a separate, one-shot invocation: pass `--base-dir SESSION --authenticate`,
+  write one JSON line `{"username":"...","password":"..."}` to stdin, read
+  single-line JSON events (`twoFactorRequired`, `authResult`) from stdout, and
+  deliver any 6-digit 2FA code by atomically writing `<base-dir>/2fa.txt`.
+* Exit codes: `0` success, `1` auth/runtime failure, `2` invalid CLI args or
+  stdin JSON, `124` auth/2FA (180s) or guest watchdog timeout (supervisor
+  should treat `124` in service mode as "restart", not "crash").
 
 Optional environment variables:
 

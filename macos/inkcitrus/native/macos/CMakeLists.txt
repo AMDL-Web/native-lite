@@ -22,6 +22,10 @@ add_executable(key-lane-cache-tests
 add_executable(token-refresh-scheduler-tests
   ${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/token_refresh_scheduler_tests.cpp)
 
+# Shared CLI protocol v2 unit test (common/cli_v2.hpp).
+add_executable(cli-v2-tests
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/cli_v2_tests.cpp)
+
 # Deterministic guest thread cap test (refusal path cannot be reached by the
 # light soak workload).
 add_executable(guest-threads-tests guest_threads_tests.cpp guest_threads.cpp)
