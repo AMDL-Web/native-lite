@@ -29,6 +29,7 @@ type rotationResult struct {
 	Samples          int    `json:"samples"`
 	EpochBefore      int64  `json:"epochBefore"`
 	EpochAfter       int64  `json:"epochAfter"`
+	Rotated          bool   `json:"rotated"`
 	SameAcrossRotate bool   `json:"sameAcrossRotation"`
 	PlausibleBefore  int    `json:"plausibleBefore"`
 	PlausibleAfter   int    `json:"plausibleAfter"`
@@ -116,18 +117,24 @@ func runRotationCheck(client *http.Client, base, adam string, limit, waitSeconds
 	// this is the window that has to contain one.
 	time.Sleep(time.Duration(waitSeconds) * time.Second)
 
-	res.EpochAfter = checkStatus(client, base).keyEpoch
 	after, plausibleAfter, err := decryptWithFreshKey()
 	if err != nil {
 		res.AfterError = err.Error()
+		res.EpochAfter = checkStatus(client, base).keyEpoch
+		res.Rotated = res.EpochAfter > res.EpochBefore
 		fmt.Println(marshal(res))
 		return err
 	}
+	res.EpochAfter = checkStatus(client, base).keyEpoch
+	res.Rotated = res.EpochAfter > res.EpochBefore
 	res.PlausibleAfter = plausibleAfter
 	res.AfterSha = gt.Hash(bytes.Join(after, nil))
 	res.SameAcrossRotate = bytes.Equal(bytes.Join(before, nil), bytes.Join(after, nil))
 
 	fmt.Println(marshal(res))
+	if !res.Rotated {
+		return fmt.Errorf("lease did not rotate during %ds wait window (keyEpoch stayed at %d)", waitSeconds, res.EpochAfter)
+	}
 	if !res.SameAcrossRotate || res.PlausibleBefore != len(samples) || res.PlausibleAfter != len(samples) {
 		return fmt.Errorf("rotation changed the /key decrypt result")
 	}

@@ -231,18 +231,22 @@ static bool guest_call_bounded(const char *what, Fn fn, int timeout_ms = -1)
 template <typename Fn>
 static bool guest_call_with_recovery_retry(const char *what, Fn fn, int timeout_ms = -1)
 {
-    bool ok = false;
-    bool ran = guest_call_bounded(what, [&]() { ok = fn(); }, timeout_ms);
-    if (ran && ok) return true;
+    auto shared_fn = std::make_shared<std::decay_t<Fn>>(std::move(fn));
+    auto attempt = [&](const char *tag) -> bool {
+        auto ok = std::make_shared<std::atomic<bool>>(false);
+        bool ran = guest_call_bounded(tag, [shared_fn, ok]() {
+            ok->store((*shared_fn)(), std::memory_order_release);
+        }, timeout_ms);
+        return ran && ok->load(std::memory_order_acquire);
+    };
+    if (attempt(what)) return true;
     if (!p_recovery_active || !p_recovery_active()) return false;
     int wait_ms = getenv("NATIVE_RECOVERY_WAIT_MS") ? atoi(getenv("NATIVE_RECOVERY_WAIT_MS")) : 20000;
     long long deadline = monotonic_ms() + wait_ms;
     while (p_recovery_active() && monotonic_ms() < deadline) usleep(50000);
     if (p_recovery_active()) return false;
     fprintf(stderr, "[INFO] guest call %s retried after lease recovery\n", what);
-    ok = false;
-    ran = guest_call_bounded(what, [&]() { ok = fn(); }, timeout_ms);
-    return ran && ok;
+    return attempt(what);
 }
 
 #include "../common/storefront_ids.inc"
@@ -404,19 +408,37 @@ static native_lite::TokenRefreshResult refresh_account_tokens_live() {
         timeout = 45000;
     }
     fprintf(stderr, "[INFO] background token refresh starting\n");
-    auto json_out = std::make_shared<char *>(nullptr);
+    struct OwnedStringOut {
+        std::mutex mu;
+        std::string value;
+    };
+    auto json_out = std::make_shared<OwnedStringOut>();
     bool ran = guest_call_with_recovery_retry("token-refresh", [json_out]() {
-        *json_out = p_refresh_account();
-        return *json_out && **json_out;
+        char *raw = p_refresh_account();
+        if (!raw || !*raw) {
+            free(raw);
+            return false;
+        }
+        std::string copy(raw);
+        free(raw);
+        std::lock_guard<std::mutex> lk(json_out->mu);
+        json_out->value = std::move(copy);
+        return true;
     }, timeout);
-    char *json = *json_out;
-    if (!ran || !json || !*json) {
-        if (json) free(json);
+    if (!ran) {
         fprintf(stderr, "[WARN] background token refresh failed\n");
         return native_lite::TokenRefreshResult{false, 0};
     }
-    bool ok = apply_account_tokens_json(json, /*persist_cache=*/true);
-    free(json);
+    std::string json;
+    {
+        std::lock_guard<std::mutex> lk(json_out->mu);
+        json = std::move(json_out->value);
+    }
+    if (json.empty()) {
+        fprintf(stderr, "[WARN] background token refresh failed\n");
+        return native_lite::TokenRefreshResult{false, 0};
+    }
+    bool ok = apply_account_tokens_json(json.c_str(), /*persist_cache=*/true);
     if (!ok) {
         fprintf(stderr, "[WARN] background token refresh returned empty music token\n");
         return native_lite::TokenRefreshResult{false, 0};
@@ -443,26 +465,44 @@ static void handle_m3u8(const httplib::Request &req, httplib::Response &res) {
     char *end = nullptr;
     unsigned long adam = strtoul(adamId.c_str(), &end, 10);
     if (!end || *end) { res.set_content(json_error(400, "invalid adamId"), "application/json"); return; }
-    auto m3u8_out = std::make_shared<char *>(nullptr);
+    struct OwnedM3u8Out {
+        std::mutex mu;
+        std::string value;
+    };
+    auto m3u8_out = std::make_shared<OwnedM3u8Out>();
     bool m3u8_ok = guest_call_with_recovery_retry("m3u8", [adam, m3u8_out]() {
-        *m3u8_out = p_get_m3u8(adam);
-        return *m3u8_out && **m3u8_out;
+        char *raw = p_get_m3u8(adam);
+        if (!raw || !*raw) {
+            free(raw);
+            return false;
+        }
+        std::string copy(raw);
+        free(raw);
+        std::lock_guard<std::mutex> lk(m3u8_out->mu);
+        m3u8_out->value = std::move(copy);
+        return true;
     });
     if (!m3u8_ok && g_guest_stuck.load()) {
         res.status = 504;
         res.set_content(json_error(504, "guest backend unavailable (call timed out)"), "application/json");
         return;
     }
-    char *m3u8 = *m3u8_out;
-    if (!m3u8 || !*m3u8) {
-        if (m3u8) free(m3u8);
+    if (!m3u8_ok) {
+        res.set_content(json_error(404, "failed to get m3u8"), "application/json");
+        return;
+    }
+    std::string m3u8;
+    {
+        std::lock_guard<std::mutex> lk(m3u8_out->mu);
+        m3u8 = std::move(m3u8_out->value);
+    }
+    if (m3u8.empty()) {
         res.set_content(json_error(404, "failed to get m3u8"), "application/json");
         return;
     }
     cJSON *data = cJSON_CreateObject();
     cJSON_AddStringToObject(data, "adamId", adamId.c_str());
-    cJSON_AddStringToObject(data, "m3u8", m3u8);
-    free(m3u8);
+    cJSON_AddStringToObject(data, "m3u8", m3u8.c_str());
     res.set_content(json_success(data), "application/json");
 }
 
@@ -535,24 +575,34 @@ static void handle_key(const httplib::Request &req, httplib::Response &res) {
         }
     }
 
-    auto cap_holder = std::make_shared<drm_key_capture_t>();
-    drm_key_capture_t &cap = *cap_holder;
-    auto capture_rc = std::make_shared<int>(-1);
-    bool key_ok = guest_call_with_recovery_retry("key", [adamId, uri, cap_holder, capture_rc]() {
-        *capture_rc = p_key_capture(adamId.c_str(), uri.c_str(), cap_holder.get());
-        return *capture_rc == 0 && cap_holder->content_key && *cap_holder->content_key;
+    struct OwnedKeyCapture {
+        drm_key_capture_t cap{};
+        bool owns = false;
+        ~OwnedKeyCapture() {
+            if (owns && p_key_capture_free) p_key_capture_free(&cap);
+        }
+    };
+    auto cap_holder = std::make_shared<OwnedKeyCapture>();
+    bool key_ok = guest_call_with_recovery_retry("key", [adamId, uri, cap_holder]() {
+        if (cap_holder->owns && p_key_capture_free) {
+            p_key_capture_free(&cap_holder->cap);
+            cap_holder->cap = drm_key_capture_t{};
+            cap_holder->owns = false;
+        }
+        int rc = p_key_capture(adamId.c_str(), uri.c_str(), &cap_holder->cap);
+        if (rc == 0) cap_holder->owns = true;
+        return rc == 0 && cap_holder->cap.content_key && *cap_holder->cap.content_key;
     });
     if (!key_ok && g_guest_stuck.load()) {
         res.status = 504;
         res.set_content(json_error(504, "guest backend unavailable (call timed out)"), "application/json");
         return;
     }
-    int rc = *capture_rc;
-    if (rc != 0 || !cap.content_key || !*cap.content_key) {
-        if (rc == 0) p_key_capture_free(&cap);
+    if (!key_ok) {
         res.set_content(json_error(500, "key retrieval failed"), "application/json");
         return;
     }
+    drm_key_capture_t &cap = cap_holder->cap;
 
     if (is_prefetch && cap.has_template) {
         g_prefetch_cache.content_key = cap.content_key;
@@ -571,7 +621,6 @@ static void handle_key(const httplib::Request &req, httplib::Response &res) {
     std::string body = format_key_response(adamId, uri, cap.content_key, cap.has_template,
                                            cap.ctx, cap.state,
                                            cap.rcx, cap.rax, cap.rdx, cap.r9, cap.rbp);
-    p_key_capture_free(&cap);
     res.set_content(body, "application/json");
 }
 

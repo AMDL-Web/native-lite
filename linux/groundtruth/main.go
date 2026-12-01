@@ -572,9 +572,16 @@ func verifyLane(client *http.Client, base, songAdam, work, oracleDir string, l l
 
 	var oraclePlain []byte
 	if oracleDir != "" {
-		if raw, readErr := os.ReadFile(filepath.Join(oracleDir, songAdam+"-"+l.name+".pt")); readErr == nil {
-			oraclePlain = raw
-			res.Oracle = true
+		candidates := []string{
+			filepath.Join(oracleDir, songAdam+"-"+l.codec+"-"+l.name+".pt"),
+			filepath.Join(oracleDir, songAdam+"-"+l.name+".pt"),
+		}
+		for _, candidate := range candidates {
+			if raw, readErr := os.ReadFile(candidate); readErr == nil {
+				oraclePlain = raw
+				res.Oracle = true
+				break
+			}
 		}
 	}
 
