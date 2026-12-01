@@ -348,15 +348,249 @@ static int __attribute__((sysv_abi)) _bionic_rwlock_tryrdlock(void *rw){return p
 static int __attribute__((sysv_abi)) _bionic_rwlock_trywrlock(void *rw){return pthread_rwlock_trywrlock((pthread_rwlock_t*)rw);}
 static int __attribute__((sysv_abi)) _bionic_attr_init(void *a){ if(a)memset(a,0,sizeof(pthread_attr_t)); return pthread_attr_init((pthread_attr_t*)a);}
 static int __attribute__((sysv_abi)) _bionic_attr_destroy(void *a){return pthread_attr_destroy((pthread_attr_t*)a);}
-static int __attribute__((sysv_abi)) _bionic_attr_setdetachstate(void *a,int s){return pthread_attr_setdetachstate((pthread_attr_t*)a,s);}
-static int __attribute__((sysv_abi)) _bionic_attr_getdetachstate(void *a,int *s){return pthread_attr_getdetachstate((pthread_attr_t*)a,s);}
+/* bionic detachstate constants (JOINABLE=0, DETACHED=1) differ from
+ * winpthread's (JOINABLE=0, DETACHED=0x04).  Passing the guest's 1 into the
+ * winpthread setter failed validation and the detach state was silently
+ * dropped, so every guest thread ran joinable on the host — see the
+ * guest-thread registry below for why that leaked one thread handle each. */
+#define B_PTHREAD_CREATE_JOINABLE 0
+#define B_PTHREAD_CREATE_DETACHED 1
+static int __attribute__((sysv_abi)) _bionic_attr_setdetachstate(void *a,int s){
+  if (s != B_PTHREAD_CREATE_JOINABLE && s != B_PTHREAD_CREATE_DETACHED) return EINVAL;
+  int hs = (s == B_PTHREAD_CREATE_DETACHED) ? PTHREAD_CREATE_DETACHED : PTHREAD_CREATE_JOINABLE;
+  return pthread_attr_setdetachstate((pthread_attr_t*)a, hs) ? EINVAL : 0;
+}
+static int __attribute__((sysv_abi)) _bionic_attr_getdetachstate(void *a,int *s){
+  int hs = 0;
+  if (pthread_attr_getdetachstate((pthread_attr_t*)a, &hs)) return EINVAL;
+  if (s) *s = (hs & PTHREAD_CREATE_DETACHED) ? B_PTHREAD_CREATE_DETACHED : B_PTHREAD_CREATE_JOINABLE;
+  return 0;
+}
 static int __attribute__((sysv_abi)) _bionic_attr_setstacksize(void *a,size_t z){return pthread_attr_setstacksize((pthread_attr_t*)a,z);}
 static int __attribute__((sysv_abi)) _bionic_attr_getstacksize(void *a,size_t *z){return pthread_attr_getstacksize((pthread_attr_t*)a,z);}
 static int __attribute__((sysv_abi)) _bionic_attr_setschedpolicy(void *a,int p){return pthread_attr_setschedpolicy((pthread_attr_t*)a,p);}
 static int __attribute__((sysv_abi)) _bionic_attr_getschedpolicy(void *a,int *p){return pthread_attr_getschedpolicy((pthread_attr_t*)a,p);}
 static int __attribute__((sysv_abi)) _bionic_attr_setschedparam(void *a,const void *pm){return pthread_attr_setschedparam((pthread_attr_t*)a,(const struct sched_param*)pm);}
 static int __attribute__((sysv_abi)) _bionic_attr_getschedparam(void *a,void *pm){return pthread_attr_getschedparam((pthread_attr_t*)a,(struct sched_param*)pm);}
-struct _bionic_thread_tramp { void *(*fn)(void *); void *arg; };
+struct _bionic_thread_tramp { void *(*fn)(void *); void *arg; struct _gt_rec *rec; };
+
+/* ── guest thread registry (join/detach semantics owned by the shim) ────────
+ * winpthread keeps a joinable thread's HANDLE and its _pthread_v struct alive
+ * until pthread_join or pthread_detach consumes them, and the guest's detached
+ * threads were all created joinable here (the attr was dropped and the
+ * detachstate constant mistranslated).  Measured on the server: every guest
+ * network request left ~7–8 thread handles and ~100 KB of retained thread
+ * stacks behind, linear with no plateau — exactly one handle per short-lived
+ * guest thread (thread.c in mingw-w64's winpthreads: the detached path
+ * CloseHandle()s `t->h` itself, the joinable-but-never-reaped path never
+ * does).  POSIX makes a joinable thread a zombie only in memory; winpthread
+ * additionally pins the kernel object and the thread's user-mode stack, so
+ * the emulation must not rely on host join/detach at all.
+ *
+ * Instead: create every host thread DETACHED (winpthread then closes its own
+ * handle and event at exit) and implement bionic's join/detach/zombie rules
+ * in this registry.  A joinable thread that exits without ever being joined
+ * keeps only this malloc'd record — the POSIX zombie behaviour — and no OS
+ * handle, no stack, no winpthread struct. */
+typedef struct _gt_rec {
+  struct _gt_rec *next;
+  volatile LONG completed;      /* 0 running, 1 finished */
+  int detached;                 /* guest detach state */
+  int joined;                   /* a joiner consumed/is consuming the zombie */
+  void *ret;
+} _gt_rec;
+
+static CRITICAL_SECTION  g_gt_cs;
+static CONDITION_VARIABLE g_gt_cv;
+static INIT_ONCE         g_gt_once = INIT_ONCE_STATIC_INIT;
+static _gt_rec          *g_gt_list;
+static DWORD             g_gt_tls = TLS_OUT_OF_INDEXES;   /* running thread's _gt_rec */
+
+/* ── guest pthread key destructors ──────────────────────────────────────────
+ * winpthread runs key destructors with the Windows ABI, but the guest's
+ * destructors are SysV, so they were dropped at key_create.  That leaked every
+ * per-thread allocation guest code hangs on its TLS keys (libcurl/Apple
+ * allocate per-thread state that way), part of the ~100 KB/rss per guest
+ * request.  Keep a shim-side key table instead and sweep it when a guest
+ * thread finishes, calling the destructors through a SysV bridge. */
+#define GT_KEY_MAX 64
+static struct { pthread_key_t host_key; void (*dtor)(void *); int used; } g_gt_keys[GT_KEY_MAX];
+
+static BOOL CALLBACK _gt_init_cb(PINIT_ONCE o, PVOID p, PVOID *c)
+{ (void)o; (void)p; (void)c;
+  InitializeCriticalSection(&g_gt_cs);
+  InitializeConditionVariable(&g_gt_cv);
+  g_gt_tls = TlsAlloc();
+  return TRUE; }
+static void _gt_ready(void){ InitOnceExecuteOnce(&g_gt_once, _gt_init_cb, NULL, NULL); }
+
+/* Completion runs exactly once per thread, from the start-routine epilogue
+ * (normal return) or from the pthread_exit hook (which longjmps past the
+ * epilogue in winpthread).  TLS key destructors must run first, while the
+ * thread still counts as running. */
+static void _gt_tls_sweep(void);
+static void _gt_complete(_gt_rec *r, void *ret)
+{
+  _gt_tls_sweep();
+  int free_now = 0;
+  EnterCriticalSection(&g_gt_cs);
+  if (r->completed) { LeaveCriticalSection(&g_gt_cs); return; }
+  r->completed = 1;
+  r->ret = ret;
+  if (r->detached) {   /* POSIX: a detached thread's resources die with it */
+    _gt_rec **pp = &g_gt_list;
+    while (*pp && *pp != r) pp = &(*pp)->next;
+    if (*pp) *pp = r->next;
+    free_now = 1;
+  } else {
+    WakeAllConditionVariable(&g_gt_cv);
+  }
+  LeaveCriticalSection(&g_gt_cs);
+  if (free_now) free(r);
+}
+
+static _gt_rec *_gt_lookup(_gt_rec *r)
+{
+  for (_gt_rec *p = g_gt_list; p; p = p->next) if (p == r) return p;
+  return NULL;
+}
+
+static void __attribute__((sysv_abi)) _bionic_pthread_exit_impl(void *retval)
+{
+  _gt_ready();
+  _gt_rec *r = (_gt_rec *)TlsGetValue(g_gt_tls);
+  if (r) _gt_complete(r, retval);
+  pthread_exit(retval);   /* noreturn */
+  for (;;) Sleep(INFINITE);  /* unreachable; keeps the compiler honest */
+}
+
+static int __attribute__((sysv_abi)) _bionic_pthread_join_impl(uintptr_t tid, void **out)
+{
+  _gt_ready();
+  _gt_rec *r = (_gt_rec *)tid;
+  if (r == (_gt_rec *)TlsGetValue(g_gt_tls)) return 35; /* EDEADLK */
+  int free_now = 0, rc = 0;
+  void *ret = NULL;
+  EnterCriticalSection(&g_gt_cs);
+  if (!_gt_lookup(r) || r->joined) {
+    rc = 3; /* ESRCH: no thread with that id could be found */
+  } else if (r->detached) {
+    rc = 22; /* EINVAL: detached threads are not joinable */
+  } else {
+    r->joined = 1;
+    while (!r->completed) SleepConditionVariableCS(&g_gt_cv, &g_gt_cs, INFINITE);
+    ret = r->ret;
+    _gt_rec **pp = &g_gt_list;
+    while (*pp && *pp != r) pp = &(*pp)->next;
+    if (*pp) *pp = r->next;
+    free_now = 1;
+  }
+  LeaveCriticalSection(&g_gt_cs);
+  if (!rc && out) *out = ret;
+  if (free_now) free(r);
+  return rc;
+}
+
+static int __attribute__((sysv_abi)) _bionic_pthread_detach_impl(uintptr_t tid)
+{
+  _gt_ready();
+  _gt_rec *r = (_gt_rec *)tid;
+  int free_now = 0, rc = 0;
+  EnterCriticalSection(&g_gt_cs);
+  if (!_gt_lookup(r)) {
+    rc = 3; /* ESRCH */
+  } else if (r->detached) {
+    rc = 22; /* EINVAL: already detached (mirrors winpthread) */
+  } else {
+    r->detached = 1;
+    if (r->completed) {   /* POSIX: detaching an exited thread reaps it */
+      _gt_rec **pp = &g_gt_list;
+      while (*pp && *pp != r) pp = &(*pp)->next;
+      if (*pp) *pp = r->next;
+      free_now = 1;
+    }
+  }
+  LeaveCriticalSection(&g_gt_cs);
+  if (free_now) free(r);
+  return rc;
+}
+
+static uintptr_t __attribute__((sysv_abi)) _bionic_pthread_self_impl(void)
+{
+  _gt_ready();
+  _gt_rec *r = (_gt_rec *)TlsGetValue(g_gt_tls);
+  if (r) return (uintptr_t)r;
+  /* Not a shim-created thread (main thread, watchdogs): identity only matters
+   * for pthread_equal, so the stable win32 thread id serves. */
+  return (uintptr_t)GetCurrentThreadId() | 0x100000000ull;  /* win pthread_t values are low heap pointers */
+}
+static int __attribute__((sysv_abi)) _bionic_pthread_equal_impl(uintptr_t a, uintptr_t b)
+{ return a == b; }
+
+/* winpthread's versions walk its own _pthread_v list and would choke on the
+ * shim's ids; scheduling is a no-op on this port, so answer benign values. */
+static int __attribute__((sysv_abi)) _bionic_pthread_getschedparam_impl(uintptr_t t, int *pol, void *pm)
+{ (void)t; if (pol) *pol = 0; if (pm) *(int *)pm = 0; return 0; }
+static int __attribute__((sysv_abi)) _bionic_pthread_setschedparam_impl(uintptr_t t, int pol, const void *pm)
+{ (void)t; (void)pol; (void)pm; return 0; }
+
+/* ── pthread keys with SysV destructor bridging ───────────────────────────── */
+static int __attribute__((sysv_abi)) _bionic_key_create(void *key_out, void (*dtor)(void *))
+{
+  _gt_ready();
+  pthread_key_t hk = 0;
+  /* Destructors are run by the shim's sweep, not by winpthread, because the
+   * host would invoke them with the wrong ABI. */
+  if (pthread_key_create(&hk, NULL)) return 12; /* ENOMEM-ish */
+  /* bionic pthread_key_t is a 4-byte int and winpthread's indexes are small,
+   * so only the low 4 bytes may be written back into the guest's variable. */
+  if (!dtor) { *(int *)key_out = (int)hk; return 0; }
+  EnterCriticalSection(&g_gt_cs);
+  for (int i = 0; i < GT_KEY_MAX; i++) if (!g_gt_keys[i].used) {
+    g_gt_keys[i].used = 1; g_gt_keys[i].host_key = hk; g_gt_keys[i].dtor = dtor;
+    LeaveCriticalSection(&g_gt_cs);
+    *(int *)key_out = (int)hk;
+    return 0;
+  }
+  LeaveCriticalSection(&g_gt_cs);
+  pthread_key_delete(hk);
+  return 11; /* EAGAIN: key table full (bionic allows 128; 64 has headroom for the DRM libs) */
+}
+static int __attribute__((sysv_abi)) _bionic_key_delete(pthread_key_t key)
+{
+  _gt_ready();
+  EnterCriticalSection(&g_gt_cs);
+  for (int i = 0; i < GT_KEY_MAX; i++) if (g_gt_keys[i].used && g_gt_keys[i].host_key == key) {
+    g_gt_keys[i].used = 0; g_gt_keys[i].dtor = NULL; break;
+  }
+  LeaveCriticalSection(&g_gt_cs);
+  return pthread_key_delete((pthread_key_t)key);
+}
+#define GT_DESTRUCTOR_PASSES 4  /* PTHREAD_DESTRUCTOR_ITERATIONS on bionic is 4 */
+static void _gt_tls_sweep(void)
+{
+  _gt_ready();
+  for (int pass = 0; pass < GT_DESTRUCTOR_PASSES; pass++) {
+    pthread_key_t keys[GT_KEY_MAX];
+    void (*dtors[GT_KEY_MAX])(void *);
+    int n = 0, ran = 0;
+    EnterCriticalSection(&g_gt_cs);
+    for (int i = 0; i < GT_KEY_MAX; i++) if (g_gt_keys[i].used) {
+      keys[n] = g_gt_keys[i].host_key; dtors[n] = g_gt_keys[i].dtor; n++;
+    }
+    LeaveCriticalSection(&g_gt_cs);
+    for (int i = 0; i < n; i++) {
+      if (!dtors[i]) continue;
+      void *v = pthread_getspecific(keys[i]);
+      if (v) {
+        pthread_setspecific(keys[i], NULL);   /* POSIX: cleared before the destructor runs */
+        ((void (__attribute__((sysv_abi)) *)(void *))dtors[i])(v);
+        ran = 1;
+      }
+    }
+    if (!ran) return;
+  }
+}
 
 /* ── guest thread audit ─────────────────────────────────────────────────────
  * Every guest thread Apple's libraries start lands in _bionic_pthread_create,
@@ -391,14 +625,18 @@ void hybris_guest_thread_stats(unsigned *live, unsigned *peak, unsigned *total, 
 }
 
 static void *_bionic_thread_entry(void *p){ struct _bionic_thread_tramp *t=(struct _bionic_thread_tramp*)p;
-  void*(__attribute__((sysv_abi))*fn)(void*)=(void*(__attribute__((sysv_abi))*)(void*))t->fn; void*arg=t->arg; free(t);
+  void*(__attribute__((sysv_abi))*fn)(void*)=(void*(__attribute__((sysv_abi))*)(void*))t->fn; void*arg=t->arg; _gt_rec *rec=t->rec; free(t);
+  _gt_ready();   /* the entry runs on the new thread before g_gt_tls is guaranteed */
+  TlsSetValue(g_gt_tls, rec);
   WTRACE("[thread-entry] fn=%p tid=%lu BEGIN\n",(void*)(uintptr_t)fn,(unsigned long)GetCurrentThreadId());
    void *r=hybris_guest_thread_call((void *)(uintptr_t)fn, arg);
   WTRACE("[thread-entry] fn=%p tid=%lu END\n",(void*)(uintptr_t)fn,(unsigned long)GetCurrentThreadId());
   __atomic_sub_fetch(&g_guest_threads_live, 1, __ATOMIC_RELAXED);
+  _gt_complete(rec, r);   /* no-op if the start routine already exited through pthread_exit */
   return r; }
 static int __attribute__((sysv_abi)) _bionic_pthread_create(void *tid,const void *attr,void *(*fn)(void*),void *arg)
-{ (void)attr; WTRACE("[pthread_create] fn=%p\n",(void*)(uintptr_t)fn); _wtrace_stack("pthread_create", (void*)(uintptr_t)fn, arg);
+{ WTRACE("[pthread_create] fn=%p\n",(void*)(uintptr_t)fn); _wtrace_stack("pthread_create", (void*)(uintptr_t)fn, arg);
+  _gt_ready();
   /* Refuse past the cap instead of letting a retry loop exhaust the process. */
   if ((unsigned)__atomic_load_n(&g_guest_threads_live, __ATOMIC_RELAXED) >= guest_thread_limit()) {
     long refused = __atomic_add_fetch(&g_guest_threads_refused, 1, __ATOMIC_RELAXED);
@@ -409,7 +647,35 @@ static int __attribute__((sysv_abi)) _bionic_pthread_create(void *tid,const void
     return 11; /* EAGAIN */
   }
   struct _bionic_thread_tramp *t=(struct _bionic_thread_tramp*)malloc(sizeof *t); if(!t) return EAGAIN;
-  t->fn=fn; t->arg=arg; int rc=pthread_create((pthread_t*)tid,NULL,_bionic_thread_entry,t); if(rc)free(t); else {
+  _gt_rec *rec=(_gt_rec*)calloc(1,sizeof *rec); if(!rec){ free(t); return EAGAIN; }
+  /* The guest blob carries the winpthread attr layout (the shim's attr hooks
+   * wrote it).  Honour the guest's detach state and stack size, but create the
+   * host thread DETACHED unconditionally: join/detach/zombie semantics are
+   * owned by the shim registry, and only host-detached threads are guaranteed
+   * to release their winpthread handle/event/struct at exit. */
+  pthread_attr_t hattr; pthread_attr_init(&hattr);
+  size_t stksz = 0;
+  if (attr) {
+    int ds = 0;
+    pthread_attr_getdetachstate((const pthread_attr_t*)attr, &ds);
+    rec->detached = (ds & PTHREAD_CREATE_DETACHED) ? 1 : 0;
+    pthread_attr_getstacksize((const pthread_attr_t*)attr, &stksz);
+    if (stksz) pthread_attr_setstacksize(&hattr, stksz);
+  }
+  pthread_attr_setdetachstate(&hattr, PTHREAD_CREATE_DETACHED);
+  t->fn=fn; t->arg=arg; t->rec=rec;
+  EnterCriticalSection(&g_gt_cs);
+  rec->next = g_gt_list; g_gt_list = rec;
+  LeaveCriticalSection(&g_gt_cs);
+  int rc=pthread_create((pthread_t*)tid,&hattr,_bionic_thread_entry,t);
+  pthread_attr_destroy(&hattr);
+  if(rc){
+    EnterCriticalSection(&g_gt_cs);
+    _gt_rec **pp=&g_gt_list; while(*pp && *pp!=rec) pp=&(*pp)->next; if(*pp)*pp=rec->next;
+    LeaveCriticalSection(&g_gt_cs);
+    free(rec); free(t);
+  } else {
+    if (tid) *(uintptr_t*)tid = (uintptr_t)rec;   /* shim thread id, not the host pthread_t */
     long total = __atomic_add_fetch(&g_guest_threads_total, 1, __ATOMIC_RELAXED);
     long live = __atomic_add_fetch(&g_guest_threads_live, 1, __ATOMIC_RELAXED);
     long peak = __atomic_load_n(&g_guest_threads_peak, __ATOMIC_RELAXED);
@@ -880,8 +1146,14 @@ static const struct _w32_hook win32_hooks[] = {
     HA(pthread_create,_bionic_pthread_create),
     HA(pthread_kill,_bionic_pthread_kill),
     HA(pthread_sigmask,_bionic_pthread_sigmask),
-    HW(pthread_exit), HW(pthread_join), HW(pthread_detach), HW(pthread_self),
-    HW(pthread_equal), HW(pthread_getschedparam), HW(pthread_setschedparam),
+    /* Thread lifecycle is shim-owned: the registry above, not winpthread,
+     * holds join/detach state so that a detached guest thread releases every
+     * OS handle at exit (winpthread leaks the joinable zombie otherwise). */
+    HA(pthread_exit,_bionic_pthread_exit_impl), HA(pthread_join,_bionic_pthread_join_impl),
+    HA(pthread_detach,_bionic_pthread_detach_impl), HA(pthread_self,_bionic_pthread_self_impl),
+    HA(pthread_equal,_bionic_pthread_equal_impl),
+    HA(pthread_getschedparam,_bionic_pthread_getschedparam_impl),
+    HA(pthread_setschedparam,_bionic_pthread_setschedparam_impl),
 
     /* pthread mutex (bionic int32 spinlock) */
     HA(pthread_mutex_init,_bionic_mutex_init), HA(pthread_mutex_destroy,_bionic_mutex_destroy),
@@ -908,7 +1180,8 @@ static const struct _w32_hook win32_hooks[] = {
     HW(pthread_condattr_setpshared), HW(pthread_condattr_getclock), HW(pthread_condattr_setclock),
 
     /* pthread key / once / attr */
-    HW(pthread_key_create), HW(pthread_key_delete), HA(pthread_getspecific,_bionic_getspecific),
+    HA(pthread_key_create,_bionic_key_create), HA(pthread_key_delete,_bionic_key_delete),
+    HA(pthread_getspecific,_bionic_getspecific),
     HW(pthread_setspecific), HA(pthread_once,_bionic_pthread_once), HW(pthread_getname_np),
     HA(pthread_attr_init,_bionic_attr_init), HA(pthread_attr_destroy,_bionic_attr_destroy),
     HA(pthread_attr_setdetachstate,_bionic_attr_setdetachstate), HA(pthread_attr_getdetachstate,_bionic_attr_getdetachstate),

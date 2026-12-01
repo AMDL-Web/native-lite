@@ -752,6 +752,65 @@ Interpretation:
 Both numbers are per unit of *guest* work, not per unit of time, and neither is
 released when the process goes idle.
 
+### 7a. Root cause and fix (2026-12-01): joinable-thread zombies in winpthread
+
+The leak is fully explained by the guest pthread lifecycle emulation, not by
+networking.  mingw-w64 winpthreads creates every thread joinable by default,
+and a joinable thread that exits without ever being consumed by
+`pthread_join`/`pthread_detach` keeps its `HANDLE` **and its `_pthread_v`
+struct** allocated forever (`thread.c`: the detached-at-create path calls
+`CloseHandle(t->h)` itself; the joinable path only releases the handle inside
+`pthread_join`/`pthread_detach`).  The handle keeps the kernel thread object
+alive, and the thread's user-mode stack memory is owned by that object — which
+is why a single unreaped thread costs roughly one OS handle *and* tens of KB
+of RSS here, matching the measured 7-8 handles and ~100 KB per guest network
+request (~27 threads per soak round).  On Linux/glibc a POSIX zombie only
+pins memory, so the same guest behaviour is harmless there and the bug was
+Windows-specific.
+
+The shim had two cooperating defects:
+
+1. `_bionic_pthread_create` dropped the guest `pthread_attr_t` entirely, so
+   even a correctly detached-in-guest thread became host-joinable.
+2. `_bionic_attr_setdetachstate` passed the *bionic* constant `1`
+   (`PTHREAD_CREATE_DETACHED`) into the winpthread setter, which uses `0x04`;
+   the setter failed validation and silently kept the attr joinable.
+
+Fix, all in `hybris/common/windows_hook_table.c`:
+
+- The detachstate constants are translated in both directions
+  (bionic JOINABLE=0/DETACHED=1 <-> winpthread 0/0x04).
+- Join/detach/zombie semantics no longer rely on winpthread at all.  Every
+  host thread is created **detached** (winpthread then reliably closes its own
+  handle and event at exit), and the shim keeps a small registry implementing
+  POSIX rules: `pthread_join` waits on a condition variable and reaps the
+  zombie, `pthread_detach` frees an already-exited zombie at once, and a
+  detached-at-create thread frees its record as it exits.  An unreaped
+  joinable thread now costs only the malloc'd registry record — the POSIX
+  zombie — and no OS handle, no stack, no winpthread struct.
+- `pthread_key_create` historically dropped the guest's TLS destructor because
+  winpthread would have invoked it with the wrong (Windows) ABI.  The shim now
+  keeps a key table and runs SysV destructors at thread exit (up to bionic's
+  4 iteration passes), closing the per-thread heap leak that was the other
+  half of the RSS creep.
+
+Regression test: `recovery/tests/thread_lifecycle_smoke.c` (built as
+`thread-lifecycle-smoke.exe` by `scripts/build-windows-amd64.sh`) drives 400
+detached/joined churn threads plus 64 deliberately unreaped joinable threads
+through the hook table and asserts `GetProcessHandleCount` does not grow; it
+also checks the attr round-trip, join return values, join-of-detached EINVAL
+and the TLS destructor firing once.  Cross-compiled with mingw-w64 the suite
+passes under Wine (handle counts are stubbed to 0 there, so the handle
+assertions need a real Windows run); on Windows the DLL and test sit beside
+each other in the runtime directory.
+
+What is deliberately **not** changed: CRT fd/pipe bookkeeping (already closed
+through `_sysv_close`), the synthetic socket table (already `closesocket`ed in
+`_net_close`), and the per-`std::thread` host wrapper threads (host CRT,
+no leak).  Re-run `handle-budget.ps1` on Windows to confirm the `/key` and
+`/m3u8` phases are now flat; the supervisor restart contract remains the
+correct answer for a wedged guest, independent of this fix.
+
 ### 8. Status after this phase
 
 | capability | state | evidence |
