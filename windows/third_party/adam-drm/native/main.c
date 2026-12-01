@@ -2193,34 +2193,44 @@ static inline void *new_socket_account(void *args)
 
 char* get_account_storefront_id(struct shared_ptr reqCtx) {
     union std_string *region = malloc(sizeof(union std_string));
+    if (!region) return NULL;
+    memset(region, 0, sizeof(union std_string));
     struct shared_ptr urlbag = {.obj = 0x0, .ctrl_blk = 0x0};
     _ZNK17storeservicescore14RequestContext20storeFrontIdentifierERKNSt6__ndk110shared_ptrINS_6URLBagEEE(region, reqCtx.obj, &urlbag);
     const char *region_str = std_string_data(region);
-    if (region_str) {
-        char *result = strdup(region_str); 
-        free(region);
-        return result;
-    } 
-    return NULL;
+    char *result = (region_str && region_str[0]) ? strdup(region_str) : NULL;
+    free_guest_std_string(region);
+    return result;
 }
 
 void write_storefront_id(void) {
+    if (!g_storefront_id || !g_storefront_id[0]) return;
     FILE *fp = fopen(strcat_b(args_info.base_dir_arg, "/STOREFRONT_ID"), "w");
+    if (!fp) { perror("[!] write_storefront_id: fopen"); return; }
     DRM_DEBUG("[+] StoreFront ID: %s\n", g_storefront_id);
     fprintf(fp, "%s", g_storefront_id);
     fclose(fp);
 }
 
 char *get_guid() {
-    char *ret[2];
-    _ZN17storeservicescore10DeviceGUID4guidEv(ret, g_GUID.obj);
-    char *raw = _ZNK13mediaplatform4Data5bytesEv(ret[0]);
-    size_t len = _ZNK13mediaplatform4Data6lengthEv(ret[0]);
+    struct shared_ptr ret = {0, 0};
+    _ZN17storeservicescore10DeviceGUID4guidEv(&ret, g_GUID.obj);
+    if (!ret.obj) {
+        release_persistent_key(&ret);
+        return NULL;
+    }
+    char *raw = _ZNK13mediaplatform4Data5bytesEv(ret.obj);
+    size_t len = _ZNK13mediaplatform4Data6lengthEv(ret.obj);
     /* Data::bytes() is NOT null-terminated — copy to a null-terminated buffer */
-    char *guid = malloc(len + 1);
-    if (!guid) return NULL;
-    memcpy(guid, raw, len);
-    guid[len] = '\0';
+    char *guid = NULL;
+    if (raw && len > 0) {
+        guid = malloc(len + 1);
+        if (guid) {
+            memcpy(guid, raw, len);
+            guid[len] = '\0';
+        }
+    }
+    release_persistent_key(&ret);
     return guid;
 }
 
@@ -2230,17 +2240,32 @@ long long getCurrentTimeMillis() {
     return tv.tv_sec * 1000LL + tv.tv_usec / 1000;
 }
 
-
-char *get_music_user_token(char *guid, char *authToken, struct shared_ptr reqCtx){
-    uint8_t *ptr = (uint8_t *)calloc(1, 2048);
-    if (!ptr) return NULL;
+/* Build a libc++-compatible shared_ptr<HTTPMessage> whose emplaced object sits
+ * at offset +0x18 (matching __shared_ptr_emplace<HTTPMessage>::__on_zero_shared)
+ * with __shared_owners_ = 0 and __shared_weak_owners_ = 0 (1 strong ref). */
+static struct shared_ptr make_http_message_refcounted(const char *urlstr, const char *methodstr) {
+    uint8_t *ptr = (uint8_t *)guest_operator_new(512);
+    if (!ptr) return (struct shared_ptr){.obj = NULL, .ctrl_blk = NULL};
+    memset(ptr, 0, 512);
     *(void **)(ptr) =
         &_ZTVNSt6__ndk120__shared_ptr_emplaceIN13mediaplatform11HTTPMessageENS_9allocatorIS2_EEEE +
         2;
-    struct shared_ptr httpMessage = {.obj = ptr + 32, .ctrl_blk = ptr};
-    union std_string url = new_std_string("https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/createMusicToken");
-    union std_string method = new_std_string("POST");
+    struct shared_ptr httpMessage = {.obj = ptr + 24, .ctrl_blk = ptr};
+    union std_string url = {0};
+    union std_string method = {0};
+    _ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm(&url, urlstr, strlen(urlstr));
+    _ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm(&method, methodstr, strlen(methodstr));
     _ZN13mediaplatform11HTTPMessageC2ENSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES7_(httpMessage.obj, &url, &method);
+    _ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev(&method);
+    _ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev(&url);
+    return httpMessage;
+}
+
+char *get_music_user_token(char *guid, char *authToken, struct shared_ptr reqCtx){
+    if (!guid || !authToken) return NULL;
+    struct shared_ptr httpMessage = make_http_message_refcounted(
+        "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/createMusicToken", "POST");
+    if (!httpMessage.obj) return NULL;
     union std_string contentTypeHeader = new_std_string("Content-Type");
     union std_string contentTypeValue = new_std_string("application/json; charset=UTF-8");
     _ZN13mediaplatform11HTTPMessage9setHeaderERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES9_(httpMessage.obj, &contentTypeHeader, &contentTypeValue);
@@ -2256,55 +2281,65 @@ char *get_music_user_token(char *guid, char *authToken, struct shared_ptr reqCtx
     /* The assertion is a JWT that can exceed any fixed buffer; serialise it with cJSON (PR #1). */
     char *body = drm_music_token_request(guid, authToken, getCurrentTimeMillis());
     if (body == NULL) {
+        release_persistent_key(&httpMessage);
         return NULL;
     }
 
+    /* HTTPMessage::setBodyData copies into mediaplatform::Data(ptr, len, true). */
     _ZN13mediaplatform11HTTPMessage11setBodyDataEPcm(httpMessage.obj, body, strlen(body));
-    /* NOTE: do NOT free body before run() — new hybris stores pointer, not copy */
+    cJSON_free(body);
+
     uint8_t *urlRequest = (uint8_t *)calloc(1, 2048);
-    if (!urlRequest) { free(ptr); return NULL; }
+    if (!urlRequest) {
+        release_persistent_key(&httpMessage);
+        return NULL;
+    }
     _ZN17storeservicescore10URLRequestC2ERKNSt6__ndk110shared_ptrIN13mediaplatform11HTTPMessageEEERKNS2_INS_14RequestContextEEE(urlRequest, &httpMessage, &reqCtx);
     _ZN17storeservicescore10URLRequest3runEv(urlRequest);
+
+    char *result = NULL;
     struct shared_ptr *err = _ZNK17storeservicescore10URLRequest5errorEv(urlRequest);
-    if (err->obj != NULL) {
+    if (err && err->obj != NULL) {
         int code = store_error_code(err->obj);
         const char *what = _ZNK17storeservicescore19StoreErrorCondition4whatEv(err->obj);
         fprintf(stderr, "[!] createMusicToken error: code=%d, message=%s\n", code, what ? what : "none");
-        return NULL;
+    } else {
+        struct shared_ptr *urlResp = _ZNK17storeservicescore10URLRequest8responseEv(urlRequest);
+        struct shared_ptr *resp = (urlResp && urlResp->obj) ? _ZNK17storeservicescore11URLResponse18underlyingResponseEv(urlResp->obj) : NULL;
+        void *http_message_obj = resp ? resp->obj : NULL;
+        void *data_ptr = http_message_obj ? *(void **)((char *)http_message_obj + 48) : NULL;
+        char *respBody = data_ptr ? _ZNK13mediaplatform4Data5bytesEv(data_ptr) : NULL;
+        cJSON *json = respBody ? cJSON_Parse(respBody) : NULL;
+        cJSON *token_obj = json ? cJSON_GetObjectItemCaseSensitive(json, "music_token") : NULL;
+        char *token = cJSON_GetStringValue(token_obj);
+        if (token != NULL && token[0] != '\0') {
+            result = strdup(token);
+        } else {
+            const char *err_desc = json ? cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "error_description")) : NULL;
+            const char *err_code = json ? cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "error")) : NULL;
+            fprintf(stderr, "[!] createMusicToken failed: %s (%s)\n",
+                    err_desc ? err_desc : "unknown error",
+                    err_code ? err_code : "?");
+        }
+        if (json) cJSON_Delete(json);
     }
-    struct shared_ptr *urlResp = _ZNK17storeservicescore10URLRequest8responseEv(urlRequest);
-    struct shared_ptr *resp = _ZNK17storeservicescore11URLResponse18underlyingResponseEv(urlResp->obj);
-    void *http_message_obj = resp->obj;
-    void* data_ptr = *(void**)((char*)http_message_obj + 48);
-    char *respBody = data_ptr ? _ZNK13mediaplatform4Data5bytesEv(data_ptr) : NULL;
-    cJSON *json = cJSON_Parse(respBody);
-    cJSON *token_obj = cJSON_GetObjectItemCaseSensitive(json, "music_token");
-    char *token = cJSON_GetStringValue(token_obj);
-    if (token == NULL) {
-        const char *err_desc = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "error_description"));
-        const char *err_code = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "error"));
-        fprintf(stderr, "[!] createMusicToken failed: %s (%s)\n",
-                err_desc ? err_desc : "unknown error",
-                err_code ? err_code : "?");
-        return NULL;
-    }
-    char *result = strdup(token);
+
+    _ZN17storeservicescore10URLRequestD2Ev(urlRequest);
+    free(urlRequest);
+    release_persistent_key(&httpMessage);
     return result;
 }
 
 
 char* get_dev_token(struct shared_ptr reqCtx) {
-    uint8_t *ptr = (uint8_t *)calloc(1, 2048);
-    if (!ptr) return NULL;
-    *(void **)(ptr) =
-        &_ZTVNSt6__ndk120__shared_ptr_emplaceIN13mediaplatform11HTTPMessageENS_9allocatorIS2_EEEE +
-        2;
-    struct shared_ptr httpMessage = {.obj = ptr + 32, .ctrl_blk = ptr};
-    union std_string url = new_std_string("https://sf-api-token-service.itunes.apple.com/apiToken");
-    union std_string method = new_std_string("GET");
-    _ZN13mediaplatform11HTTPMessageC2ENSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES7_(httpMessage.obj, &url, &method);
+    struct shared_ptr httpMessage = make_http_message_refcounted(
+        "https://sf-api-token-service.itunes.apple.com/apiToken", "GET");
+    if (!httpMessage.obj) return NULL;
     uint8_t *urlRequest = (uint8_t *)calloc(1, 2048);
-    if (!urlRequest) { free(ptr); return NULL; }
+    if (!urlRequest) {
+        release_persistent_key(&httpMessage);
+        return NULL;
+    }
     _ZN17storeservicescore10URLRequestC2ERKNSt6__ndk110shared_ptrIN13mediaplatform11HTTPMessageEEERKNS2_INS_14RequestContextEEE(urlRequest, &httpMessage, &reqCtx);
     union std_string clientIdName = new_std_string("clientId");
     union std_string clientIdValue = new_std_string("musicAndroid");
@@ -2313,27 +2348,33 @@ char* get_dev_token(struct shared_ptr reqCtx) {
     union std_string versionValue = new_std_string("1");
     _ZN17storeservicescore10URLRequest19setRequestParameterERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES9_(urlRequest, &versionName, &versionValue);
     _ZN17storeservicescore10URLRequest3runEv(urlRequest);
+
+    char *result = NULL;
     struct shared_ptr *err = _ZNK17storeservicescore10URLRequest5errorEv(urlRequest);
-    if (err->obj != NULL) {
+    if (err && err->obj != NULL) {
         int code = store_error_code(err->obj);
         const char *what = _ZNK17storeservicescore19StoreErrorCondition4whatEv(err->obj);
         fprintf(stderr, "[!] devToken error: code=%d, message=%s\n", code, what ? what : "none");
-        return NULL;
+    } else {
+        struct shared_ptr *urlResp = _ZNK17storeservicescore10URLRequest8responseEv(urlRequest);
+        struct shared_ptr *resp = (urlResp && urlResp->obj) ? _ZNK17storeservicescore11URLResponse18underlyingResponseEv(urlResp->obj) : NULL;
+        void *http_message_obj = resp ? resp->obj : NULL;
+        void *data_ptr = http_message_obj ? *(void **)((char *)http_message_obj + 48) : NULL;
+        char *respBody = data_ptr ? _ZNK13mediaplatform4Data5bytesEv(data_ptr) : NULL;
+        cJSON *json = respBody ? cJSON_Parse(respBody) : NULL;
+        cJSON *token_obj = json ? cJSON_GetObjectItemCaseSensitive(json, "token") : NULL;
+        char *token = cJSON_GetStringValue(token_obj);
+        if (token != NULL && token[0] != '\0') {
+            result = strdup(token);
+        } else {
+            fprintf(stderr, "[!] devToken error: token field missing in response\n");
+        }
+        if (json) cJSON_Delete(json);
     }
-    struct shared_ptr *urlResp = _ZNK17storeservicescore10URLRequest8responseEv(urlRequest);
-    struct shared_ptr *resp = _ZNK17storeservicescore11URLResponse18underlyingResponseEv(urlResp->obj);
-    void *http_message_obj = resp->obj;
-    void** data_ptr_location = (void**)((char*)http_message_obj + 48);
-    void* data_ptr = *data_ptr_location;
-    char *respBody = _ZNK13mediaplatform4Data5bytesEv(data_ptr);
-    cJSON *json = cJSON_Parse(respBody);
-    cJSON *token_obj = cJSON_GetObjectItemCaseSensitive(json, "token");
-    char *token = cJSON_GetStringValue(token_obj);
-    if (token == NULL) {
-        fprintf(stderr, "[!] devToken error: token field missing in response\n");
-        return NULL;
-    }
-    char *result = strdup(token);
+
+    _ZN17storeservicescore10URLRequestD2Ev(urlRequest);
+    free(urlRequest);
+    release_persistent_key(&httpMessage);
     return result;
 }
 

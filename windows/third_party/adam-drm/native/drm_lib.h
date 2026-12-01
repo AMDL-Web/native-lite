@@ -76,6 +76,14 @@ char *drm_lib_get_m3u8(unsigned long adam_id);
  * Returns a malloc'd JSON string the caller must free(), or NULL on error. */
 char *drm_lib_get_account(void);
 
+/* drm_lib_refresh_account — fetch fresh storefront/dev/music tokens from Apple
+ * for the active session, persist STOREFRONT_ID / DEV_TOKEN / MUSIC_TOKEN
+ * atomically, update the in-memory account state, and return
+ * {"storefront_id":…,"dev_token":…,"music_token":…}.
+ * Returns a malloc'd JSON string the caller must free(), or NULL on error
+ * (leaving the previously cached tokens intact). */
+char *drm_lib_refresh_account(void);
+
 /* drm_lib_get_mv — progressive MV URL + download key for adamId.
  * out_url, out_dk: set to malloc'd strings; caller must free both.
  * out_has_itun: set to 1 if an itun decryptor is ready for this adamId.

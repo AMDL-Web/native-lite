@@ -1,25 +1,33 @@
 #include "native_server.h"
 #include "native_apple_api.h"
+#include "native_tokens.h"
 #include "key_context.h"
 #include "template_capture.h"
 #include "guest_threads.h"
 #include "../../../../common/guest_watchdog.hpp"
 #include "../../../../common/key_lane_cache.hpp"
 #include "../../../../common/process_stats.hpp"
+#include "../../../../common/token_refresh_scheduler.hpp"
 #include "../../../../common/httplib.h"
 #include "arm-reference/cJSON.h"
-#include <mutex>
-#include <fstream>
-#include <sstream>
-#include <vector>
-#include <cstring>
-#include <cstdlib>
-#include <cstdio>
-#include <sys/stat.h>
-#include <time.h>
-#include <chrono>
-#include <thread>
+#include <atomic>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <mutex>
+#include <poll.h>
+#include <sstream>
+#include <sys/stat.h>
+#include <thread>
+#include <time.h>
+#include <unistd.h>
+#include <vector>
 
 extern "C" void* __loader_dlsym(void*, const char*, const void*);
 
@@ -130,16 +138,53 @@ void startStatsLogger() {
 std::mutex webTokenMutex;
 std::string cachedWebDevToken;
 std::chrono::steady_clock::time_point lastWebDevAttempt;
+int shutdownPipe[2] = {-1, -1};
+
+void shutdownSignalHandler(int /*sig*/) {
+    char byte = 's';
+    if (shutdownPipe[1] >= 0) {
+        ssize_t ignored = write(shutdownPipe[1], &byte, 1);
+        (void)ignored;
+    }
+}
+
+void initAccountTokenCache(const std::string& sessionDir) {
+    std::lock_guard<std::mutex> lock(webTokenMutex);
+    g_tokens.base_dir = sessionDir;
+    g_tokens.load();
+    std::string music = readFile(sessionDir + "/MUSIC_TOKEN");
+    if (!music.empty()) g_tokens.music_token = music;
+    std::string storefront = readFile(sessionDir + "/STOREFRONT_ID");
+    if (!storefront.empty()) g_tokens.storefront_id = normalizeStorefrontId(storefront);
+    else if (!g_tokens.storefront_id.empty()) g_tokens.storefront_id = normalizeStorefrontId(g_tokens.storefront_id);
+    std::string dev = readFile(sessionDir + "/DEVELOPER_TOKEN");
+    if (dev.empty()) dev = readFile(sessionDir + "/DEV_TOKEN");
+    if (!dev.empty()) g_tokens.dev_token = dev;
+    if (!g_tokens.music_token.empty()) g_tokens.save();
+}
+
+int64_t cachedMusicTokenMtime(const std::string& sessionDir) {
+    time_t at = fileTime(sessionDir + "/MUSIC_TOKEN");
+    if (at <= 0) at = fileTime(sessionDir + "/token_cache.json");
+    return static_cast<int64_t>(at);
+}
 
 /* Lyrics, webplayback and acquireWebPlaybackLicense use the WebPlay developer
  * token embedded in music.apple.com's JavaScript.  The Android storeservices
  * token in DEVELOPER_TOKEN is only a fallback; Apple rejects it for license. */
 WebTokenBundle readWebTokens(const std::string& sessionDir) {
     WebTokenBundle out;
-    out.music = readFile(sessionDir + "/MUSIC_TOKEN");
-    out.region = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
 
     std::lock_guard<std::mutex> lock(webTokenMutex);
+    if (g_tokens.music_token.empty()) {
+        g_tokens.music_token = readFile(sessionDir + "/MUSIC_TOKEN");
+    }
+    if (g_tokens.storefront_id.empty()) {
+        g_tokens.storefront_id = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
+    }
+    out.music = g_tokens.music_token;
+    out.region = g_tokens.storefront_id;
+
     const auto now = std::chrono::steady_clock::now();
     if (cachedWebDevToken.empty()) {
         if (lastWebDevAttempt == std::chrono::steady_clock::time_point{} ||
@@ -155,14 +200,15 @@ WebTokenBundle readWebTokens(const std::string& sessionDir) {
 
     out.dev = cachedWebDevToken;
     if (out.dev.empty()) {
-        out.dev = readFile(sessionDir + "/DEVELOPER_TOKEN");
+        out.dev = g_tokens.dev_token;
+        if (out.dev.empty()) out.dev = readFile(sessionDir + "/DEVELOPER_TOKEN");
         if (out.dev.empty()) out.dev = readFile(sessionDir + "/DEV_TOKEN");
     }
     return out;
 }
 }
 
-int native_server_run(void* library, uintptr_t base, NativeShared, const std::string& sessionDir,
+int native_server_run(void* library, uintptr_t base, NativeShared context, const std::string& sessionDir,
                       const std::string& runtimeDir, int port) {
     /* The runtime directory comes from the command line; the environment variable
      * is only a fallback for a launcher that cannot pass it. */
@@ -181,6 +227,70 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
         return 1;
     }
 
+    const int64_t initialRefreshedAt = cachedMusicTokenMtime(sessionDir);
+    initAccountTokenCache(sessionDir);
+
+    native_lite::TokenRefreshConfig refreshCfg;
+    refreshCfg.interval_sec = native_lite::token_refresh_interval_from_env(1800);
+    refreshCfg.max_retry_sec = refreshCfg.interval_sec;
+    native_lite::TokenRefreshScheduler tokenScheduler(
+        refreshCfg,
+        [library, base, context, sessionDir]() -> native_lite::TokenRefreshResult {
+            if (!context.object) {
+                return native_lite::TokenRefreshResult{false, 0};
+            }
+            const int timeout = native_lite::guest_timeout_ms("NATIVE_GUEST_TOKEN_TIMEOUT_MS", 45000);
+            std::fprintf(stderr, "[INFO] background token refresh starting\n");
+            std::fflush(stderr);
+            struct TokenRefreshCall {
+                bool ok = false;
+                NativeTokens tokens;
+            } call;
+            bool finished = false;
+            {
+                std::lock_guard<std::mutex> lock(playbackMutex);
+                finished = native_lite::run_guest_bounded<TokenRefreshCall>(
+                    "token-refresh", timeout,
+                    [library, base, context]() -> TokenRefreshCall {
+                        TokenRefreshCall out;
+                        out.ok = native_account_tokens(library, base, context, out.tokens);
+                        return out;
+                    },
+                    &call);
+            }
+            if (!finished || !call.ok || call.tokens.user.empty()) {
+                std::fprintf(stderr, "[WARN] background token refresh failed\n");
+                std::fflush(stderr);
+                return native_lite::TokenRefreshResult{false, 0};
+            }
+            if (!save_native_tokens(sessionDir.c_str(), call.tokens)) {
+                std::fprintf(stderr, "[WARN] background token refresh failed to persist token files\n");
+                std::fflush(stderr);
+            }
+            {
+                std::lock_guard<std::mutex> lock(webTokenMutex);
+                g_tokens.base_dir = sessionDir;
+                g_tokens.storefront_id = normalizeStorefrontId(call.tokens.storefront);
+                g_tokens.dev_token = call.tokens.developer;
+                g_tokens.music_token = call.tokens.user;
+                g_tokens.save();
+            }
+            int64_t refreshedAt = cachedMusicTokenMtime(sessionDir);
+            if (refreshedAt <= 0) refreshedAt = static_cast<int64_t>(std::time(nullptr));
+            std::fprintf(stderr, "[INFO] background token refresh completed\n");
+            std::fflush(stderr);
+            return native_lite::TokenRefreshResult{true, refreshedAt};
+        });
+
+    {
+        bool hasToken = false;
+        {
+            std::lock_guard<std::mutex> lock(webTokenMutex);
+            hasToken = !g_tokens.music_token.empty();
+        }
+        tokenScheduler.start(initialRefreshedAt, hasToken);
+    }
+
     httplib::Server server;
     server.set_read_timeout(10, 0);
     server.set_write_timeout(30, 0);
@@ -192,7 +302,14 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
     server.Get("/status", [sessionDir](const httplib::Request&, httplib::Response& res) {
         cJSON* data = cJSON_CreateObject();
         cJSON* regions = cJSON_CreateArray();
-        std::string storefront = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
+        std::string storefront;
+        {
+            std::lock_guard<std::mutex> lock(webTokenMutex);
+            storefront = g_tokens.storefront_id;
+        }
+        if (storefront.empty()) {
+            storefront = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
+        }
         if (!storefront.empty()) cJSON_AddItemToArray(regions, cJSON_CreateString(storefront.c_str()));
         cJSON_AddItemToObject(data, "regions", regions);
         cJSON_AddStringToObject(data, "name", readFile(sessionDir + "/APPLE_ID").c_str());
@@ -209,20 +326,28 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
         res.set_content(jsonSuccess(data), "application/json");
     });
 
-    server.Get("/token", [sessionDir](const httplib::Request&, httplib::Response& res) {
-        std::string region = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
-        std::string music = readFile(sessionDir + "/MUSIC_TOKEN");
+    server.Get("/token", [sessionDir, &tokenScheduler](const httplib::Request&, httplib::Response& res) {
+        std::string region;
+        std::string music;
+        {
+            std::lock_guard<std::mutex> lock(webTokenMutex);
+            region = g_tokens.storefront_id;
+            music = g_tokens.music_token;
+        }
+        if (music.empty()) {
+            region = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
+            music = readFile(sessionDir + "/MUSIC_TOKEN");
+        }
         if (music.empty()) {
             res.status = 503;
             res.set_content(jsonError(503, "music token not available"), "application/json");
             return;
         }
-        time_t refreshed = fileTime(sessionDir + "/MUSIC_TOKEN");
         cJSON* data = cJSON_CreateObject();
         cJSON_AddStringToObject(data, "region", region.c_str());
         cJSON_AddStringToObject(data, "music_token", music.c_str());
-        cJSON_AddNumberToObject(data, "refreshed_at", double(refreshed));
-        cJSON_AddNumberToObject(data, "next_refresh_at", 0);
+        cJSON_AddNumberToObject(data, "refreshed_at", double(tokenScheduler.refreshed_at()));
+        cJSON_AddNumberToObject(data, "next_refresh_at", double(tokenScheduler.next_refresh_at()));
         res.set_content(jsonSuccess(data), "application/json");
     });
 
@@ -381,13 +506,58 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
     const std::string host = hostEnv && *hostEnv ? hostEnv : "127.0.0.1";
     if (!server.bind_to_port(host.c_str(), port)) {
         std::fprintf(stderr, "[ERROR] listen failed on %s:%d\n", host.c_str(), port);
+        tokenScheduler.stop();
         return 1;
     }
+
+    std::atomic<bool> shutdownRequested{false};
+    std::thread shutdownWatcher;
+    bool hasShutdownPipe = (pipe(shutdownPipe) == 0);
+    if (hasShutdownPipe) {
+        fcntl(shutdownPipe[0], F_SETFD, FD_CLOEXEC);
+        fcntl(shutdownPipe[1], F_SETFD, FD_CLOEXEC);
+        fcntl(shutdownPipe[1], F_SETFL, O_NONBLOCK);
+        struct sigaction sa{};
+        sa.sa_handler = shutdownSignalHandler;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGINT, &sa, nullptr);
+        sigaction(SIGTERM, &sa, nullptr);
+        shutdownWatcher = std::thread([&server, &tokenScheduler, &shutdownRequested]() {
+            struct pollfd pfd{};
+            pfd.fd = shutdownPipe[0];
+            pfd.events = POLLIN;
+            while (poll(&pfd, 1, -1) < 0 && errno == EINTR) {}
+            char byte = 0;
+            ssize_t n = read(shutdownPipe[0], &byte, 1);
+            if (n > 0 && byte == 's') {
+                shutdownRequested.store(true, std::memory_order_relaxed);
+                std::fprintf(stderr, "[INFO] shutdown signal received, stopping native-lite\n");
+                std::fflush(stderr);
+                tokenScheduler.request_stop();
+                server.stop();
+                server.decommission();
+            }
+        });
+    }
+
     startStatsLogger();
     /* Bound reached: the port is bound, so GET /status is now what the
      * supervisor should treat as readiness. */
     native_lite::startup_watchdog_complete();
     std::printf("{\"event\":\"nativeServerReady\",\"host\":\"%s\",\"port\":%d}\n", host.c_str(), port);
     std::fflush(stdout);
-    return server.listen_after_bind() ? 0 : 1;
+    bool listenOk = !shutdownRequested.load(std::memory_order_relaxed) &&
+                    server.listen_after_bind();
+
+    if (hasShutdownPipe) {
+        char done = 'd';
+        ssize_t ignored = write(shutdownPipe[1], &done, 1);
+        (void)ignored;
+        if (shutdownWatcher.joinable()) shutdownWatcher.join();
+        close(shutdownPipe[0]);
+        close(shutdownPipe[1]);
+        shutdownPipe[0] = shutdownPipe[1] = -1;
+    }
+    tokenScheduler.stop();
+    return (listenOk || shutdownRequested.load(std::memory_order_relaxed)) ? 0 : 1;
 }

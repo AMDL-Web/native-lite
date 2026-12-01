@@ -30,9 +30,8 @@ void native_key_context_release_fresh(NativeFreshKeyContext* context);
 
 /* Acquires a fresh license/context, runs `fn(kd_context, user)` while STILL
  * holding the shared FairPlay mutex, then releases and resets the context map.
- * Use this for arm64 template capture so concurrent /key and /decrypt-sample
- * requests cannot race on the capture breakpoint, global hit buffer, or
- * session context map. */
+ * Use this for arm64 template capture so concurrent /key requests cannot race
+ * on the capture breakpoint, global hit buffer, or session context map. */
 bool native_key_context_with_fresh(const char* adam_id, const char* key_uri,
                                    void (*fn)(void* kd_context, void* user),
                                    void* user);

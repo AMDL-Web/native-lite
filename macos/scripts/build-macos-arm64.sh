@@ -34,7 +34,8 @@ cmake -S "$INKCITRUS/native/macos" -B "$BUILD_DIR" \
   -DCMAKE_OSX_ARCHITECTURES=arm64 \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
   -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-cmake --build "$BUILD_DIR" --target core-loader -j "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+cmake --build "$BUILD_DIR" --target core-loader token-refresh-scheduler-tests -j "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+"$BUILD_DIR/token-refresh-scheduler-tests"
 
 if [ ! -x "$BUILD_DIR/core-loader" ]; then
   echo "missing built binary: $BUILD_DIR/core-loader" >&2

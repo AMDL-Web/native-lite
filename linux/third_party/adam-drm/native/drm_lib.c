@@ -12,12 +12,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
 
 #define IMPORT_H_NO_DATA_DEFS
 #include "import.h"
 #include "drm_lib.h"
 #include "mygo_diagnostics.h"
 #include "cmdline.h"
+#include "cJSON.h"
 
 #ifdef _WIN32
 static int drm_windows_setenv(const char *name, const char *value, int overwrite)
@@ -137,6 +143,55 @@ void mygo_native_diagnostic(const char *kind, int code)
 
 /* ── drm_lib_init ───────────────────────────────────────────────────────────*/
 
+static pthread_mutex_t g_account_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_music_token_fresh = 0;
+
+static int write_token_file_atomic(const char *base_dir, const char *name, const char *value)
+{
+    if (!base_dir || !base_dir[0] || !name || !value || !value[0]) return -1;
+    char path[1024];
+    char tmp[1040];
+    int n1 = snprintf(path, sizeof(path), "%s/%s", base_dir, name);
+    int n2 = snprintf(tmp, sizeof(tmp), "%s/%s.tmp", base_dir, name);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(path) || n2 <= 0 || (size_t)n2 >= sizeof(tmp))
+        return -1;
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) return -1;
+    size_t len = strlen(value);
+    size_t written = fwrite(value, 1, len, fp);
+    int closed = fclose(fp);
+    if (written != len || closed != 0) {
+        remove(tmp);
+        return -1;
+    }
+#ifdef _WIN32
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+        remove(tmp);
+        return -1;
+    }
+#else
+    if (rename(tmp, path) != 0) {
+        remove(tmp);
+        return -1;
+    }
+    chmod(path, 0600);
+#endif
+    return 0;
+}
+
+static char *format_account_json(const char *sf, const char *dev, const char *music)
+{
+    if (!sf || !sf[0] || !dev || !dev[0] || !music || !music[0]) return NULL;
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return NULL;
+    cJSON_AddStringToObject(root, "storefront_id", sf);
+    cJSON_AddStringToObject(root, "dev_token", dev);
+    cJSON_AddStringToObject(root, "music_token", music);
+    char *printed = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return printed;
+}
+
 static char *read_cached_token(const char *base_dir, const char *name)
 {
     if (!base_dir || !name) return NULL;
@@ -156,6 +211,7 @@ static char *read_cached_token(const char *base_dir, const char *name)
 /* Fetch the storefront, developer and music tokens for the signed-in account (0 on success). */
 static int fetch_account_tokens(const drm_lib_config_t *cfg, struct shared_ptr reqCtx)
 {
+    g_music_token_fresh = 0;
     g_storefront_id = get_account_storefront_id(reqCtx);
     if ((!g_storefront_id || !g_storefront_id[0]) && cfg->base_dir) {
         free(g_storefront_id);
@@ -215,7 +271,12 @@ static int fetch_account_tokens(const drm_lib_config_t *cfg, struct shared_ptr r
     }
     if (g_dev_token && !g_music_token) {
         DRM_DEBUG("[drm_lib] dev_token ok, get_music_token\n");
-        g_music_token = get_music_user_token(get_guid(), g_dev_token, reqCtx);
+        char *guid = get_guid();
+        if (guid) {
+            g_music_token = get_music_user_token(guid, g_dev_token, reqCtx);
+            free(guid);
+        }
+        if (g_music_token) g_music_token_fresh = 1;
     }
 #else
     if (!g_dev_token && !g_music_token) {
@@ -230,9 +291,12 @@ static int fetch_account_tokens(const drm_lib_config_t *cfg, struct shared_ptr r
          * sequence currently leaves the guest request machinery unable to
          * complete the next request. */
         DRM_DEBUG("[drm_lib] dev_token ok, no cached music token; get_music_token\n");
-        char *fresh_music = get_music_user_token(get_guid(), g_dev_token, reqCtx);
+        char *guid = get_guid();
+        char *fresh_music = guid ? get_music_user_token(guid, g_dev_token, reqCtx) : NULL;
+        free(guid);
         if (fresh_music) {
             g_music_token = fresh_music;
+            g_music_token_fresh = 1;
             fprintf(stderr, "[drm_lib] refreshed MUSIC_TOKEN (%zu bytes)\n", strlen(fresh_music));
         }
     } else if (g_dev_token) {
@@ -443,9 +507,15 @@ static int drm_lib_init_impl(const drm_lib_config_t *cfg, int prepare_only)
 
     if (cfg->base_dir) {
         DRM_DEBUG("[drm_lib] write_storefront_id\n");
-        write_storefront_id();
-        DRM_DEBUG("[drm_lib] write_music_token\n");
-        write_music_token();
+        write_token_file_atomic(cfg->base_dir, "STOREFRONT_ID", g_storefront_id);
+        if (g_dev_token && g_dev_token[0])
+            write_token_file_atomic(cfg->base_dir, "DEV_TOKEN", g_dev_token);
+        /* Only write MUSIC_TOKEN when freshly obtained from Apple so its mtime
+         * stays an accurate age timestamp for the background refresh scheduler. */
+        if (g_music_token_fresh && g_music_token && g_music_token[0]) {
+            DRM_DEBUG("[drm_lib] write_music_token\n");
+            write_token_file_atomic(cfg->base_dir, "MUSIC_TOKEN", g_music_token);
+        }
     }
     DRM_DEBUG("[drm_lib] calling state_cb RUNNING\n");
 
@@ -523,19 +593,30 @@ static int drm_lib_login_impl(const char *username, const char *password)
         snprintf(g_last_auth_error, 256, "Signed in, but Apple returned no storefront");
         return -1;
     }
-    g_storefront_id = sf;
     char *dev = get_dev_token(reqCtx);
-    char *mt = dev ? get_music_user_token(get_guid(), dev, reqCtx) : NULL;
+    char *guid = dev ? get_guid() : NULL;
+    char *mt = (dev && guid) ? get_music_user_token(guid, dev, reqCtx) : NULL;
+    free(guid);
     if (!mt) {
+        free(sf);
+        free(dev);
         snprintf(g_last_auth_error, 256, "Signed in, but Apple returned no music token");
         return -1;
     }
+    pthread_mutex_lock(&g_account_mutex);
+    free(g_storefront_id);
+    free(g_dev_token);
+    free(g_music_token);
+    g_storefront_id = sf;
     g_dev_token = dev;
     g_music_token = mt;
+    g_music_token_fresh = 1;
     if (args_info.base_dir_arg) {
-        write_storefront_id();
-        write_music_token();
+        write_token_file_atomic(args_info.base_dir_arg, "STOREFRONT_ID", g_storefront_id);
+        write_token_file_atomic(args_info.base_dir_arg, "DEV_TOKEN", g_dev_token);
+        write_token_file_atomic(args_info.base_dir_arg, "MUSIC_TOKEN", g_music_token);
     }
+    pthread_mutex_unlock(&g_account_mutex);
     return 0;
 }
 
@@ -593,22 +674,75 @@ char *drm_lib_get_m3u8(unsigned long adam_id)
     return ret;
 }
 
-/* ── drm_lib_get_account ────────────────────────────────────────────────────*/
+/* ── drm_lib_get_account / drm_lib_refresh_account ──────────────────────────*/
 
 char *drm_lib_get_account(void)
 {
-    if (!g_storefront_id || !g_dev_token || !g_music_token)
-        return NULL;
+    pthread_mutex_lock(&g_account_mutex);
+    char *buf = format_account_json(g_storefront_id, g_dev_token, g_music_token);
+    pthread_mutex_unlock(&g_account_mutex);
+    return buf;
+}
 
-    /* Build JSON: {"storefront_id":"…","dev_token":"…","music_token":"…"} */
-    size_t len = strlen(g_storefront_id) + strlen(g_dev_token) +
-                 strlen(g_music_token) + 80;
-    char *buf = malloc(len);
-    if (!buf)
+char *drm_lib_refresh_account(void)
+{
+    if (!reqCtx.obj) return NULL;
+
+    char *sf = get_account_storefront_id(reqCtx);
+    if (!sf || !sf[0]) {
+        free(sf);
+        pthread_mutex_lock(&g_account_mutex);
+        sf = (g_storefront_id && g_storefront_id[0]) ? strdup(g_storefront_id) : NULL;
+        pthread_mutex_unlock(&g_account_mutex);
+    }
+    if (!sf || !sf[0]) {
+        free(sf);
+        fprintf(stderr, "[drm_lib] token refresh failed: no storefront ID\n");
         return NULL;
-    snprintf(buf, len,
-        "{\"storefront_id\":\"%s\",\"dev_token\":\"%s\",\"music_token\":\"%s\"}",
-        g_storefront_id, g_dev_token, g_music_token);
+    }
+
+    char *dev = get_dev_token(reqCtx);
+    if (!dev || !dev[0]) {
+        free(sf);
+        free(dev);
+        fprintf(stderr, "[drm_lib] token refresh failed: get_dev_token returned empty\n");
+        return NULL;
+    }
+
+    char *guid = get_guid();
+    if (!guid || !guid[0]) {
+        free(sf);
+        free(dev);
+        free(guid);
+        fprintf(stderr, "[drm_lib] token refresh failed: get_guid returned empty\n");
+        return NULL;
+    }
+
+    char *mt = get_music_user_token(guid, dev, reqCtx);
+    free(guid);
+    if (!mt || !mt[0]) {
+        free(sf);
+        free(dev);
+        free(mt);
+        fprintf(stderr, "[drm_lib] token refresh failed: createMusicToken returned empty\n");
+        return NULL;
+    }
+
+    pthread_mutex_lock(&g_account_mutex);
+    free(g_storefront_id);
+    free(g_dev_token);
+    free(g_music_token);
+    g_storefront_id = sf;
+    g_dev_token = dev;
+    g_music_token = mt;
+    g_music_token_fresh = 1;
+    if (args_info.base_dir_arg) {
+        write_token_file_atomic(args_info.base_dir_arg, "STOREFRONT_ID", g_storefront_id);
+        write_token_file_atomic(args_info.base_dir_arg, "DEV_TOKEN", g_dev_token);
+        write_token_file_atomic(args_info.base_dir_arg, "MUSIC_TOKEN", g_music_token);
+    }
+    char *buf = format_account_json(g_storefront_id, g_dev_token, g_music_token);
+    pthread_mutex_unlock(&g_account_mutex);
     return buf;
 }
 

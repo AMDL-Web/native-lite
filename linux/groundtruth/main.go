@@ -1,10 +1,14 @@
-// Command groundtruth verifies the Windows native-lite HTTP backend against an
+// Command groundtruth verifies the Linux native-lite HTTP backend against an
 // independent implementation.
 //
 // It drives a running native-lite server over loopback and checks:
-//   - /status, /token, /m3u8, /lyrics, /webplayback, /key shape and liveness;
-//   - /decrypt-sample byte-exactness against pure-Go Temari using the template
-//     that /key returned for the same key lane and the same media segment;
+//   - /status (including capabilities.key and keyEpoch), /token (including
+//     refreshed_at and next_refresh_at), /m3u8, /lyrics, /webplayback shape
+//     and liveness;
+//   - /key + offline amcore-go/fairplay decryption for the prefetch and track
+//     lanes: unaligned tail preservation, non-identity, codec plausibility,
+//     byte-for-byte repeatability across two /key captures, and optional
+//     -oracle byte-exact comparison;
 //   - /license end-to-end with a Widevine L3 challenge from
 //     github.com/AMDL-Web/amcore-go/widevine.
 //
@@ -63,10 +67,10 @@ func main() {
 	work := flag.String("work", "", "private working directory for key templates and media")
 	samples := flag.Int("samples", 6, "samples to verify per key lane")
 	segment := flag.Int("segment", 1, "media segment index for the track key lane")
+	oracle := flag.String("oracle", "", "optional private directory with <song>-<lane>.pt oracle plaintexts")
 	doLicense := flag.Bool("license", true, "verify /license with a Widevine L3 challenge")
 	doWeb := flag.Bool("web", true, "verify /lyrics and /webplayback")
-	order := flag.String("order", "key-first", "key-first|native-first: which license acquisition happens first")
-	dumpCT := flag.String("dumpct", "", "write the first encrypted sample of each lane here (ciphertext only, for the decrypt harness)")
+	dumpCT := flag.String("dumpct", "", "write the first encrypted sample of each lane here (ciphertext only, for research harnesses)")
 	soakSeconds := flag.Int("soak", 0, "run the M6 soak for this many seconds instead of the one-pass check")
 	soakSongs := flag.String("soaksongs", "", "comma-separated adam IDs for the soak (default: -adam)")
 	soakSleepMS := flag.Int("soaksleep", 1500, "milliseconds between soak rounds")
@@ -93,13 +97,14 @@ func main() {
 	ok := true
 
 	status := checkStatus(client, *base)
-	fmt.Printf("{\"check\":\"status\",\"code\":%d,\"regions\":%v,\"nameLen\":%d}\n",
-		status.code, status.regions, status.nameLen)
-	ok = ok && status.code == 0 && len(status.regions) > 0
+	fmt.Printf("{\"check\":\"status\",\"code\":%d,\"regions\":%v,\"nameLen\":%d,\"keyCap\":%t,\"keyEpoch\":%d}\n",
+		status.code, status.regions, status.nameLen, status.keyCap, status.keyEpoch)
+	ok = ok && status.code == 0 && len(status.regions) > 0 && status.keyCap
 
-	tokenLen, tokenRegion := checkToken(client, *base)
-	fmt.Printf("{\"check\":\"token\",\"musicTokenLen\":%d,\"region\":%q}\n", tokenLen, tokenRegion)
-	ok = ok && tokenLen > 0
+	tok := checkToken(client, *base)
+	fmt.Printf("{\"check\":\"token\",\"musicTokenLen\":%d,\"region\":%q,\"refreshedAt\":%d,\"nextRefreshAt\":%d}\n",
+		tok.musicTokenLen, tok.region, tok.refreshedAt, tok.nextRefreshAt)
+	ok = ok && tok.musicTokenLen > 0 && tok.nextRefreshAt > 0
 
 	if *doWeb {
 		lyricsLen := checkLyrics(client, *base, *adam)
@@ -111,14 +116,14 @@ func main() {
 	fmt.Printf("{\"check\":\"m3u8\",\"urlLen\":%d,\"https\":%t}\n", len(master), strings.HasPrefix(master, "https://"))
 	ok = ok && strings.HasPrefix(master, "https://")
 
-	deviceLanes := deviceKeyLanes(client, master, *segment)
+	deviceLanes := deviceKeyLanes(client, master, *adam, *segment)
 	for _, lane := range deviceLanes {
 		// Each lane carries its own key URI and its own segment: the prefetch
 		// lane is segment 0, the track lane is the requested segment.
 		if lane.name == "track" && lane.segment.index != *segment {
 			continue
 		}
-		res := verifyLane(client, *base, *adam, *work, lane, *samples, *order, *dumpCT)
+		res := verifyLane(client, *base, *adam, *work, *oracle, lane, *samples, *dumpCT)
 		fmt.Println(res)
 		ok = ok && res.ok()
 	}
@@ -189,9 +194,11 @@ func redact(u string) string {
 }
 
 type statusInfo struct {
-	code    int
-	regions []string
-	nameLen int
+	code     int
+	regions  []string
+	nameLen  int
+	keyCap   bool
+	keyEpoch int64
 }
 
 func checkStatus(client *http.Client, base string) statusInfo {
@@ -201,24 +208,48 @@ func checkStatus(client *http.Client, base string) statusInfo {
 		return statusInfo{code: -1}
 	}
 	var data struct {
-		Regions []string `json:"regions"`
-		Name    string   `json:"name"`
+		Regions      []string `json:"regions"`
+		Name         string   `json:"name"`
+		KeyEpoch     int64    `json:"keyEpoch"`
+		Capabilities *struct {
+			Key bool `json:"key"`
+		} `json:"capabilities"`
 	}
 	_ = json.Unmarshal(env.Data, &data)
-	return statusInfo{code: env.Code, regions: data.Regions, nameLen: len(data.Name)}
+	return statusInfo{
+		code:     env.Code,
+		regions:  data.Regions,
+		nameLen:  len(data.Name),
+		keyCap:   data.Capabilities != nil && data.Capabilities.Key,
+		keyEpoch: data.KeyEpoch,
+	}
 }
 
-func checkToken(client *http.Client, base string) (int, string) {
+type tokenInfo struct {
+	region        string
+	musicTokenLen int
+	refreshedAt   int64
+	nextRefreshAt int64
+}
+
+func checkToken(client *http.Client, base string) tokenInfo {
 	env, err := envelopeGet(client, base+"/token")
 	if err != nil {
-		return 0, ""
+		return tokenInfo{}
 	}
 	var data struct {
-		Region     string `json:"region"`
-		MusicToken string `json:"music_token"`
+		Region        string  `json:"region"`
+		MusicToken    string  `json:"music_token"`
+		RefreshedAt   float64 `json:"refreshed_at"`
+		NextRefreshAt float64 `json:"next_refresh_at"`
 	}
 	_ = json.Unmarshal(env.Data, &data)
-	return len(data.MusicToken), data.Region
+	return tokenInfo{
+		region:        data.Region,
+		musicTokenLen: len(data.MusicToken),
+		refreshedAt:   int64(data.RefreshedAt),
+		nextRefreshAt: int64(data.NextRefreshAt),
+	}
 }
 
 func checkLyrics(client *http.Client, base, adam string) int {
@@ -374,7 +405,7 @@ type lane struct {
 	codec   string
 }
 
-func deviceKeyLanes(client *http.Client, master string, trackSegment int) []lane {
+func deviceKeyLanes(client *http.Client, master, trackAdam string, trackSegment int) []lane {
 	body, err := fetch(client, master)
 	if err != nil {
 		return nil
@@ -421,7 +452,7 @@ func deviceKeyLanes(client *http.Client, master string, trackSegment int) []lane
 		if idx >= len(segs) {
 			continue
 		}
-		adam := "1720704575"
+		adam := trackAdam
 		name := "track"
 		if idx == 0 {
 			adam = "0"
@@ -439,24 +470,34 @@ func deviceKeyLanes(client *http.Client, master string, trackSegment int) []lane
 }
 
 type laneResult struct {
-	Check         string `json:"check"`
-	Lane          string `json:"lane"`
-	Codec         string `json:"codec"`
-	Segment       int    `json:"segment"`
-	KeyBytes      int    `json:"keyBytes"`
-	TemplateBytes int    `json:"templateBytes"`
-	Samples       int    `json:"samples"`
-	Verified      int    `json:"verified"`
-	Mismatches    int    `json:"mismatches"`
-	Plausible     int    `json:"plausibleTemari"`
-	PlausibleNat  int    `json:"plausibleNative"`
-	RepeatStable  *bool  `json:"repeatStable,omitempty"`
-	UnchangedFirst bool  `json:"unchangedFirst"`
-	Error         string `json:"error,omitempty"`
+	Check          string `json:"check"`
+	Lane           string `json:"lane"`
+	Codec          string `json:"codec"`
+	Segment        int    `json:"segment"`
+	KeyBytes       int    `json:"keyBytes"`
+	TemplateBytes  int    `json:"templateBytes"`
+	Samples        int    `json:"samples"`
+	Verified       int    `json:"verified"`
+	Mismatches     int    `json:"mismatches"`
+	Plausible      int    `json:"plausibleTemari"`
+	Oracle         bool   `json:"oracle,omitempty"`
+	VerifiedOracle int    `json:"verifiedOracle,omitempty"`
+	RepeatStable   *bool  `json:"repeatStable,omitempty"`
+	UnchangedFirst bool   `json:"unchangedFirst"`
+	Error          string `json:"error,omitempty"`
 }
 
 func (r laneResult) ok() bool {
-	return r.Error == "" && r.Samples > 0 && r.Mismatches == 0 && r.Verified == r.Samples
+	if r.Error != "" || r.Samples == 0 || r.Mismatches > 0 || r.Verified != r.Samples || r.UnchangedFirst {
+		return false
+	}
+	if r.RepeatStable != nil && !*r.RepeatStable {
+		return false
+	}
+	if r.Oracle && r.VerifiedOracle < 1 {
+		return false
+	}
+	return true
 }
 
 func (r laneResult) String() string {
@@ -464,58 +505,19 @@ func (r laneResult) String() string {
 	return string(b)
 }
 
-func verifyLane(client *http.Client, base, adam, work string, l lane, limit int, order, dumpCT string) laneResult {
-	res := laneResult{Check: "decrypt-sample", Lane: l.name, Codec: l.codec, Segment: l.segment.index}
-
-	// 1. Extract the encrypted samples first: the media is a static CDN object,
-	// so it does not depend on either license acquisition below.
-	samples, err := extractSamples(client, l, limit)
-	if err != nil {
-		res.Error = err.Error()
-		return res
-	}
-	res.Samples = len(samples)
-
-	if dumpCT != "" && len(samples) > 0 {
-		// Ciphertext is media data, not key material; the harness needs it to
-		// run the native decryptor on the main thread.
-		if err := os.WriteFile(filepath.Join(dumpCT, l.name+"-sample0.ct"), samples[0], 0o600); err != nil {
-			res.Error = "ciphertext dump failed"
-			return res
-		}
-	}
-
-	// 2. Optionally decrypt before any /key capture.  A /key capture refreshes
-	// the playback lease, so this ordering separates "the first acquisition
-	// matches the media" from "a later acquisition stopped matching".
-	var early [][]byte
-	if order == "native-first" {
-		for _, ct := range samples {
-			got, decErr := decryptSample(client, base, l.adam, l.keyURI, ct)
-			if decErr != nil {
-				res.Error = "early decrypt failed: " + decErr.Error()
-				return res
-			}
-			early = append(early, got)
-		}
-	}
-
-	// 3. /key: native template for this lane, kept privately for the Temari
-	// reference decryption.
-	keyURL := base + "/key?" + url.Values{"adamId": {l.adam}, "uri": {l.keyURI}}.Encode()
+func fetchKeyTemplate(client *http.Client, base, adam, keyURI, savePath string) (*fairplay.Template, int, int, error) {
+	keyURL := base + "/key?" + url.Values{"adamId": {adam}, "uri": {keyURI}}.Encode()
 	env, err := envelopeGet(client, keyURL)
 	if err != nil {
-		res.Error = "key request failed: " + err.Error()
-		return res
+		return nil, 0, 0, fmt.Errorf("key request failed: %w", err)
 	}
 	if env.Code != 0 {
-		res.Error = fmt.Sprintf("key code %d", env.Code)
-		return res
+		return nil, 0, 0, fmt.Errorf("key code %d %s", env.Code, env.Msg)
 	}
-	keyPath := filepath.Join(work, "key-"+l.name+".json")
-	if err := os.WriteFile(keyPath, env.Data, 0o600); err != nil {
-		res.Error = "key write failed"
-		return res
+	if savePath != "" {
+		if err := os.WriteFile(savePath, env.Data, 0o600); err != nil {
+			return nil, 0, 0, errors.New("key write failed")
+		}
 	}
 	var kd struct {
 		ContentKey string `json:"contentKey"`
@@ -523,61 +525,107 @@ func verifyLane(client *http.Client, base, adam, work string, l lane, limit int,
 		State      string `json:"state"`
 	}
 	if err := json.Unmarshal(env.Data, &kd); err != nil {
-		res.Error = "key json invalid"
-		return res
+		return nil, 0, 0, errors.New("key json invalid")
 	}
-	res.KeyBytes = len(kd.ContentKey)
-	res.TemplateBytes = len(kd.Ctx) + len(kd.State)
 	tmpl, err := fairplay.ParseTemplate(env.Data)
 	if err != nil {
-		res.Error = "template parse failed: " + err.Error()
+		return nil, 0, 0, fmt.Errorf("template parse failed: %w", err)
+	}
+	return tmpl, len(kd.ContentKey), len(kd.Ctx) + len(kd.State), nil
+}
+
+func verifyLane(client *http.Client, base, songAdam, work, oracleDir string, l lane, limit int, dumpCT string) laneResult {
+	res := laneResult{Check: "key-decrypt", Lane: l.name, Codec: l.codec, Segment: l.segment.index}
+
+	samples, err := extractSamples(client, l, limit)
+	if err != nil {
+		res.Error = err.Error()
 		return res
 	}
+	usable := samples[:0]
+	for _, ct := range samples {
+		if len(ct) >= 16 {
+			usable = append(usable, ct)
+		}
+	}
+	if len(usable) == 0 {
+		res.Error = "no sample of at least one cipher block"
+		return res
+	}
+	res.Samples = len(usable)
 
-	// 4. Compare every sample against pure-Go Temari with that template.
-	// /decrypt-sample decrypts the 16-byte-aligned prefix and returns exactly
-	// that prefix; the short unaligned tail stays as-is in the caller's buffer,
-	// so compare the aligned prefix and check the tail separately.
-	for i, ct := range samples {
-		wantFull := bytes.Clone(ct)
-		tmpl.DecryptSample(wantFull)
-		aligned := len(ct) &^ 15
-		want := wantFull[:aligned]
-		if len(wantFull) != aligned && !bytes.Equal(wantFull[aligned:], ct[aligned:]) {
-			// Temari must leave the tail untouched, otherwise the comparison
-			// below would be against a different contract.
-			res.Error = "temari changed the unaligned tail"
+	if dumpCT != "" {
+		if err := os.WriteFile(filepath.Join(dumpCT, l.name+"-sample0.ct"), usable[0], 0o600); err != nil {
+			res.Error = "ciphertext dump failed"
 			return res
 		}
-		if plausible(l.codec, wantFull) {
-			res.Plausible++
+	}
+
+	keyPath := filepath.Join(work, "key-"+l.name+".json")
+	tmpl, keyBytes, tmplBytes, err := fetchKeyTemplate(client, base, l.adam, l.keyURI, keyPath)
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	res.KeyBytes = keyBytes
+	res.TemplateBytes = tmplBytes
+
+	var oraclePlain []byte
+	if oracleDir != "" {
+		candidates := []string{
+			filepath.Join(oracleDir, songAdam+"-"+l.codec+"-"+l.name+".pt"),
+			filepath.Join(oracleDir, songAdam+"-"+l.name+".pt"),
 		}
-		var got []byte
-		if early != nil {
-			got = early[i]
-		} else {
-			got, err = decryptSample(client, base, l.adam, l.keyURI, ct)
-			if err != nil {
-				res.Error = "decrypt-sample request failed: " + err.Error()
-				return res
+		for _, candidate := range candidates {
+			if raw, readErr := os.ReadFile(candidate); readErr == nil {
+				oraclePlain = raw
+				res.Oracle = true
+				break
 			}
 		}
-		if plausible(l.codec, got) {
-			res.PlausibleNat++
+	}
+
+	for i, ct := range usable {
+		plain := bytes.Clone(ct)
+		tmpl.DecryptSample(plain)
+		aligned := len(ct) &^ 15
+		got := plain[:aligned]
+		if len(plain) != aligned && !bytes.Equal(plain[aligned:], ct[aligned:]) {
+			res.Error = "fairplay changed the unaligned tail"
+			return res
+		}
+		if plausible(l.codec, plain) {
+			res.Plausible++
+		} else {
+			res.Mismatches++
+			fmt.Printf("{\"check\":\"implausible\",\"lane\":%q,\"sample\":%d,\"temariSha\":%q}\n",
+				l.name, i, hash(got))
+			continue
 		}
 		if i == 0 {
-			again, err2 := decryptSample(client, base, l.adam, l.keyURI, ct)
-			stable := err2 == nil && bytes.Equal(again, got)
-			res.RepeatStable = &stable
-			if bytes.Equal(got, ct) {
+			if bytes.Equal(got, ct[:aligned]) {
 				res.UnchangedFirst = true
 			}
-		}
-		if !bytes.Equal(got, want) {
-			res.Mismatches++
-			fmt.Printf("{\"check\":\"mismatch\",\"lane\":%q,\"sample\":%d,\"nativeSha\":%q,\"temariSha\":%q}\n",
-				l.name, i, hash(got), hash(want))
-			continue
+			// Re-fetch /key and verify a second independent template capture
+			// decrypts sample 0 byte-for-byte identically.
+			secondTmpl, _, _, err2 := fetchKeyTemplate(client, base, l.adam, l.keyURI, "")
+			stable := false
+			if err2 == nil {
+				again := bytes.Clone(ct)
+				secondTmpl.DecryptSample(again)
+				stable = bytes.Equal(again[:aligned], got)
+			}
+			res.RepeatStable = &stable
+			if oraclePlain != nil {
+				if bytes.Equal(got, oraclePlain) {
+					res.VerifiedOracle++
+				} else {
+					res.Mismatches++
+					fmt.Printf("{\"check\":\"oracleMismatch\",\"lane\":%q,\"temariSha\":%q,\"oracleSha\":%q}\n",
+						l.name, hash(got), hash(oraclePlain))
+					continue
+				}
+			}
 		}
 		res.Verified++
 	}
@@ -626,50 +674,6 @@ func extractSamples(client *http.Client, l lane, limit int) ([][]byte, error) {
 	out := make([][]byte, 0, len(full))
 	for _, s := range full {
 		out = append(out, bytes.Clone(s.Data))
-	}
-	return out, nil
-}
-
-func decryptSample(client *http.Client, base, adam, keyURI string, sample []byte) ([]byte, error) {
-	aligned := len(sample) &^ 15
-	payload := map[string]string{
-		"adamId": adam,
-		"uri":    keyURI,
-		"sample": base64.StdEncoding.EncodeToString(sample[:aligned]),
-	}
-	body, _ := json.Marshal(payload)
-	res, err := client.Post(base+"/decrypt-sample", "application/json", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
-	if err != nil {
-		return nil, err
-	}
-	if res.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("status %d", res.StatusCode)
-	}
-	var env envelope
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, err
-	}
-	if env.Code != 0 {
-		return nil, fmt.Errorf("code %d %s", env.Code, env.Msg)
-	}
-	var data struct {
-		Sample         string `json:"sample"`
-		DecryptedBytes int    `json:"decryptedBytes"`
-	}
-	if err := json.Unmarshal(env.Data, &data); err != nil {
-		return nil, err
-	}
-	out, err := base64.StdEncoding.DecodeString(data.Sample)
-	if err != nil {
-		return nil, err
-	}
-	if data.DecryptedBytes != aligned || len(out) != aligned {
-		return nil, fmt.Errorf("aligned length %d/%d want %d", data.DecryptedBytes, len(out), aligned)
 	}
 	return out, nil
 }

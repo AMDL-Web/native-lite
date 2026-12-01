@@ -18,6 +18,10 @@ target_link_libraries(file-lock-tests PRIVATE libc-shim)
 add_executable(key-lane-cache-tests
   ${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/key_lane_cache_tests.cpp)
 
+# Shared periodic token refresh scheduler unit test (common/token_refresh_scheduler.hpp).
+add_executable(token-refresh-scheduler-tests
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/token_refresh_scheduler_tests.cpp)
+
 # Deterministic guest thread cap test (refusal path cannot be reached by the
 # light soak workload).
 add_executable(guest-threads-tests guest_threads_tests.cpp guest_threads.cpp)

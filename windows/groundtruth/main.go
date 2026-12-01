@@ -3,21 +3,17 @@
 // Drives a running native-lite server over loopback and proves what
 // docs/native-backend.md requires of the Windows backend:
 //
-//   - /status, /token, /lyrics, /m3u8, /webplayback answer, in the wrapper-lite
-//     envelope;
-//   - /key returns a template that decrypts real media: every ciphertext sample
-//     is decrypted twice — once by the native runtime through /decrypt-sample,
-//     once by pure-Go Temari using the template /key returned for the same lane
-//     and media segment — and the aligned prefixes are compared byte-for-byte;
+//   - /status (including capabilities.key and keyEpoch), /token (including
+//     refreshed_at and next_refresh_at), /lyrics, /m3u8, /webplayback answer
+//     in the wrapper-lite envelope;
+//   - /key returns an x86_64 template that pure-Go amcore-go/fairplay decrypts
+//     into plausible media, leaves unaligned tails untouched, differs from
+//     ciphertext, matches a second /key capture byte-for-byte, and matches a
+//     private oracle (-oracle) byte-for-byte when provided;
 //   - /license completes a real Widevine L3 exchange whose KID matches the
 //     /webplayback playlist;
-//   - -soak runs the M6 soak, -rotationcheck proves the sample decrypt is
-//     stable across a playback-lease rotation.
-//
-// The platform-neutral parts (envelope, HLS lanes, sample extraction, license)
-// live in common/groundtruth and are shared with macos/groundtruth; what stays
-// here is the Windows proof: byte-exactness against Temari, because this
-// platform exposes /key.
+//   - -soak runs the M6 soak, -rotationcheck proves /key + amcore-go/fairplay
+//     plaintext is byte-identical across a playback-lease rotation.
 //
 // Everything printed is a length, hash, boolean or public catalog ID.  Session
 // tokens, key material, licenses and signed media URLs are never printed and
@@ -31,13 +27,10 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/AMDL-Web/amcore-go/fairplay"
 
 	gt "native-lite/common/groundtruth"
 )
@@ -48,15 +41,15 @@ func main() {
 	work := flag.String("work", "", "private working directory for key templates and media")
 	samples := flag.Int("samples", 6, "samples to verify per key lane")
 	segment := flag.Int("segment", 1, "media segment index for the track key lane")
+	oracle := flag.String("oracle", "", "optional private directory with <song>-<lane>.pt oracle plaintexts")
 	doLicense := flag.Bool("license", true, "verify /license with a Widevine L3 challenge")
 	doWeb := flag.Bool("web", true, "verify /lyrics and /webplayback")
-	order := flag.String("order", "key-first", "key-first|native-first: which license acquisition happens first")
-	dumpCT := flag.String("dumpct", "", "write the first encrypted sample of each lane here (ciphertext only, for the decrypt harness)")
+	dumpCT := flag.String("dumpct", "", "write the first encrypted sample of each lane here (ciphertext only, for research harnesses)")
 	soakSeconds := flag.Int("soak", 0, "run the M6 soak for this many seconds instead of the one-pass check")
 	soakSongs := flag.String("soaksongs", "", "comma-separated adam IDs for the soak (default: -adam)")
 	soakSleepMS := flag.Int("soaksleep", 1500, "milliseconds between soak rounds")
 	soakBatch := flag.Int("soakbatch", 3, "samples decrypted per soak round")
-	rotationWait := flag.Int("rotationcheck", 0, "wait this many seconds between two native decrypts of the same ciphertext (lease-rotation correctness)")
+	rotationWait := flag.Int("rotationcheck", 0, "wait this many seconds between two /key captures of the same ciphertext (lease-rotation correctness)")
 	flag.Parse()
 	if *work == "" {
 		fatal(errors.New("-work is required (private directory)"))
@@ -88,13 +81,14 @@ func main() {
 	ok := true
 
 	status := checkStatus(client, *base)
-	fmt.Printf("{\"check\":\"status\",\"code\":%d,\"regions\":%v,\"nameLen\":%d}\n",
-		status.code, status.regions, status.nameLen)
-	ok = ok && status.code == 0 && len(status.regions) > 0
+	fmt.Printf("{\"check\":\"status\",\"code\":%d,\"regions\":%v,\"nameLen\":%d,\"keyCap\":%t,\"keyEpoch\":%d}\n",
+		status.code, status.regions, status.nameLen, status.keyCap, status.keyEpoch)
+	ok = ok && status.code == 0 && len(status.regions) > 0 && status.keyCap
 
-	tokenLen, tokenRegion := checkToken(client, *base)
-	fmt.Printf("{\"check\":\"token\",\"musicTokenLen\":%d,\"region\":%q}\n", tokenLen, tokenRegion)
-	ok = ok && tokenLen > 0
+	tok := checkToken(client, *base)
+	fmt.Printf("{\"check\":\"token\",\"musicTokenLen\":%d,\"region\":%q,\"refreshedAt\":%d,\"nextRefreshAt\":%d}\n",
+		tok.musicTokenLen, tok.region, tok.refreshedAt, tok.nextRefreshAt)
+	ok = ok && tok.musicTokenLen > 0 && tok.nextRefreshAt > 0
 
 	if *doWeb {
 		lyricsLen := checkLyrics(client, *base, *adam)
@@ -117,7 +111,7 @@ func main() {
 		if strings.HasSuffix(lane.Name, "-track") && lane.Segment.Index != *segment {
 			continue
 		}
-		res := verifyLane(client, *base, *work, lane, *samples, *order, *dumpCT)
+		res := verifyLane(client, *base, *work, *oracle, lane, *samples, *dumpCT)
 		fmt.Println(res)
 		ok = ok && res.ok()
 	}
@@ -172,9 +166,11 @@ func readWebPlayback(work string) string {
 }
 
 type statusInfo struct {
-	code    int
-	regions []string
-	nameLen int
+	code     int
+	regions  []string
+	nameLen  int
+	keyCap   bool
+	keyEpoch int64
 }
 
 func checkStatus(client *http.Client, base string) statusInfo {
@@ -184,24 +180,49 @@ func checkStatus(client *http.Client, base string) statusInfo {
 		return statusInfo{code: -1}
 	}
 	var data struct {
-		Regions []string `json:"regions"`
-		Name    string   `json:"name"`
+		Regions      []string `json:"regions"`
+		Name         string   `json:"name"`
+		KeyEpoch     int64    `json:"keyEpoch"`
+		Capabilities *struct {
+			Key bool `json:"key"`
+		} `json:"capabilities"`
 	}
 	_ = json.Unmarshal(env.Data, &data)
-	return statusInfo{code: env.Code, regions: data.Regions, nameLen: len(data.Name)}
+	keyCap := data.Capabilities != nil && data.Capabilities.Key
+	return statusInfo{
+		code:     env.Code,
+		regions:  data.Regions,
+		nameLen:  len(data.Name),
+		keyCap:   keyCap,
+		keyEpoch: data.KeyEpoch,
+	}
 }
 
-func checkToken(client *http.Client, base string) (int, string) {
+type tokenInfo struct {
+	region        string
+	musicTokenLen int
+	refreshedAt   int64
+	nextRefreshAt int64
+}
+
+func checkToken(client *http.Client, base string) tokenInfo {
 	env, err := gt.EnvelopeGet(client, base+"/token")
 	if err != nil {
-		return 0, ""
+		return tokenInfo{}
 	}
 	var data struct {
-		Region     string `json:"region"`
-		MusicToken string `json:"music_token"`
+		Region        string  `json:"region"`
+		MusicToken    string  `json:"music_token"`
+		RefreshedAt   float64 `json:"refreshed_at"`
+		NextRefreshAt float64 `json:"next_refresh_at"`
 	}
 	_ = json.Unmarshal(env.Data, &data)
-	return len(data.MusicToken), data.Region
+	return tokenInfo{
+		region:        data.Region,
+		musicTokenLen: len(data.MusicToken),
+		refreshedAt:   int64(data.RefreshedAt),
+		nextRefreshAt: int64(data.NextRefreshAt),
+	}
 }
 
 func checkLyrics(client *http.Client, base, adam string) int {
@@ -231,6 +252,7 @@ func getM3U8(client *http.Client, base, adam string) string {
 type laneResult struct {
 	Check          string `json:"check"`
 	Lane           string `json:"lane"`
+	Arch           string `json:"arch,omitempty"`
 	Codec          string `json:"codec"`
 	Segment        int    `json:"segment"`
 	KeyBytes       int    `json:"keyBytes"`
@@ -239,14 +261,24 @@ type laneResult struct {
 	Verified       int    `json:"verified"`
 	Mismatches     int    `json:"mismatches"`
 	Plausible      int    `json:"plausibleTemari"`
-	PlausibleNat   int    `json:"plausibleNative"`
+	Oracle         bool   `json:"oracle,omitempty"`
+	VerifiedOracle int    `json:"verifiedOracle,omitempty"`
 	RepeatStable   *bool  `json:"repeatStable,omitempty"`
 	UnchangedFirst bool   `json:"unchangedFirst"`
 	Error          string `json:"error,omitempty"`
 }
 
 func (r laneResult) ok() bool {
-	return r.Error == "" && r.Samples > 0 && r.Mismatches == 0 && r.Verified == r.Samples
+	if r.Error != "" || r.Samples == 0 || r.Mismatches > 0 || r.Verified != r.Samples || r.UnchangedFirst {
+		return false
+	}
+	if r.RepeatStable != nil && !*r.RepeatStable {
+		return false
+	}
+	if r.Oracle && r.VerifiedOracle < 1 {
+		return false
+	}
+	return true
 }
 
 func (r laneResult) String() string {
@@ -254,136 +286,90 @@ func (r laneResult) String() string {
 	return string(b)
 }
 
-// fetchTemplate asks /key for this lane and returns the Temari template plus
-// the sizes the harness reports.  The body is written to the private work
-// directory only.
-func fetchTemplate(client *http.Client, base string, l gt.Lane, work string) (template, int, int, error) {
-	keyURL := base + "/key?" + url.Values{"adamId": {l.Adam}, "uri": {l.KeyURI}}.Encode()
-	env, err := gt.EnvelopeGet(client, keyURL)
-	if err != nil {
-		return template{}, 0, 0, fmt.Errorf("key request failed: %w", err)
-	}
-	if env.Code != 0 {
-		return template{}, 0, 0, fmt.Errorf("key code %d", env.Code)
-	}
-	if work != "" {
-		if err := os.WriteFile(filepath.Join(work, "key-"+l.Name+".json"), env.Data, 0o600); err != nil {
-			return template{}, 0, 0, fmt.Errorf("key write failed: %w", err)
-		}
-	}
-	var kd struct {
-		ContentKey string `json:"contentKey"`
-		Ctx        string `json:"ctx"`
-		State      string `json:"state"`
-	}
-	if err := json.Unmarshal(env.Data, &kd); err != nil {
-		return template{}, 0, 0, errors.New("key json invalid")
-	}
-	tmpl, err := fairplay.ParseTemplate(env.Data)
-	if err != nil {
-		return template{}, 0, 0, fmt.Errorf("template parse failed: %w", err)
-	}
-	return template{tmpl}, len(kd.ContentKey), len(kd.Ctx) + len(kd.State), nil
-}
+func verifyLane(client *http.Client, base, work, oracleDir string, l gt.Lane, limit int, dumpCT string) laneResult {
+	res := laneResult{Check: "key-decrypt", Lane: l.Name, Codec: l.Codec, Segment: l.Segment.Index}
 
-// template wraps the pure-Go Temari template so the call sites stay readable.
-type template struct{ t *fairplay.Template }
-
-func (t template) decrypt(ct []byte) []byte {
-	out := bytes.Clone(ct)
-	t.t.DecryptSample(out)
-	return out
-}
-
-func verifyLane(client *http.Client, base, work string, l gt.Lane, limit int, order, dumpCT string) laneResult {
-	res := laneResult{Check: "decrypt-sample", Lane: l.Name, Codec: l.Codec, Segment: l.Segment.Index}
-
-	// 1. Extract the encrypted samples first: the media is a static CDN object,
-	// so it does not depend on either license acquisition below.
 	samples, err := gt.ExtractSamples(client, l, limit)
 	if err != nil {
 		res.Error = err.Error()
 		return res
 	}
-	res.Samples = len(samples)
+	usable := samples[:0]
+	for _, ct := range samples {
+		if len(ct) >= 16 {
+			usable = append(usable, ct)
+		}
+	}
+	if len(usable) == 0 {
+		res.Error = "no sample of at least one cipher block"
+		return res
+	}
+	res.Samples = len(usable)
 
-	if dumpCT != "" && len(samples) > 0 {
-		// Ciphertext is media data, not key material; the harness needs it to
-		// run the native decryptor on the main thread.
-		if err := gt.WritePrivate(filepath.Join(dumpCT, l.Name+"-sample0.ct"), samples[0]); err != nil {
+	if dumpCT != "" {
+		if err := gt.WritePrivate(filepath.Join(dumpCT, l.Name+"-sample0.ct"), usable[0]); err != nil {
 			res.Error = "ciphertext dump failed"
 			return res
 		}
 	}
 
-	// 2. Optionally decrypt before any /key capture.  A /key capture refreshes
-	// the playback lease, so this ordering separates "the first acquisition
-	// matches the media" from "a later acquisition stopped matching".
-	var early [][]byte
-	if order == "native-first" {
-		for _, ct := range samples {
-			got, decErr := gt.DecryptSample(client, base, l.Adam, l.KeyURI, ct)
-			if decErr != nil {
-				res.Error = "early decrypt failed: " + decErr.Error()
-				return res
-			}
-			early = append(early, got)
-		}
-	}
-
-	// 3. /key: native template for this lane, kept privately for the Temari
-	// reference decryption.
-	tmpl, keyBytes, tmplBytes, err := fetchTemplate(client, base, l, work)
+	keyPath := filepath.Join(work, "key-"+l.Name+".json")
+	keyRes, err := gt.FetchKeyTemplate(client, base, l.Adam, l.KeyURI, keyPath)
 	if err != nil {
 		res.Error = err.Error()
 		return res
 	}
-	res.KeyBytes = keyBytes
-	res.TemplateBytes = tmplBytes
+	res.Arch = keyRes.Arch
+	res.KeyBytes = keyRes.KeyBytes
+	res.TemplateBytes = keyRes.TemplateBytes
 
-	// 4. Compare every sample against pure-Go Temari with that template.
-	// /decrypt-sample decrypts the 16-byte-aligned prefix and returns exactly
-	// that prefix; the short unaligned tail stays as-is in the caller's buffer,
-	// so compare the aligned prefix and check the tail separately.
-	for i, ct := range samples {
-		wantFull := tmpl.decrypt(ct)
-		aligned := len(ct) &^ 15
-		want := wantFull[:aligned]
-		if len(wantFull) != aligned && !bytes.Equal(wantFull[aligned:], ct[aligned:]) {
-			// Temari must leave the tail untouched, otherwise the comparison
-			// below would be against a different contract.
-			res.Error = "temari changed the unaligned tail"
+	var oraclePlain []byte
+	if oracleDir != "" {
+		if raw, readErr := os.ReadFile(filepath.Join(oracleDir, l.Song+"-"+l.Name+".pt")); readErr == nil {
+			oraclePlain = raw
+			res.Oracle = true
+		}
+	}
+
+	for i, ct := range usable {
+		plain, aligned, err := gt.DecryptWithTemplate(keyRes.Template, ct)
+		if err != nil {
+			res.Error = err.Error()
 			return res
 		}
-		if gt.Plausible(l.Codec, wantFull) {
+		got := plain[:aligned]
+		if gt.Plausible(l.Codec, plain) {
 			res.Plausible++
-		}
-		var got []byte
-		if early != nil {
-			got = early[i]
 		} else {
-			got, err = gt.DecryptSample(client, base, l.Adam, l.KeyURI, ct)
-			if err != nil {
-				res.Error = "decrypt-sample request failed: " + err.Error()
-				return res
-			}
-		}
-		if gt.Plausible(l.Codec, got) {
-			res.PlausibleNat++
+			res.Mismatches++
+			fmt.Printf("{\"check\":\"implausible\",\"lane\":%q,\"sample\":%d,\"sha\":%q}\n",
+				l.Name, i, gt.Hash(got))
+			continue
 		}
 		if i == 0 {
-			again, err2 := gt.DecryptSample(client, base, l.Adam, l.KeyURI, ct)
-			stable := err2 == nil && bytes.Equal(again, got)
-			res.RepeatStable = &stable
-			if bytes.Equal(got, ct) {
+			if bytes.Equal(got, ct[:aligned]) {
 				res.UnchangedFirst = true
 			}
-		}
-		if !bytes.Equal(got, want) {
-			res.Mismatches++
-			fmt.Printf("{\"check\":\"mismatch\",\"lane\":%q,\"sample\":%d,\"nativeSha\":%q,\"temariSha\":%q}\n",
-				l.Name, i, gt.Hash(got), gt.Hash(want))
-			continue
+			// Re-fetch /key and verify a second template capture decrypts
+			// sample 0 byte-for-byte identically.
+			secondKey, err2 := gt.FetchKeyTemplate(client, base, l.Adam, l.KeyURI, "")
+			stable := false
+			if err2 == nil {
+				if plain2, aligned2, err3 := gt.DecryptWithTemplate(secondKey.Template, ct); err3 == nil {
+					stable = aligned2 == aligned && bytes.Equal(plain2[:aligned2], got)
+				}
+			}
+			res.RepeatStable = &stable
+			if oraclePlain != nil {
+				if bytes.Equal(got, oraclePlain) {
+					res.VerifiedOracle++
+				} else {
+					res.Mismatches++
+					fmt.Printf("{\"check\":\"oracleMismatch\",\"lane\":%q,\"temariSha\":%q,\"oracleSha\":%q}\n",
+						l.Name, gt.Hash(got), gt.Hash(oraclePlain))
+					continue
+				}
+			}
 		}
 		res.Verified++
 	}

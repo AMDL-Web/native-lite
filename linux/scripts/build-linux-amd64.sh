@@ -170,6 +170,12 @@ ${CXX:-c++} -O2 -std=c++17 -I"$SRC_ROOT" -I"$SRC_ROOT/third_party" -Wl,-rpath,'$
 ${CXX:-c++} -O2 -std=c++17 -Wl,-rpath,'$ORIGIN' "$SRC_ROOT/guest_sync_fixture_harness.cpp" \
   -ldl -lpthread -o "$RUNTIME_ROOT/guest-sync-fixture-harness"
 
+# Host unit tests for shared headers (no Apple account or session required).
+${CXX:-c++} -O2 -std=c++17 -Wall -Wextra -Werror \
+  "$SRC_ROOT/../common/token_refresh_scheduler_tests.cpp" \
+  -lpthread -o "$WORK_ROOT/token-refresh-scheduler-tests"
+"$WORK_ROOT/token-refresh-scheduler-tests"
+
 echo "[build] complete"
 ls -l "$RUNTIME_ROOT/libhybris-core.so" \
       "$RUNTIME_ROOT/hybris-linker/q.so" \

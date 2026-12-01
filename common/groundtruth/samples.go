@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 
+	"github.com/AMDL-Web/amcore-go/fairplay"
 	amp4 "github.com/AMDL-Web/amcore-go/mp4"
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
 )
@@ -58,47 +60,93 @@ func ExtractSamples(client *http.Client, lane Lane, limit int) ([][]byte, error)
 	return out, nil
 }
 
-// DecryptSample posts one encrypted sample to /decrypt-sample and returns the
-// aligned prefix plaintext the backend produced.
-func DecryptSample(client *http.Client, base, adam, keyURI string, sample []byte) ([]byte, error) {
-	aligned := len(sample) &^ 15
-	if aligned == 0 {
-		return nil, errors.New("sample shorter than one cipher block")
-	}
-	payload := map[string]string{
-		"adamId": adam,
-		"uri":    keyURI,
-		"sample": base64.StdEncoding.EncodeToString(sample[:aligned]),
-	}
-	raw, status, err := PostJSON(client, base+"/decrypt-sample", payload)
+// KeyTemplateResult holds a parsed FairPlay template fetched from GET /key
+// alongside non-secret size/arch metadata and optional NATIVE_KEY_VERIFY data.
+type KeyTemplateResult struct {
+	Template      *fairplay.Template
+	Arch          string
+	KeyBytes      int
+	TemplateBytes int
+	VerifySample  []byte
+	VerifyPlain   []byte
+}
+
+// FetchKeyTemplate requests GET /key for (adam, keyURI), optionally persists
+// the raw template JSON to workPath (mode 0600), and parses it using
+// amcore-go/fairplay (supporting both x86_64 and arm64 templates).
+func FetchKeyTemplate(client *http.Client, base, adam, keyURI, workPath string) (KeyTemplateResult, error) {
+	keyURL := base + "/key?" + url.Values{"adamId": {adam}, "uri": {keyURI}}.Encode()
+	env, err := EnvelopeGet(client, keyURL)
 	if err != nil {
-		return nil, err
-	}
-	if status/100 != 2 {
-		return nil, fmt.Errorf("decrypt-sample status %d", status)
-	}
-	var env Envelope
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, err
+		return KeyTemplateResult{}, fmt.Errorf("key request failed: %w", err)
 	}
 	if env.Code != 0 {
-		return nil, fmt.Errorf("decrypt-sample code %d %s", env.Code, env.Msg)
+		return KeyTemplateResult{}, fmt.Errorf("key code %d %s", env.Code, env.Msg)
 	}
-	var data struct {
-		Sample         string `json:"sample"`
-		DecryptedBytes int    `json:"decryptedBytes"`
+	if workPath != "" {
+		if err := WritePrivate(workPath, env.Data); err != nil {
+			return KeyTemplateResult{}, fmt.Errorf("key write failed: %w", err)
+		}
 	}
-	if err := json.Unmarshal(env.Data, &data); err != nil {
-		return nil, err
+	var meta struct {
+		Arch       string `json:"arch"`
+		ContentKey string `json:"contentKey"`
+		Ctx        string `json:"ctx"`
+		State      string `json:"state"`
+		Frame      string `json:"frame"`
+		Verify     *struct {
+			Sample string `json:"sample"`
+			Plain  string `json:"plain"`
+		} `json:"verify"`
 	}
-	out, err := base64.StdEncoding.DecodeString(data.Sample)
+	if err := json.Unmarshal(env.Data, &meta); err != nil {
+		return KeyTemplateResult{}, errors.New("key json invalid")
+	}
+	tmpl, err := fairplay.ParseTemplate(env.Data)
 	if err != nil {
-		return nil, err
+		return KeyTemplateResult{}, fmt.Errorf("template parse failed: %w", err)
 	}
-	if data.DecryptedBytes != aligned || len(out) != aligned {
-		return nil, fmt.Errorf("aligned length %d/%d want %d", data.DecryptedBytes, len(out), aligned)
+	arch := meta.Arch
+	if arch == "" {
+		arch = "x86_64"
+	}
+	tmplBytes := len(meta.Ctx) + len(meta.State) + len(meta.Frame)
+	out := KeyTemplateResult{
+		Template:      tmpl,
+		Arch:          arch,
+		KeyBytes:      len(meta.ContentKey),
+		TemplateBytes: tmplBytes,
+	}
+	if meta.Verify != nil && meta.Verify.Sample != "" && meta.Verify.Plain != "" {
+		s, err1 := base64.StdEncoding.DecodeString(meta.Verify.Sample)
+		p, err2 := base64.StdEncoding.DecodeString(meta.Verify.Plain)
+		if err1 != nil || err2 != nil {
+			return KeyTemplateResult{}, errors.New("key verify payload invalid base64")
+		}
+		out.VerifySample = s
+		out.VerifyPlain = p
 	}
 	return out, nil
+}
+
+// DecryptWithTemplate decrypts one encrypted sample locally using a parsed
+// FairPlay template and checks that any unaligned tail (< 16 bytes) is left
+// untouched. It returns the decrypted sample buffer and its 16-byte-aligned
+// prefix length.
+func DecryptWithTemplate(tmpl *fairplay.Template, sample []byte) ([]byte, int, error) {
+	if tmpl == nil {
+		return nil, 0, errors.New("nil fairplay template")
+	}
+	aligned := len(sample) &^ 15
+	if aligned == 0 {
+		return nil, 0, errors.New("sample shorter than one cipher block")
+	}
+	out := bytes.Clone(sample)
+	tmpl.DecryptSample(out)
+	if len(out) != aligned && !bytes.Equal(out[aligned:], sample[aligned:]) {
+		return nil, 0, errors.New("fairplay modified the unaligned tail")
+	}
+	return out, aligned, nil
 }
 
 // Plausible checks whether a decrypted sample looks like the codec it claims

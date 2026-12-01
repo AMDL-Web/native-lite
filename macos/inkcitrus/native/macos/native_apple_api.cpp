@@ -6,6 +6,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 #include <regex>
 #include <fstream>
@@ -156,15 +159,30 @@ void TokenCache::save() {
 
     std::string path = (base_dir.empty() ? "data" : base_dir) + "/token_cache.json";
     std::string tmp = path + ".tmp";
-    FILE* fp = fopen(tmp.c_str(), "w");
-    if (!fp) {
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
         LOG_WARN("failed to write token cache");
         cJSON_free(printed);
         return;
     }
-    fwrite(printed, 1, strlen(printed), fp);
-    fclose(fp);
+    (void)fchmod(fd, 0600);
+    FILE* fp = fdopen(fd, "wb");
+    if (!fp) {
+        close(fd);
+        remove(tmp.c_str());
+        LOG_WARN("failed to write token cache");
+        cJSON_free(printed);
+        return;
+    }
+    const size_t n = strlen(printed);
+    const size_t wrote = fwrite(printed, 1, n, fp);
+    const int close_rc = fclose(fp);
     cJSON_free(printed);
+    if (wrote != n || close_rc != 0) {
+        LOG_WARN("failed to flush token cache");
+        remove(tmp.c_str());
+        return;
+    }
 
     if (rename(tmp.c_str(), path.c_str()) != 0) {
         LOG_WARN("failed to replace token cache");

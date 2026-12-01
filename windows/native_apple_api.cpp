@@ -410,11 +410,19 @@ void TokenCache::save() {
     fclose(fp);
     cJSON_free(printed);
 
+#ifdef _WIN32
+    if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        LOG_WARN("failed to replace token cache");
+        remove(tmp.c_str());
+        return;
+    }
+#else
     if (rename(tmp.c_str(), path.c_str()) != 0) {
         LOG_WARN("failed to replace token cache");
         remove(tmp.c_str());
         return;
     }
+#endif
     LOG_INFO("token cache saved");
 }
 

@@ -1,15 +1,12 @@
 // soak.go — M6 soak mode for the Linux native-lite server.
 //
-// Adapted from windows/groundtruth/soak.go: the lane set, the decrypt-sample
-// byte comparison and the reporting are identical, so the Linux soak measures
-// the same contract at the same light rate.
-//
 // The soak keeps a small set of key lanes warm (two songs, ALAC and AAC
 // variants, two media segments each, plus the prefetch lane) and cycles through
-// them at a light rate: one /m3u8, one /key and a few /decrypt-sample requests
-// per round.  Every decrypted sample is compared byte-for-byte against pure-Go
-// Temari with the template /key returned for that lane, so a plaintext
-// regression is counted instead of hidden.
+// them at a light rate: one /m3u8 and one /key request per round, decrypting
+// cached ciphertext samples locally via pure-Go amcore-go/fairplay. Every
+// decrypted sample is checked for codec plausibility and compared byte-for-byte
+// against the lane's warm-up baseline plaintext, so any template corruption or
+// lease-rotation regression is caught immediately.
 //
 // Nothing secret is printed: lanes are named, sizes and counts are reported,
 // and mismatches are reported as hashes.
@@ -30,8 +27,8 @@ import (
 	"github.com/AMDL-Web/amcore-go/fairplay"
 )
 
-// soakEntry is a warm key lane plus the plaintext the current template should
-// produce for its cached ciphertext samples.
+// soakEntry is a warm key lane plus the baseline plaintext established on
+// initial /key capture for its cached ciphertext samples.
 type soakEntry struct {
 	lane
 	song    string // catalog adamId for /m3u8 (the prefetch lane's adam is 0)
@@ -40,18 +37,18 @@ type soakEntry struct {
 }
 
 type soakStats struct {
-	iterations   int
-	lanes        int
-	samples      int
-	mismatches   int
-	errors       int
-	keyCalls     int
-	m3u8Calls    int
-	lyricsCalls  int
-	webCalls     int
+	iterations    int
+	lanes         int
+	samples       int
+	mismatches    int
+	errors        int
+	keyCalls      int
+	m3u8Calls     int
+	lyricsCalls   int
+	webCalls      int
 	catalogMisses int // Apple-side 404s for a track that is not offered here
-	maxRequestMs int64
-	start        time.Time
+	maxRequestMs  int64
+	start         time.Time
 }
 
 func runSoak(base, work string, songs []string, seconds, sleepMS, batch int) error {
@@ -73,7 +70,7 @@ func runSoak(base, work string, songs []string, seconds, sleepMS, batch int) err
 	deadline := time.Now().Add(time.Duration(seconds) * time.Second)
 	round := 0
 	for time.Now().Before(deadline) {
-		lane := lanes[round%len(lanes)]
+		lane := &lanes[round%len(lanes)]
 		round++
 		stats.iterations++
 
@@ -86,54 +83,49 @@ func runSoak(base, work string, songs []string, seconds, sleepMS, batch int) err
 		}
 		trackDuration(&stats, start)
 
-		// /key refreshes the template for this lane; the lane's own samples are
-		// verified against whatever the endpoint returns now.
+		// /key captures a fresh template for this lane; decrypt cached samples
+		// locally via amcore-go/fairplay and verify codec plausibility plus
+		// byte-for-byte equality with the warm-up baseline.
 		start = time.Now()
-		tmpl, err := fetchTemplate(client, base, lane, work)
+		tmpl, err := fetchTemplate(client, base, *lane, work)
+		trackDuration(&stats, start)
 		if err != nil {
 			stats.errors++
 			fmt.Printf("{\"soak\":\"error\",\"round\":%d,\"op\":\"key\",\"lane\":%q,\"err\":%q}\n", round, lane.name, err.Error())
 		} else {
 			stats.keyCalls++
-			// Decrypt this round's samples with the fresh template too, so a
-			// rotated license cannot make the soak vacuous.
-			lane.want = lane.want[:0]
-			for _, ct := range lane.samples {
-				want := bytes.Clone(ct)
-				tmpl.DecryptSample(want)
-				lane.want = append(lane.want, want[:len(ct)&^15])
+			n := batch
+			if n > len(lane.samples) {
+				n = len(lane.samples)
 			}
-		}
-		trackDuration(&stats, start)
-
-		n := batch
-		if n > len(lane.samples) {
-			n = len(lane.samples)
-		}
-		for i := 0; i < n && i < len(lane.want); i++ {
-			start = time.Now()
-			got, err := decryptSample(client, base, lane.adam, lane.keyURI, lane.samples[i])
-			trackDuration(&stats, start)
-			stats.samples++
-			if err != nil {
-				stats.errors++
-				fmt.Printf("{\"soak\":\"error\",\"round\":%d,\"op\":\"decrypt\",\"lane\":%q,\"err\":%q}\n", round, lane.name, err.Error())
-				continue
-			}
-			if !bytes.Equal(got, lane.want[i]) {
-				stats.mismatches++
-				fmt.Printf("{\"soak\":\"mismatch\",\"round\":%d,\"lane\":%q,\"sample\":%d,\"nativeSha\":%q,\"temariSha\":%q}\n",
-					round, lane.name, i, hash(got), hash(lane.want[i]))
+			for i := 0; i < n; i++ {
+				ct := lane.samples[i]
+				plain := bytes.Clone(ct)
+				tmpl.DecryptSample(plain)
+				aligned := len(ct) &^ 15
+				got := plain[:aligned]
+				stats.samples++
+				if !plausible(lane.codec, plain) {
+					stats.mismatches++
+					fmt.Printf("{\"soak\":\"implausible\",\"round\":%d,\"lane\":%q,\"sample\":%d,\"temariSha\":%q}\n",
+						round, lane.name, i, hash(got))
+					continue
+				}
+				if i < len(lane.want) && !bytes.Equal(got, lane.want[i]) {
+					stats.mismatches++
+					fmt.Printf("{\"soak\":\"mismatch\",\"round\":%d,\"lane\":%q,\"sample\":%d,\"gotSha\":%q,\"wantSha\":%q}\n",
+						round, lane.name, i, hash(got), hash(lane.want[i]))
+				}
 			}
 		}
 
 		if round%5 == 0 {
-			if checkLyrics(client, base, lane.adam) > 0 {
+			if checkLyrics(client, base, lane.song) > 0 {
 				stats.lyricsCalls++
 			} else {
 				stats.catalogMisses++
 			}
-			if _, err := checkWebPlayback(client, base, lane.adam, work); err == nil {
+			if _, err := checkWebPlayback(client, base, lane.song, work); err == nil {
 				stats.webCalls++
 			} else {
 				stats.catalogMisses++
@@ -160,7 +152,7 @@ func runSoak(base, work string, songs []string, seconds, sleepMS, batch int) err
 		"webCalls":      stats.webCalls,
 		"catalogMisses": stats.catalogMisses,
 		"wallSeconds":   int64(time.Since(stats.start).Seconds()),
-		"maxRequestMs": stats.maxRequestMs,
+		"maxRequestMs":  stats.maxRequestMs,
 	}
 	b, _ := json.Marshal(summary)
 	fmt.Println(string(b))
@@ -267,7 +259,11 @@ func prepareSoakLanes(client *http.Client, base, work string, songs []string) ([
 				if !strings.HasPrefix(seg.keyURI, "skd://") {
 					continue
 				}
-				name := fmt.Sprintf("%s-%s-s%d", adam[0:4], codec, segIdx)
+				prefix := adam
+				if len(prefix) > 4 {
+					prefix = prefix[:4]
+				}
+				name := fmt.Sprintf("%s-%s-s%d", prefix, codec, segIdx)
 				if seen[name] {
 					continue
 				}
@@ -280,11 +276,20 @@ func prepareSoakLanes(client *http.Client, base, work string, songs []string) ([
 				if err != nil || len(samples) == 0 {
 					continue
 				}
-				lane.samples = samples
+				usable := samples[:0]
+				for _, s := range samples {
+					if len(s) >= 16 {
+						usable = append(usable, s)
+					}
+				}
+				if len(usable) == 0 {
+					continue
+				}
+				lane.samples = usable
 				lanes = append(lanes, lane)
 			}
 		}
-		// Prefetch lane once per song: proves adamId=0 lanes work too.
+		// Prefetch lane once: proves adamId=0 lanes work too.
 		if !seen["prefetch"] {
 			master, err := getM3U8Checked(client, base, adam)
 			if err == nil {
@@ -307,16 +312,24 @@ func prepareSoakLanes(client *http.Client, base, work string, songs []string) ([
 							initURI: parts[0], initRng: parts[1], segment: segs[0],
 						}, song: adam}
 						if samples, err := extractSamples(client, lane.lane, 3); err == nil && len(samples) > 0 {
-							lane.samples = samples
-							lanes = append(lanes, lane)
-							seen["prefetch"] = true
+							usable := samples[:0]
+							for _, s := range samples {
+								if len(s) >= 16 {
+									usable = append(usable, s)
+								}
+							}
+							if len(usable) > 0 {
+								lane.samples = usable
+								lanes = append(lanes, lane)
+								seen["prefetch"] = true
+							}
 						}
 					}
 				}
 			}
 		}
 	}
-	// Warm each lane once so the first soak round measures steady state.
+	// Warm each lane once so the first soak round has baseline plaintexts.
 	for i := range lanes {
 		if tmpl, err := fetchTemplate(client, base, lanes[i], work); err == nil {
 			for _, ct := range lanes[i].samples {
@@ -328,4 +341,3 @@ func prepareSoakLanes(client *http.Client, base, work string, songs []string) ([
 	}
 	return lanes, nil
 }
-

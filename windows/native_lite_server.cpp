@@ -33,6 +33,7 @@
 #include "third_party/adam-drm/native/drm_lib.h"
 #include "native_apple_api.h"
 #include "../common/logger.h"
+#include "../common/token_refresh_scheduler.hpp"
 #include "platform_dl.h"
 
 #ifndef CPPHTTPLIB_THREAD_POOL_COUNT
@@ -44,6 +45,7 @@ typedef int (*backend_init_fn)(const char *, const char *, const char *);
 typedef int (*drm_init_fn)(const drm_lib_config_t *);
 typedef char *(*get_m3u8_fn)(unsigned long);
 typedef char *(*get_account_fn)(void);
+typedef char *(*refresh_account_fn)(void);
 typedef int (*key_capture_fn)(const char *, const char *, drm_key_capture_t *);
 typedef void (*key_capture_free_fn)(drm_key_capture_t *);
 typedef const char *(*last_error_fn)(void);
@@ -74,6 +76,7 @@ static backend_init_fn p_backend_init;
 static drm_init_fn p_drm_init;
 static get_m3u8_fn p_get_m3u8;
 static get_account_fn p_get_account;
+static refresh_account_fn p_refresh_account;
 static key_capture_fn p_key_capture;
 static key_capture_free_fn p_key_capture_free;
 static last_error_fn p_last_error;
@@ -91,8 +94,37 @@ static std::string g_region;
 static std::string g_android_dev_token;
 static std::string g_web_dev_token;
 static std::mutex g_tokens_mutex;
-static std::atomic<time_t> g_music_token_refreshed_at{0};
-static std::atomic<time_t> g_next_token_refresh_at{0};
+static std::atomic<int64_t> g_music_token_refreshed_at{0};
+static native_lite::TokenRefreshScheduler *g_token_scheduler = nullptr;
+static std::mutex g_shutdown_mutex;
+static httplib::Server *g_shutdown_server = nullptr;
+static native_lite::TokenRefreshScheduler *g_shutdown_scheduler = nullptr;
+static std::atomic<bool> g_shutdown_requested{false};
+
+#ifdef _WIN32
+static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_SHUTDOWN_EVENT: {
+        g_shutdown_requested.store(true, std::memory_order_relaxed);
+        fprintf(stderr, "[INFO] shutdown control event %lu received, stopping native-lite\n",
+                (unsigned long)ctrl_type);
+        fflush(stderr);
+        std::lock_guard<std::mutex> lock(g_shutdown_mutex);
+        if (g_shutdown_scheduler) g_shutdown_scheduler->request_stop();
+        if (g_shutdown_server) {
+            g_shutdown_server->stop();
+            g_shutdown_server->decommission();
+        }
+        return TRUE;
+    }
+    default:
+        return FALSE;
+    }
+}
+#endif
 
 #include "../common/storefront_ids.inc"
 
@@ -375,12 +407,24 @@ struct WebTokens {
     bool valid() const { return !dev_token.empty() && !music_token.empty(); }
 };
 
+static int64_t file_mtime(const std::string &path) {
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0 ? static_cast<int64_t>(st.st_mtime) : 0;
+}
+
 static WebTokens get_web_tokens() {
     std::lock_guard<std::mutex> lock(g_tokens_mutex);
     static std::chrono::steady_clock::time_point last_attempt;
-    if (g_web_dev_token.empty() &&
-        std::chrono::steady_clock::now() - last_attempt > std::chrono::seconds(60)) {
-        last_attempt = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (g_web_dev_token.empty()) {
+        if (last_attempt == std::chrono::steady_clock::time_point{} ||
+            now - last_attempt > std::chrono::seconds(60)) {
+            last_attempt = now;
+            std::string fresh = AppleApi::getDevToken();
+            if (!fresh.empty()) g_web_dev_token = fresh;
+        }
+    } else if (now - last_attempt > std::chrono::hours(24)) {
+        last_attempt = now;
         std::string fresh = AppleApi::getDevToken();
         if (!fresh.empty()) g_web_dev_token = fresh;
     }
@@ -391,32 +435,76 @@ static WebTokens get_web_tokens() {
     return out;
 }
 
-static bool load_account_tokens() {
-    char *json = p_get_account();
+static bool apply_account_tokens_json(const char *json, bool persist_cache) {
     if (!json) return false;
     cJSON *root = cJSON_Parse(json);
-    free(json);
     if (!root) return false;
     const char *sf = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "storefront_id"));
     const char *dev = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "dev_token"));
     const char *music = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "music_token"));
+    std::string sf_str = sf ? sf : "";
+    std::string dev_str = dev ? dev : "";
+    std::string music_str = music ? music : "";
+    cJSON_Delete(root);
+    if (music_str.empty()) return false;
     {
         std::lock_guard<std::mutex> lock(g_tokens_mutex);
-        g_android_dev_token = dev ? dev : "";
+        g_android_dev_token = dev_str;
         g_tokens.dev_token = g_android_dev_token;
-        g_tokens.music_token = music ? music : "";
-        g_tokens.storefront_id = normalize_storefront_id(sf ? sf : "");
+        g_tokens.music_token = music_str;
+        g_tokens.storefront_id = normalize_storefront_id(sf_str);
         g_region = g_tokens.storefront_id;
         g_tokens.base_dir = g_session_dir;
+        if (persist_cache) g_tokens.save();
     }
-    cJSON_Delete(root);
-    bool ok = !g_tokens.music_token.empty();
+    return true;
+}
+
+static int64_t cached_music_token_mtime() {
+    int64_t at = file_mtime(g_session_dir + "/MUSIC_TOKEN");
+    if (at <= 0) at = file_mtime(g_session_dir + "/token_cache.json");
+    return at;
+}
+
+static bool load_account_tokens() {
+    const int64_t initial_mtime = cached_music_token_mtime();
+    char *json = p_get_account();
+    if (!json) return false;
+    bool ok = apply_account_tokens_json(json, /*persist_cache=*/true);
+    free(json);
     if (ok) {
-        g_music_token_refreshed_at = time(nullptr);
-        g_next_token_refresh_at = time(nullptr) + 1800;
-        g_tokens.save();
+        g_music_token_refreshed_at.store(initial_mtime, std::memory_order_relaxed);
     }
     return ok;
+}
+
+static native_lite::TokenRefreshResult refresh_account_tokens_live() {
+    if (!p_refresh_account) return native_lite::TokenRefreshResult{false, 0};
+    int timeout = guest_timeout_ms("NATIVE_GUEST_TOKEN_TIMEOUT_MS", 45000);
+    fprintf(stderr, "[INFO] background token refresh starting\n");
+    fflush(stderr);
+    char *json = nullptr;
+    GuestOutcome outcome = run_guest_recovering<char *>(
+        "token-refresh", timeout, [] { return p_refresh_account(); }, &json);
+    if (outcome != GuestOutcome::Ok || !json || !*json) {
+        if (json) free(json);
+        fprintf(stderr, "[WARN] background token refresh failed\n");
+        fflush(stderr);
+        return native_lite::TokenRefreshResult{false, 0};
+    }
+    bool ok = apply_account_tokens_json(json, /*persist_cache=*/true);
+    free(json);
+    if (!ok) {
+        fprintf(stderr, "[WARN] background token refresh returned empty music token\n");
+        fflush(stderr);
+        return native_lite::TokenRefreshResult{false, 0};
+    }
+    int64_t refreshed_at = file_mtime(g_session_dir + "/MUSIC_TOKEN");
+    if (refreshed_at <= 0) refreshed_at = static_cast<int64_t>(time(nullptr));
+    g_music_token_refreshed_at.store(refreshed_at, std::memory_order_relaxed);
+    fprintf(stderr, "[INFO] background token refresh completed\n");
+    fflush(stderr);
+    return native_lite::TokenRefreshResult{true, refreshed_at};
 }
 
 static void *must_sym(void *lib, const char *name) {
@@ -674,11 +762,14 @@ static void handle_token(const httplib::Request &, httplib::Response &res) {
         res.set_content(json_error(503, "music token not available"), "application/json");
         return;
     }
+    int64_t refreshed_at = g_token_scheduler ? g_token_scheduler->refreshed_at()
+                                             : g_music_token_refreshed_at.load(std::memory_order_relaxed);
+    int64_t next_refresh_at = g_token_scheduler ? g_token_scheduler->next_refresh_at() : 0;
     cJSON *data = cJSON_CreateObject();
     cJSON_AddStringToObject(data, "region", region.c_str());
     cJSON_AddStringToObject(data, "music_token", music_token.c_str());
-    cJSON_AddNumberToObject(data, "refreshed_at", (double)g_music_token_refreshed_at.load());
-    cJSON_AddNumberToObject(data, "next_refresh_at", (double)g_next_token_refresh_at.load());
+    cJSON_AddNumberToObject(data, "refreshed_at", (double)refreshed_at);
+    cJSON_AddNumberToObject(data, "next_refresh_at", (double)next_refresh_at);
     res.set_content(json_success(data), "application/json");
 }
 
@@ -805,6 +896,8 @@ int main(int argc, char **argv) {
     p_get_m3u8 = (get_m3u8_fn)platform_dlsym(lib, "aml_get_m3u8_guarded");
     if (!p_get_m3u8) p_get_m3u8 = (get_m3u8_fn)must_sym(lib, "drm_lib_get_m3u8");
     p_get_account = (get_account_fn)must_sym(lib, "drm_lib_get_account");
+    p_refresh_account = (refresh_account_fn)platform_dlsym(lib, "aml_refresh_account_guarded");
+    if (!p_refresh_account) p_refresh_account = (refresh_account_fn)platform_dlsym(lib, "drm_lib_refresh_account");
     p_key_capture = (key_capture_fn)platform_dlsym(lib, "aml_key_capture_guarded");
     if (!p_key_capture) p_key_capture = (key_capture_fn)must_sym(lib, "drm_lib_get_key_capture");
     p_key_capture_free = (key_capture_free_fn)must_sym(lib, "drm_lib_key_capture_free");
@@ -935,9 +1028,45 @@ int main(int argc, char **argv) {
     svr.set_error_handler([](const httplib::Request &, httplib::Response &res) {
         if (res.status == 404) res.set_content(json_error(404, "not found"), "application/json");
     });
+    native_lite::TokenRefreshConfig refresh_cfg;
+    refresh_cfg.interval_sec = native_lite::token_refresh_interval_from_env(1800);
+    refresh_cfg.max_retry_sec = refresh_cfg.interval_sec;
+    native_lite::TokenRefreshScheduler token_scheduler(refresh_cfg, refresh_account_tokens_live);
+    if (p_refresh_account) {
+        bool has_token = false;
+        {
+            std::lock_guard<std::mutex> lock(g_tokens_mutex);
+            has_token = !g_tokens.music_token.empty();
+        }
+        g_token_scheduler = &token_scheduler;
+        token_scheduler.start(g_music_token_refreshed_at.load(std::memory_order_relaxed), has_token);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_shutdown_mutex);
+        g_shutdown_server = &svr;
+        g_shutdown_scheduler = &token_scheduler;
+    }
+#ifdef _WIN32
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+#endif
+
     fprintf(stderr, "[INFO] native-lite listening on %s:%d\n", host.c_str(), port);
     start_stats_logger();
-    if (!svr.listen(host.c_str(), port)) {
+    bool listen_ok = !g_shutdown_requested.load(std::memory_order_relaxed) &&
+                     svr.listen(host.c_str(), port);
+
+#ifdef _WIN32
+    SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
+#endif
+    {
+        std::lock_guard<std::mutex> lock(g_shutdown_mutex);
+        g_shutdown_server = nullptr;
+        g_shutdown_scheduler = nullptr;
+    }
+    token_scheduler.stop();
+    g_token_scheduler = nullptr;
+    if (!listen_ok && !g_shutdown_requested.load(std::memory_order_relaxed)) {
         fprintf(stderr, "[ERROR] listen failed on %s:%d\n", host.c_str(), port);
         return 1;
     }

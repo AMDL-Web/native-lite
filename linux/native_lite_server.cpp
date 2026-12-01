@@ -11,13 +11,16 @@
 #include <cstdlib>
 #include <cerrno>
 #include <climits>
+#include <csignal>
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <mutex>
+#include <poll.h>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
@@ -29,6 +32,7 @@
 #include "third_party/adam-drm/native/drm_lib.h"
 #include "native_apple_api.h"
 #include "../common/logger.h"
+#include "../common/token_refresh_scheduler.hpp"
 #include "absolute_path.h"
 
 #ifndef CPPHTTPLIB_THREAD_POOL_COUNT
@@ -40,6 +44,7 @@ typedef int (*backend_init_fn)(const char *, const char *, const char *);
 typedef int (*drm_init_fn)(const drm_lib_config_t *);
 typedef char *(*get_m3u8_fn)(unsigned long);
 typedef char *(*get_account_fn)(void);
+typedef char *(*refresh_account_fn)(void);
 typedef int (*key_capture_fn)(const char *, const char *, drm_key_capture_t *);
 typedef void (*key_capture_free_fn)(drm_key_capture_t *);
 typedef int (*recovery_active_fn)(void);
@@ -50,6 +55,7 @@ static backend_init_fn p_backend_init;
 static drm_init_fn p_drm_init;
 static get_m3u8_fn p_get_m3u8;
 static get_account_fn p_get_account;
+static refresh_account_fn p_refresh_account;
 static key_capture_fn p_key_capture;
 static key_capture_free_fn p_key_capture_free;
 static recovery_active_fn p_recovery_active;
@@ -64,8 +70,17 @@ static std::string g_android_dev_token;
 static std::string g_web_dev_token;
 static std::mutex g_tokens_mutex;
 static std::timed_mutex g_playback_mutex;
-static std::atomic<time_t> g_music_token_refreshed_at{0};
-static std::atomic<time_t> g_next_token_refresh_at{0};
+static std::atomic<int64_t> g_music_token_refreshed_at{0};
+static native_lite::TokenRefreshScheduler *g_token_scheduler = nullptr;
+static int g_shutdown_pipe[2] = {-1, -1};
+
+static void shutdown_signal_handler(int /*sig*/) {
+    char byte = 's';
+    if (g_shutdown_pipe[1] >= 0) {
+        ssize_t ignored = write(g_shutdown_pipe[1], &byte, 1);
+        (void)ignored;
+    }
+}
 
 /* A guest call cannot be cancelled: libhybris runs the Android code on the
  * calling thread and the runtime exposes no abort primitive.  So every guest
@@ -216,18 +231,22 @@ static bool guest_call_bounded(const char *what, Fn fn, int timeout_ms = -1)
 template <typename Fn>
 static bool guest_call_with_recovery_retry(const char *what, Fn fn, int timeout_ms = -1)
 {
-    bool ok = false;
-    bool ran = guest_call_bounded(what, [&]() { ok = fn(); }, timeout_ms);
-    if (ran && ok) return true;
+    auto shared_fn = std::make_shared<std::decay_t<Fn>>(std::move(fn));
+    auto attempt = [&](const char *tag) -> bool {
+        auto ok = std::make_shared<std::atomic<bool>>(false);
+        bool ran = guest_call_bounded(tag, [shared_fn, ok]() {
+            ok->store((*shared_fn)(), std::memory_order_release);
+        }, timeout_ms);
+        return ran && ok->load(std::memory_order_acquire);
+    };
+    if (attempt(what)) return true;
     if (!p_recovery_active || !p_recovery_active()) return false;
     int wait_ms = getenv("NATIVE_RECOVERY_WAIT_MS") ? atoi(getenv("NATIVE_RECOVERY_WAIT_MS")) : 20000;
     long long deadline = monotonic_ms() + wait_ms;
     while (p_recovery_active() && monotonic_ms() < deadline) usleep(50000);
     if (p_recovery_active()) return false;
     fprintf(stderr, "[INFO] guest call %s retried after lease recovery\n", what);
-    ok = false;
-    ran = guest_call_bounded(what, [&]() { ok = fn(); }, timeout_ms);
-    return ran && ok;
+    return attempt(what);
 }
 
 #include "../common/storefront_ids.inc"
@@ -306,12 +325,24 @@ struct WebTokens {
     bool valid() const { return !dev_token.empty() && !music_token.empty(); }
 };
 
+static int64_t file_mtime(const std::string &path) {
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0 ? static_cast<int64_t>(st.st_mtime) : 0;
+}
+
 static WebTokens get_web_tokens() {
     std::lock_guard<std::mutex> lock(g_tokens_mutex);
     static std::chrono::steady_clock::time_point last_attempt;
-    if (g_web_dev_token.empty() &&
-        std::chrono::steady_clock::now() - last_attempt > std::chrono::seconds(60)) {
-        last_attempt = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (g_web_dev_token.empty()) {
+        if (last_attempt == std::chrono::steady_clock::time_point{} ||
+            now - last_attempt > std::chrono::seconds(60)) {
+            last_attempt = now;
+            std::string fresh = AppleApi::getDevToken();
+            if (!fresh.empty()) g_web_dev_token = fresh;
+        }
+    } else if (now - last_attempt > std::chrono::hours(24)) {
+        last_attempt = now;
         std::string fresh = AppleApi::getDevToken();
         if (!fresh.empty()) g_web_dev_token = fresh;
     }
@@ -322,32 +353,101 @@ static WebTokens get_web_tokens() {
     return out;
 }
 
-static bool load_account_tokens() {
-    char *json = p_get_account();
+static bool apply_account_tokens_json(const char *json, bool persist_cache) {
     if (!json) return false;
     cJSON *root = cJSON_Parse(json);
-    free(json);
     if (!root) return false;
     const char *sf = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "storefront_id"));
     const char *dev = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "dev_token"));
     const char *music = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "music_token"));
+    std::string sf_str = sf ? sf : "";
+    std::string dev_str = dev ? dev : "";
+    std::string music_str = music ? music : "";
+    cJSON_Delete(root);
+    if (music_str.empty()) return false;
     {
         std::lock_guard<std::mutex> lock(g_tokens_mutex);
-        g_android_dev_token = dev ? dev : "";
+        g_android_dev_token = dev_str;
         g_tokens.dev_token = g_android_dev_token;
-        g_tokens.music_token = music ? music : "";
-        g_tokens.storefront_id = normalize_storefront_id(sf ? sf : "");
+        g_tokens.music_token = music_str;
+        g_tokens.storefront_id = normalize_storefront_id(sf_str);
         g_region = g_tokens.storefront_id;
         g_tokens.base_dir = g_session_dir;
+        if (persist_cache) g_tokens.save();
     }
-    cJSON_Delete(root);
-    bool ok = !g_tokens.music_token.empty();
+    return true;
+}
+
+static int64_t cached_music_token_mtime() {
+    int64_t at = file_mtime(g_session_dir + "/MUSIC_TOKEN");
+    if (at <= 0) at = file_mtime(g_session_dir + "/token_cache.json");
+    return at;
+}
+
+static bool load_account_tokens() {
+    const int64_t initial_mtime = cached_music_token_mtime();
+    char *json = p_get_account();
+    if (!json) return false;
+    bool ok = apply_account_tokens_json(json, /*persist_cache=*/true);
+    free(json);
     if (ok) {
-        g_music_token_refreshed_at = time(nullptr);
-        g_next_token_refresh_at = time(nullptr) + 1800;
-        g_tokens.save();
+        g_music_token_refreshed_at.store(initial_mtime, std::memory_order_relaxed);
     }
     return ok;
+}
+
+static native_lite::TokenRefreshResult refresh_account_tokens_live() {
+    if (!p_refresh_account || g_guest_stuck.load()) {
+        return native_lite::TokenRefreshResult{false, 0};
+    }
+    int timeout = g_guest_call_timeout_ms;
+    if (const char *t = getenv("NATIVE_GUEST_TOKEN_TIMEOUT_MS")) {
+        int v = atoi(t);
+        if (v >= 1000 && v <= 300000) timeout = v;
+    } else if (timeout < 45000) {
+        timeout = 45000;
+    }
+    fprintf(stderr, "[INFO] background token refresh starting\n");
+    struct OwnedStringOut {
+        std::mutex mu;
+        std::string value;
+    };
+    auto json_out = std::make_shared<OwnedStringOut>();
+    bool ran = guest_call_with_recovery_retry("token-refresh", [json_out]() {
+        char *raw = p_refresh_account();
+        if (!raw || !*raw) {
+            free(raw);
+            return false;
+        }
+        std::string copy(raw);
+        free(raw);
+        std::lock_guard<std::mutex> lk(json_out->mu);
+        json_out->value = std::move(copy);
+        return true;
+    }, timeout);
+    if (!ran) {
+        fprintf(stderr, "[WARN] background token refresh failed\n");
+        return native_lite::TokenRefreshResult{false, 0};
+    }
+    std::string json;
+    {
+        std::lock_guard<std::mutex> lk(json_out->mu);
+        json = std::move(json_out->value);
+    }
+    if (json.empty()) {
+        fprintf(stderr, "[WARN] background token refresh failed\n");
+        return native_lite::TokenRefreshResult{false, 0};
+    }
+    bool ok = apply_account_tokens_json(json.c_str(), /*persist_cache=*/true);
+    if (!ok) {
+        fprintf(stderr, "[WARN] background token refresh returned empty music token\n");
+        return native_lite::TokenRefreshResult{false, 0};
+    }
+    int64_t refreshed_at = file_mtime(g_session_dir + "/MUSIC_TOKEN");
+    if (refreshed_at <= 0) refreshed_at = static_cast<int64_t>(time(nullptr));
+    g_music_token_refreshed_at.store(refreshed_at, std::memory_order_relaxed);
+    fprintf(stderr, "[INFO] background token refresh completed\n");
+    return native_lite::TokenRefreshResult{true, refreshed_at};
 }
 
 static void *must_sym(void *lib, const char *name) {
@@ -365,26 +465,44 @@ static void handle_m3u8(const httplib::Request &req, httplib::Response &res) {
     char *end = nullptr;
     unsigned long adam = strtoul(adamId.c_str(), &end, 10);
     if (!end || *end) { res.set_content(json_error(400, "invalid adamId"), "application/json"); return; }
-    auto m3u8_out = std::make_shared<char *>(nullptr);
+    struct OwnedM3u8Out {
+        std::mutex mu;
+        std::string value;
+    };
+    auto m3u8_out = std::make_shared<OwnedM3u8Out>();
     bool m3u8_ok = guest_call_with_recovery_retry("m3u8", [adam, m3u8_out]() {
-        *m3u8_out = p_get_m3u8(adam);
-        return *m3u8_out && **m3u8_out;
+        char *raw = p_get_m3u8(adam);
+        if (!raw || !*raw) {
+            free(raw);
+            return false;
+        }
+        std::string copy(raw);
+        free(raw);
+        std::lock_guard<std::mutex> lk(m3u8_out->mu);
+        m3u8_out->value = std::move(copy);
+        return true;
     });
     if (!m3u8_ok && g_guest_stuck.load()) {
         res.status = 504;
         res.set_content(json_error(504, "guest backend unavailable (call timed out)"), "application/json");
         return;
     }
-    char *m3u8 = *m3u8_out;
-    if (!m3u8 || !*m3u8) {
-        if (m3u8) free(m3u8);
+    if (!m3u8_ok) {
+        res.set_content(json_error(404, "failed to get m3u8"), "application/json");
+        return;
+    }
+    std::string m3u8;
+    {
+        std::lock_guard<std::mutex> lk(m3u8_out->mu);
+        m3u8 = std::move(m3u8_out->value);
+    }
+    if (m3u8.empty()) {
         res.set_content(json_error(404, "failed to get m3u8"), "application/json");
         return;
     }
     cJSON *data = cJSON_CreateObject();
     cJSON_AddStringToObject(data, "adamId", adamId.c_str());
-    cJSON_AddStringToObject(data, "m3u8", m3u8);
-    free(m3u8);
+    cJSON_AddStringToObject(data, "m3u8", m3u8.c_str());
     res.set_content(json_success(data), "application/json");
 }
 
@@ -457,24 +575,34 @@ static void handle_key(const httplib::Request &req, httplib::Response &res) {
         }
     }
 
-    auto cap_holder = std::make_shared<drm_key_capture_t>();
-    drm_key_capture_t &cap = *cap_holder;
-    auto capture_rc = std::make_shared<int>(-1);
-    bool key_ok = guest_call_with_recovery_retry("key", [adamId, uri, cap_holder, capture_rc]() {
-        *capture_rc = p_key_capture(adamId.c_str(), uri.c_str(), cap_holder.get());
-        return *capture_rc == 0 && cap_holder->content_key && *cap_holder->content_key;
+    struct OwnedKeyCapture {
+        drm_key_capture_t cap{};
+        bool owns = false;
+        ~OwnedKeyCapture() {
+            if (owns && p_key_capture_free) p_key_capture_free(&cap);
+        }
+    };
+    auto cap_holder = std::make_shared<OwnedKeyCapture>();
+    bool key_ok = guest_call_with_recovery_retry("key", [adamId, uri, cap_holder]() {
+        if (cap_holder->owns && p_key_capture_free) {
+            p_key_capture_free(&cap_holder->cap);
+            cap_holder->cap = drm_key_capture_t{};
+            cap_holder->owns = false;
+        }
+        int rc = p_key_capture(adamId.c_str(), uri.c_str(), &cap_holder->cap);
+        if (rc == 0) cap_holder->owns = true;
+        return rc == 0 && cap_holder->cap.content_key && *cap_holder->cap.content_key;
     });
     if (!key_ok && g_guest_stuck.load()) {
         res.status = 504;
         res.set_content(json_error(504, "guest backend unavailable (call timed out)"), "application/json");
         return;
     }
-    int rc = *capture_rc;
-    if (rc != 0 || !cap.content_key || !*cap.content_key) {
-        if (rc == 0) p_key_capture_free(&cap);
+    if (!key_ok) {
         res.set_content(json_error(500, "key retrieval failed"), "application/json");
         return;
     }
+    drm_key_capture_t &cap = cap_holder->cap;
 
     if (is_prefetch && cap.has_template) {
         g_prefetch_cache.content_key = cap.content_key;
@@ -493,7 +621,6 @@ static void handle_key(const httplib::Request &req, httplib::Response &res) {
     std::string body = format_key_response(adamId, uri, cap.content_key, cap.has_template,
                                            cap.ctx, cap.state,
                                            cap.rcx, cap.rax, cap.rdx, cap.r9, cap.rbp);
-    p_key_capture_free(&cap);
     res.set_content(body, "application/json");
 }
 
@@ -578,11 +705,14 @@ static void handle_token(const httplib::Request &, httplib::Response &res) {
         res.set_content(json_error(503, "music token not available"), "application/json");
         return;
     }
+    int64_t refreshed_at = g_token_scheduler ? g_token_scheduler->refreshed_at()
+                                             : g_music_token_refreshed_at.load(std::memory_order_relaxed);
+    int64_t next_refresh_at = g_token_scheduler ? g_token_scheduler->next_refresh_at() : 0;
     cJSON *data = cJSON_CreateObject();
     cJSON_AddStringToObject(data, "region", region.c_str());
     cJSON_AddStringToObject(data, "music_token", music_token.c_str());
-    cJSON_AddNumberToObject(data, "refreshed_at", (double)g_music_token_refreshed_at.load());
-    cJSON_AddNumberToObject(data, "next_refresh_at", (double)g_next_token_refresh_at.load());
+    cJSON_AddNumberToObject(data, "refreshed_at", (double)refreshed_at);
+    cJSON_AddNumberToObject(data, "next_refresh_at", (double)next_refresh_at);
     res.set_content(json_success(data), "application/json");
 }
 
@@ -706,6 +836,8 @@ int main(int argc, char **argv) {
     p_get_m3u8 = (get_m3u8_fn)dlsym(lib, "aml_get_m3u8_guarded");
     if (!p_get_m3u8) p_get_m3u8 = (get_m3u8_fn)must_sym(lib, "drm_lib_get_m3u8");
     p_get_account = (get_account_fn)must_sym(lib, "drm_lib_get_account");
+    p_refresh_account = (refresh_account_fn)dlsym(lib, "aml_refresh_account_guarded");
+    if (!p_refresh_account) p_refresh_account = (refresh_account_fn)dlsym(lib, "drm_lib_refresh_account");
     /* The guarded wrappers arm a SIGABRT recovery point: Apple throws SVError
      * when a key context is stale, and without one the bionic terminate handler
      * aborts the process. */
@@ -797,6 +929,7 @@ int main(int argc, char **argv) {
         g_tokens.base_dir = g_session_dir;
         g_tokens.load();
         if (!g_tokens.storefront_id.empty()) g_region = normalize_storefront_id(g_tokens.storefront_id);
+        g_music_token_refreshed_at.store(cached_music_token_mtime(), std::memory_order_relaxed);
     } else if (!load_account_tokens()) {
         fprintf(stderr, "[ERROR] native-lite init produced no music token\n");
         return 1;
@@ -846,8 +979,65 @@ int main(int argc, char **argv) {
     svr.set_error_handler([](const httplib::Request &, httplib::Response &res) {
         if (res.status == 404) res.set_content(json_error(404, "not found"), "application/json");
     });
+    native_lite::TokenRefreshConfig refresh_cfg;
+    refresh_cfg.interval_sec = native_lite::token_refresh_interval_from_env(1800);
+    refresh_cfg.max_retry_sec = refresh_cfg.interval_sec;
+    native_lite::TokenRefreshScheduler token_scheduler(refresh_cfg, refresh_account_tokens_live);
+    if (!degraded && p_refresh_account) {
+        bool has_token = false;
+        {
+            std::lock_guard<std::mutex> lock(g_tokens_mutex);
+            has_token = !g_tokens.music_token.empty();
+        }
+        g_token_scheduler = &token_scheduler;
+        token_scheduler.start(g_music_token_refreshed_at.load(std::memory_order_relaxed), has_token);
+    }
+
+    std::atomic<bool> shutdown_requested{false};
+    std::thread shutdown_watcher;
+    bool has_shutdown_pipe = (pipe(g_shutdown_pipe) == 0);
+    if (has_shutdown_pipe) {
+        fcntl(g_shutdown_pipe[0], F_SETFD, FD_CLOEXEC);
+        fcntl(g_shutdown_pipe[1], F_SETFD, FD_CLOEXEC);
+        fcntl(g_shutdown_pipe[1], F_SETFL, O_NONBLOCK);
+        struct sigaction sa{};
+        sa.sa_handler = shutdown_signal_handler;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGINT, &sa, nullptr);
+        sigaction(SIGTERM, &sa, nullptr);
+        shutdown_watcher = std::thread([&svr, &token_scheduler, &shutdown_requested]() {
+            struct pollfd pfd{};
+            pfd.fd = g_shutdown_pipe[0];
+            pfd.events = POLLIN;
+            while (poll(&pfd, 1, -1) < 0 && errno == EINTR) {}
+            char byte = 0;
+            ssize_t n = read(g_shutdown_pipe[0], &byte, 1);
+            if (n > 0 && byte == 's') {
+                shutdown_requested.store(true, std::memory_order_relaxed);
+                fprintf(stderr, "[INFO] shutdown signal received, stopping native-lite\n");
+                token_scheduler.request_stop();
+                svr.stop();
+                svr.decommission();
+            }
+        });
+    }
+
     fprintf(stderr, "[INFO] native-lite listening on %s:%d\n", host.c_str(), port);
-    if (!svr.listen(host.c_str(), port)) {
+    bool listen_ok = !shutdown_requested.load(std::memory_order_relaxed) &&
+                     svr.listen(host.c_str(), port);
+
+    if (has_shutdown_pipe) {
+        char done = 'd';
+        ssize_t ignored = write(g_shutdown_pipe[1], &done, 1);
+        (void)ignored;
+        if (shutdown_watcher.joinable()) shutdown_watcher.join();
+        close(g_shutdown_pipe[0]);
+        close(g_shutdown_pipe[1]);
+        g_shutdown_pipe[0] = g_shutdown_pipe[1] = -1;
+    }
+    token_scheduler.stop();
+    g_token_scheduler = nullptr;
+    if (!listen_ok && !shutdown_requested.load(std::memory_order_relaxed)) {
         fprintf(stderr, "[ERROR] listen failed on %s:%d\n", host.c_str(), port);
         return 1;
     }
