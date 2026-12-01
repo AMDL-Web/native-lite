@@ -6,7 +6,7 @@
 #include "../../../../common/guest_watchdog.hpp"
 #include "../../../../common/key_lane_cache.hpp"
 #include "../../../../common/process_stats.hpp"
-#include "httplib.h"
+#include "../../../../common/httplib.h"
 #include "arm-reference/cJSON.h"
 #include <mutex>
 #include <fstream>
@@ -46,12 +46,13 @@ std::string jsonString(cJSON* root) {
 std::string jsonError(int code, const char* message) {
     cJSON* root = cJSON_CreateObject();
     cJSON_AddNumberToObject(root, "code", code);
-    cJSON_AddStringToObject(root, "message", message);
+    cJSON_AddStringToObject(root, "msg", message);
     return jsonString(root);
 }
 std::string jsonSuccess(cJSON* data) {
     cJSON* root = cJSON_CreateObject();
     cJSON_AddNumberToObject(root, "code", 0);
+    cJSON_AddStringToObject(root, "msg", "SUCCESS");
     cJSON_AddItemToObject(root, "data", data);
     return jsonString(root);
 }
@@ -80,7 +81,7 @@ std::string b64encode(const unsigned char* data, size_t len) {
     return out;
 }
 
-#include "storefront_ids.inc"
+#include "../../../../common/storefront_ids.inc"
 
 /* Android writes storefront identifiers like "143462-1,31"; Apple Music's
  * web API expects the two-letter country code. */
@@ -194,10 +195,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
         std::string storefront = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
         if (!storefront.empty()) cJSON_AddItemToArray(regions, cJSON_CreateString(storefront.c_str()));
         cJSON_AddItemToObject(data, "regions", regions);
-        cJSON_AddStringToObject(data, "name", "");
-        /* Non-breaking capability block: a supervisor/amhelper can choose the
-         * verified x86 Temari /key path or this backend's /decrypt-sample
-         * without guessing from the platform.  See docs/native-backend.md. */
+        cJSON_AddStringToObject(data, "name", readFile(sessionDir + "/APPLE_ID").c_str());
         cJSON* capabilities = cJSON_CreateObject();
         /* /key serves an arm64 template that amcore-go decrypts with a lifted
          * chain. MACOS_KEY_ARM64=0 turns /key off for experiments. */

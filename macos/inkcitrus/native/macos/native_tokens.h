@@ -3,3 +3,4 @@
 struct NativeTokens {std::string storefront,developer,user;};
 bool native_account_tokens(void* library,uintptr_t base,NativeShared context,NativeTokens& result);
 bool save_native_tokens(const char* directory,const NativeTokens& tokens);
+bool save_native_account_name(const std::string& directory, const std::string& username);

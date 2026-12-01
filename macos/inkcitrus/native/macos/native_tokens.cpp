@@ -53,3 +53,7 @@ bool native_account_tokens(void* lib,uintptr_t base,NativeShared context,NativeT
  result.user=field(request(lib,context,"https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/createMusicToken","POST",encoded,false),"music_token");probe("musicToken.field",!result.user.empty(),result.user.size());return !result.user.empty();
 }
 bool save_native_tokens(const char* directory,const NativeTokens& tokens){std::string root=directory;return store(root+"/STOREFRONT_ID",tokens.storefront)&&store(root+"/DEVELOPER_TOKEN",tokens.developer)&&store(root+"/MUSIC_TOKEN",tokens.user);}
+
+bool save_native_account_name(const std::string& directory, const std::string& username) {
+    return store(directory + "/APPLE_ID", username);
+}
