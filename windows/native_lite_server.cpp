@@ -231,7 +231,11 @@ static bool run_guest_bounded(const std::string &operation, int timeout_ms, F fn
         std::optional<T> value;
     };
     auto state = std::make_shared<State>();
-    std::thread([state, fn]() mutable {
+    /* Never detach a completed worker: a detached winpthread thread leaks one
+     * OS handle (and its retained stack) at exit on this toolchain, which is
+     * one handle per served guest call.  The success path joins; only the
+     * dying-process timeout path detaches, and that process is exiting anyway. */
+    std::thread worker([state, fn]() mutable {
         T value = fn();
         {
             std::lock_guard<std::mutex> lock(state->mutex);
@@ -239,15 +243,21 @@ static bool run_guest_bounded(const std::string &operation, int timeout_ms, F fn
             state->done = true;
         }
         state->cv.notify_one();
-    }).detach();
+    });
 
-    std::unique_lock<std::mutex> lock(state->mutex);
-    if (state->cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                           [&] { return state->done; })) {
+    bool finished;
+    {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        finished = state->cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                                      [&] { return state->done; });
+    }
+    if (finished) {
+        worker.join();
         if (out) *out = std::move(*state->value);
         return true;
     }
     fprintf(stderr, "[ERROR] guest call timed out: %s (%d ms)\n", operation.c_str(), timeout_ms);
+    worker.detach();
     schedule_process_recycle(operation);
     return false;
 }

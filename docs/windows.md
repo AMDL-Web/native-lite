@@ -752,6 +752,117 @@ Interpretation:
 Both numbers are per unit of *guest* work, not per unit of time, and neither is
 released when the process goes idle.
 
+### 7a. Root cause and fix (2026-12-01): joinable-thread zombies in winpthread
+
+The leak is fully explained by the guest pthread lifecycle emulation, not by
+networking.  mingw-w64 winpthreads creates every thread joinable by default,
+and a joinable thread that exits without ever being consumed by
+`pthread_join`/`pthread_detach` keeps its `HANDLE` **and its `_pthread_v`
+struct** allocated forever (`thread.c`: the detached-at-create path calls
+`CloseHandle(t->h)` itself; the joinable path only releases the handle inside
+`pthread_join`/`pthread_detach`).  The handle keeps the kernel thread object
+alive, and the thread's user-mode stack memory is owned by that object — which
+is why a single unreaped thread costs roughly one OS handle *and* tens of KB
+of RSS here, matching the measured 7-8 handles and ~100 KB per guest network
+request (~27 threads per soak round).  On Linux/glibc a POSIX zombie only
+pins memory, so the same guest behaviour is harmless there and the bug was
+Windows-specific.
+
+The shim had two cooperating defects:
+
+1. `_bionic_pthread_create` dropped the guest `pthread_attr_t` entirely, so
+   even a correctly detached-in-guest thread became host-joinable.
+2. `_bionic_attr_setdetachstate` passed the *bionic* constant `1`
+   (`PTHREAD_CREATE_DETACHED`) into the winpthread setter, which uses `0x04`;
+   the setter failed validation and silently kept the attr joinable.
+
+Fix, all in `hybris/common/windows_hook_table.c`:
+
+- The detachstate constants are translated in both directions
+  (bionic JOINABLE=0/DETACHED=1 <-> winpthread 0/0x04).
+- Join/detach/zombie semantics no longer rely on winpthread at all.  Every
+  host thread is created **detached** (winpthread then reliably closes its own
+  handle and event at exit), and the shim keeps a small registry implementing
+  POSIX rules: `pthread_join` waits on a condition variable and reaps the
+  zombie, `pthread_detach` frees an already-exited zombie at once, and a
+  detached-at-create thread frees its record as it exits.  An unreaped
+  joinable thread now costs only the malloc'd registry record — the POSIX
+  zombie — and no OS handle, no stack, no winpthread struct.
+- `pthread_key_create` historically dropped the guest's TLS destructor because
+  winpthread would have invoked it with the wrong (Windows) ABI.  The shim now
+  keeps a key table and runs SysV destructors at thread exit (up to bionic's
+  4 iteration passes), closing the per-thread heap leak that was the other
+  half of the RSS creep.
+
+Regression test: `recovery/tests/thread_lifecycle_smoke.c` (built as
+`thread-lifecycle-smoke.exe` by `scripts/build-windows-amd64.sh`) drives 400
+detached/joined churn threads plus 64 deliberately unreaped joinable threads
+through the hook table and asserts `GetProcessHandleCount` does not grow; it
+also checks the attr round-trip, join return values, join-of-detached EINVAL
+and the TLS destructor firing once.
+
+### 7b. The second half: winpthread's detached path leaks one handle per thread (2026-12-01)
+
+Real-Windows verification of the first fix showed the handle leak persisted
+1:1 per thread — but *so did a bare winpthread control experiment*, no shim
+involved.  On MSYS2 UCRT64 (winpthreads 14, gcc 16.2), 100 detached
+`pthread_create`+exit cycles raise `GetProcessHandleCount` by exactly 100
+while the thread count returns to baseline; the same test with raw
+`_beginthreadex` whose handle is closed at creation is flat (68 → 68), as is
+the joinable+join path.  Since the guest's short-lived threads are
+overwhelmingly detached-in-intent, winpthread's detached path alone is enough
+to explain the per-request cost even with perfect shim attr translation.
+
+The shim therefore owns the whole pthread backend now:
+
+- guest threads are raw `_beginthreadex` threads whose HANDLE is closed the
+  moment creation succeeds (the measured handle-clean pattern);
+- join/detach/zombie POSIX semantics stay in the shim registry (a zombie is
+  only a malloc'd record, as on Linux);
+- pthread keys are shim-owned slots — a global key table plus a per-thread
+  TLS value array — so `getspecific`/`setspecific` and the SysV destructor
+  sweep no longer touch winpthread internals at all;
+- `pthread_attr` hooks implement a shim mini-layout (detachstate + stacksize)
+  instead of writing winpthread fields into the guest's 56-byte bionic blob.
+
+The host side had the same shape of bug: `run_guest_bounded` detached one
+`std::thread` per *served guest call* even on success — one handle per
+request by itself.  It now joins the finished worker; only the dying-process
+timeout path still detaches, and that process is exiting anyway.
+
+### 7c. Real-Windows verification (2026-12-01, z16 / Windows 11 26200)
+
+`thread-lifecycle-smoke.exe` on the rebuilt runtime:
+
+```text
+info  churn handles 92 -> 92        (was 92 -> 492 before the fix)
+info  zombie handles 92 -> 92       (was 492 -> 556)
+PASS (0 failures in 214 checks)
+```
+
+`auth-fake-sdk-tests.exe`: all 6 login/2FA scenarios pass unchanged — the new
+pthread backend does not perturb the Apple guest runtime.
+
+`handle-budget.ps1` against a live session, before → after:
+
+| phase | before (§7) | after this fix |
+| --- | --- | --- |
+| idle 90 s | +0 handles | +0 handles |
+| `/status` × 200 | +3 (0.015/req) | +3 (0.015/req) |
+| `/key` × 30 | **+222 (7.4/req)**, RSS never settles | **+17 (0.57/req, and ~14 of them are the one-time first-call FairPlay context)**, RSS 236 → 254 → **238 (settles)** |
+| `/m3u8` × 60 | **+481 (8.0/req)**, RSS +120 KB/req | **+0 (0.00/req)**, 60/60 success, settle flat |
+
+Per-request handle growth is gone (≤0.1/req amortized vs 7.4–8.0 before),
+and RSS now falls back when the process goes idle instead of ratcheting.
+The residual one-time first-`/key` cost (~14 handles) is the FairPlay licence
+setup, not per-request churn; whether it can be released with the key context
+is a separate question.
+
+What is deliberately **not** changed: CRT fd/pipe bookkeeping (already closed
+through `_sysv_close`), the synthetic socket table (already `closesocket`ed in
+`_net_close`).  The supervisor restart contract remains the correct answer
+for a wedged guest, independent of this fix.
+
 ### 8. Status after this phase
 
 | capability | state | evidence |

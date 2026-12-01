@@ -162,6 +162,12 @@ g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" -I"$SRC_ROOT/native/x64" \
   "$SRC_ROOT/native/x64/abort_recovery_tests.cpp" \
   -lwinpthread \
   -o "$RUNTIME_ROOT/abort-recovery-tests.exe"
+# Guest pthread lifecycle regression test: resolves the shim hooks from
+# libhybris-core.dll and asserts detached/joined/unreaped-thread churn does
+# not grow the process handle count (docs/windows.md section 7 leak).
+gcc -O1 -static \
+  "$SRC_ROOT/third_party/libhybris-win/recovery/tests/thread_lifecycle_smoke.c" \
+  -o "$RUNTIME_ROOT/thread-lifecycle-smoke.exe"
 g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" \
   "$SRC_ROOT/decrypt_sample_harness.cpp" \
   -lws2_32 -lwinpthread "${STACK_FLAGS[@]}" \
