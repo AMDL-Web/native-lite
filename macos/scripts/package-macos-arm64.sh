@@ -164,21 +164,24 @@ One process per signed-in Apple Music account. It loads Apple's Android arm64
 libraries into this host process (no VM, chroot or QEMU), resumes a copied
 session directory, and serves wrapper-lite's HTTP API on loopback.
 
-## Supervisor contract
+## Supervisor contract (CLI protocol v2)
 
 ```
-native-lite-server --serve <account-session-dir> <loopback-port>
+native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] [--host 127.0.0.1] [--port 12340]
+native-lite-server [--runtime-dir ROOT] --base-dir SESSION --authenticate
 ```
 
-- The runtime directory is `<executable dir>/runtime`, so the package can be
-  copied anywhere (including paths with spaces) and started with no extra
-  flags. `NATIVE_LITE_RUNTIME_DIR` overrides it.
+- `--runtime-dir` defaults to the directory containing `native-lite-server`.
+  macOS automatically loads the pinned Android arm64 libraries from `<runtime-dir>/runtime`.
+- `--base-dir` defaults to `data` and must be writable.
 - **Readiness is `GET /status` on the port returning `{"code":0}`, not process
   start.** Startup loads ~22 guest images and resumes the session.
-- **Exit code 124 means "restart the account process".** It is returned when a
-  guest call misses its deadline or startup misses its deadline: Apple's
-  runtime has no safe cancellation, so the process recycles itself instead of
-  serving from a wedged runtime. Do not treat 124 as a crash to page on.
+- **Sign-in (`--authenticate`)** reads one JSON line `{"username":"...","password":"..."}`
+  from stdin, emits single-line JSON events (`twoFactorRequired`, `authResult`) on stdout,
+  and reads any 6-digit 2FA code from `<base-dir>/2fa.txt` (deleting it immediately after read).
+- **Exit codes**: `0` success, `1` auth/runtime failure, `2` invalid CLI args or stdin JSON,
+  `124` auth/2FA (180s) or startup/guest watchdog timeout. In service mode, treat `124` as
+  "restart the account process", not a crash to page on.
 - Only one live process per account. A second process on the same session makes
   Apple answer with a credential re-prompt (seen as `/m3u8` 404s).
 - Bind is loopback-only; wrapper-manager stays responsible for any externally
@@ -198,8 +201,8 @@ native-lite-server --serve <account-session-dir> <loopback-port>
 
 | variable | default | meaning |
 | --- | --- | --- |
-| `NATIVE_LITE_RUNTIME_DIR` | `<exe dir>/runtime` | Android library directory |
 | `NATIVE_STARTUP_TIMEOUT_MS` | 120000 | startup deadline before exit 124 |
+| `NATIVE_AUTH_TIMEOUT_MS` | 240000 | overall `--authenticate` deadline before exit 124 |
 | `NATIVE_GUEST_M3U8_TIMEOUT_MS` | 30000 | playlist guest-call deadline |
 | `NATIVE_GUEST_KEY_TIMEOUT_MS` | 30000 | `/key` guest-call deadline |
 | `NATIVE_GUEST_MAX_THREADS` | 256 | live guest thread cap (EAGAIN above) |

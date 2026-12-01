@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,7 +22,7 @@ import (
 	"time"
 )
 
-const pw = "s3cret-Passw0rd"
+const pw = "s3cret:Passw0rd"
 
 func (h *harness) login(user string, code ...string) map[string]any {
 	h.t.Helper()
@@ -442,4 +445,79 @@ func TestConcurrentLoginsOfDifferentAccounts(t *testing.T) {
 	if n := len(h.registryIDs()); n != 4 {
 		t.Fatalf("%d registered", n)
 	}
+}
+
+func TestNativeLauncherCLIv2(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("needs sh")
+	}
+	root := t.TempDir()
+	data := filepath.Join(root, "data")
+	runtimeDir := filepath.Join(root, "native-runtime")
+	if err := os.MkdirAll(runtimeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf("#!/bin/sh\nexport FAKE_NATIVE=1\nexec '%s' \"$@\"\n", exe)
+	if err := os.WriteFile(filepath.Join(runtimeDir, "native-lite-server"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logs := &syncBuffer{}
+	m := newManager(config{
+		host:          "127.0.0.1",
+		launcher:      "native",
+		nativeRuntime: runtimeDir,
+		proxy:         "http://proxy.invalid:3128",
+		dataDir:       data,
+		guest:         true,
+	}, log.New(logs, "", 0))
+	m.readyTimeout, m.pollEvery = 10*time.Second, 50*time.Millisecond
+	m.restartMin, m.restartMax = 100*time.Millisecond, 500*time.Millisecond
+	apple := noApple(t)
+	m.catalog.webURL, m.catalog.apiURL = apple.URL, apple.URL
+	m.boot()
+	srv := httptest.NewServer(m.mainServer().Handler)
+	h := &harness{t: t, m: m, data: data, srv: srv, logs: logs}
+	t.Cleanup(func() {
+		m.stopAll(time.Second)
+		srv.Close()
+		if t.Failed() {
+			t.Logf("manager log:\n%s", logs.String())
+		}
+	})
+
+	// 1. Direct login without 2FA using a password containing a colon.
+	user := "native-region-jp@example.com"
+	id := instanceID(user)
+	if env := h.login(user); env["code"] != float64(0) {
+		t.Fatalf("native login: %v", env)
+	}
+	acctDir := m.accountDir(id)
+	args, err := os.ReadFile(filepath.Join(acctDir, "service-args"))
+	if err != nil {
+		t.Fatalf("read service-args: %v", err)
+	}
+	argStr := string(args)
+	if !strings.Contains(argStr, "--runtime-dir "+runtimeDir+" --base-dir "+acctDir+" --host 127.0.0.1 --port ") ||
+		strings.Contains(argStr, "--log-level") ||
+		!strings.HasSuffix(argStr, " --proxy http://proxy.invalid:3128") {
+		t.Fatalf("unexpected native service args: %q", argStr)
+	}
+
+	// 2. 2FA login via --authenticate + stdout twoFactorRequired + 2fa.txt.
+	user2fa := "native-2fa@example.com"
+	id2fa := instanceID(user2fa)
+	if env := h.login(user2fa); env["code"] != float64(2) {
+		t.Fatalf("native 2fa prompt: %v", env)
+	}
+	if env := h.login(user2fa, "123456"); env["code"] != float64(0) {
+		t.Fatalf("native 2fa submit: %v", env)
+	}
+	if _, err := os.Stat(filepath.Join(m.accountDir(id2fa), "2fa.txt")); err == nil {
+		t.Fatal("2fa.txt was not deleted")
+	}
+	assertNoPassword(t, h)
 }

@@ -114,9 +114,9 @@ wrapper-manager currently knows how to supervise wrapper-lite inside the
 Android rootfs/chroot payload. It needs a new native launcher backend with the
 same account-process abstraction:
 
-1. Process start command becomes approximately:
-   `core-loader <android-lib-dir> wrapper-main --serve <account-session-dir> <loopback-port>`
-   (platform-specific executable/path names may differ).
+1. Process start command uses CLI protocol v2 uniformly across Linux, Windows, and macOS:
+   `native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] [--host 127.0.0.1] [--port PORT]`
+   (or `native-lite-server.exe` on Windows).
 2. The manager keeps its existing HTTP proxy/resource logic unchanged because
    the native process exposes wrapper-lite's per-account routes.
 3. Readiness is the backend's loopback server plus a successful `/status`, not
@@ -197,17 +197,44 @@ of random bytes (a zero or single-block sample takes a different runtime path), 
 `NATIVE_KEY_VERIFY=1` makes the response carry that sample and the plaintext the same
 context produced, so a client can check a served template end to end.
 
-## Command line
+## Command line (CLI protocol v2)
 
-The macOS runtime takes the shared spelling, and still accepts the older positional
-form it was developed with:
+All three platforms (Linux x86_64, Windows x86_64, macOS arm64) share the exact same CLI contract (implemented in `common/cli_v2.hpp` and tagged `"protocol_version": 2` in release `manifest.json`):
+
+### Server mode (default)
 
 ```sh
-core-loader --runtime-dir DIR --base-dir DIR --serve [--host H] [--port P]
-core-loader --runtime-dir DIR --base-dir DIR --authenticate [--login user:pass] [--code-from-file FILE]
+native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] [--host HOST] [--port PORT] [--proxy URL]
 ```
 
-`--proxy` is accepted and reported as unimplemented. `--base-dir` may hold a
-wrapper-lite layout: `mpl_db/*.sqlitedb` is flattened into the directory and
-`ANDROID_ID` is copied to `device-id` on startup, so a session can be pointed at the
-runtime without a conversion step.
+- Starts the loopback HTTP service directly with no mode flag required.
+- `--runtime-dir ROOT` points to the unpacked runtime root containing `native-lite-server` (or `.exe`). When omitted, all three platforms default to the executable's own directory. macOS automatically resolves `<ROOT>/runtime` for its Android libraries.
+- Defaults: `--host 127.0.0.1`, `--port 12340`, `--base-dir data`.
+- `-h` / `--help` prints concise usage to `stdout` and exits `0`. Unknown flags, missing values, or invalid ports print an error to `stderr` and exit `2`.
+- Readiness is determined by `GET /status` returning `{"code":0,...}`. Diagnostic logs go strictly to `stderr` with secrets redacted.
+
+### Authentication + 2FA mode (`--authenticate`)
+
+```sh
+native-lite-server [--runtime-dir ROOT] --base-dir SESSION --authenticate [--proxy URL]
+```
+
+- **Credentials input**: reads a single JSON line from `stdin`: `{"username":"...","password":"..."}` (trailing `\r`/`\n` trimmed; passwords are never passed via `argv`). Invalid JSON or missing/empty fields emit one failure `authResult` event on `stdout` and exit `2`.
+- **Fixed 2FA file (`SESSION/2fa.txt`)**: before waiting for a 2FA code, the process removes any stale `SESSION/2fa.txt`, emits one compact JSON line on `stdout` and flushes immediately:
+  ```json
+  {"event":"twoFactorRequired","challenge":"1","timeoutSeconds":180}
+  ```
+  It then polls `SESSION/2fa.txt` (host atomically writes the 6-digit code), deletes `SESSION/2fa.txt` immediately upon reading a non-empty code, and submits it. Waiting more than 180 seconds emits a failure `authResult` and exits `124`.
+- **`stdout` / `stderr` separation**: `stdout` emits only compact single-line JSON events (each terminated by `\n` and flushed):
+  - `{"event":"twoFactorRequired","challenge":"<string>","timeoutSeconds":180}`
+  - Terminal event (emitted exactly once before exit):
+    - Success: `{"event":"authResult","ok":true,"account":"<apple_id>","region":"<2-letter-storefront>"}`
+    - Failure: `{"event":"authResult","ok":false,"reason":"<safe_error_message>"}`
+  All diagnostics go to `stderr` with credentials, tokens, cookies, key templates, and signed URLs redacted.
+- **Exit codes**:
+  - `0`: authenticated and persisted session files, `APPLE_ID`, `STOREFRONT_ID`, `MUSIC_TOKEN`, and `token_cache.json` for restart recovery.
+  - `1`: authentication failure or runtime error.
+  - `2`: CLI argument error or invalid `stdin` JSON input.
+  - `124`: authentication or 2FA wait timeout (180s), or guest watchdog timeout in server mode.
+
+`--proxy` is forwarded as `all_proxy` on Linux/Windows and logged as unimplemented on macOS. On macOS, `--base-dir` automatically flattens `mpl_db/*.sqlitedb` and syncs `ANDROID_ID` ↔ `device-id` on startup so wrapper-lite sessions work without manual conversion.

@@ -31,6 +31,7 @@
 #include "third_party/cJSON.h"
 #include "third_party/adam-drm/native/drm_lib.h"
 #include "native_apple_api.h"
+#include "../common/cli_v2.hpp"
 #include "../common/logger.h"
 #include "../common/token_refresh_scheduler.hpp"
 #include "absolute_path.h"
@@ -450,11 +451,14 @@ static native_lite::TokenRefreshResult refresh_account_tokens_live() {
     return native_lite::TokenRefreshResult{true, refreshed_at};
 }
 
-static void *must_sym(void *lib, const char *name) {
+static void *must_sym(void *lib, const char *name, bool auth_mode = false) {
     void *p = dlsym(lib, name);
     if (!p) {
         fprintf(stderr, "missing symbol %s\n", name);
-        exit(1);
+        if (auth_mode) {
+            native_lite::cli_v2::emit_auth_result_error("runtime symbol unavailable");
+        }
+        exit(native_lite::cli_v2::kExitRuntimeError);
     }
     return p;
 }
@@ -638,7 +642,7 @@ static void handle_lyrics(const httplib::Request &req, httplib::Response &res) {
         if (s == "0" || s == "false" || s == "no" || s == "off") use_syllable = false;
     }
     WebTokens tokens = get_web_tokens();
-    if (!tokens.valid()) { res.set_content(json_error(500, "missing music/dev token, run --login first"), "application/json"); return; }
+    if (!tokens.valid()) { res.set_content(json_error(500, "missing music/dev token, run --authenticate first"), "application/json"); return; }
     std::string lyrics = AppleApi::getLyrics(adamId, tokens.storefront_id, language, use_syllable, script,
                                              tokens.dev_token, tokens.music_token);
     if (lyrics.empty()) { res.set_content(json_error(404, "lyrics not found"), "application/json"); return; }
@@ -653,7 +657,7 @@ static void handle_webplayback(const httplib::Request &req, httplib::Response &r
     std::string adamId = req.get_param_value("adamId");
     if (adamId.empty()) { res.set_content(json_error(400, "missing adamId"), "application/json"); return; }
     WebTokens tokens = get_web_tokens();
-    if (!tokens.valid()) { res.set_content(json_error(500, "missing music/dev token, run --login first"), "application/json"); return; }
+    if (!tokens.valid()) { res.set_content(json_error(500, "missing music/dev token, run --authenticate first"), "application/json"); return; }
     std::string m3u8 = AppleApi::getWebPlayback(adamId, tokens.dev_token, tokens.music_token);
     if (m3u8.empty()) { res.set_content(json_error(404, "webplayback not available"), "application/json"); return; }
     cJSON *data = cJSON_CreateObject();
@@ -680,7 +684,7 @@ static void handle_license(const httplib::Request &req, httplib::Response &res) 
         res.set_content(json_error(400, "drm-type must be wv or pr"), "application/json"); return;
     }
     WebTokens tokens = get_web_tokens();
-    if (!tokens.valid()) { res.set_content(json_error(500, "missing music/dev token, run --login first"), "application/json"); return; }
+    if (!tokens.valid()) { res.set_content(json_error(500, "missing music/dev token, run --authenticate first"), "application/json"); return; }
     std::string license;
     int renew = 0;
     if (!AppleApi::getLicense(adamId, challenge, uri, tokens.dev_token, tokens.music_token, drmType, license, renew)) {
@@ -718,11 +722,13 @@ static void handle_token(const httplib::Request &, httplib::Response &res) {
 
 struct LoginState {
     std::string base_dir;
-    bool code_from_file = false;
+    std::atomic<int> challenge_seq{0};
+    std::atomic<bool> timed_out{false};
 };
 
 static void native_state_cb(const char *state, void *) {
     fprintf(stderr, "[INFO] wrapper state: %s\n", state ? state : "");
+    fflush(stderr);
 }
 
 static void native_auth_cb(const char *type, char *out_buf, int out_size, void *userdata) {
@@ -730,149 +736,179 @@ static void native_auth_cb(const char *type, char *out_buf, int out_size, void *
     if (!type || !out_buf || out_size <= 0 || !login) return;
     if (strcmp(type, "2fa") != 0) return;
 
-    std::string path = login->base_dir + "/2fa.txt";
-    if (login->code_from_file) {
-        /* wrapper-manager detects this exact phrase and then writes 2fa.txt. */
-        fprintf(stderr, "[!] Enter your 2FA code into %s\n", path.c_str());
-        fprintf(stderr, "[!] Waiting for input...\n");
-        for (int i = 0; i < 90; i++) {
-            std::ifstream f(path);
-            if (f) {
-                std::string code;
-                f >> code;
-                if (!code.empty()) {
-                    unlink(path.c_str());
-                    fprintf(stderr, "[!] Code file detected! Logging in...\n");
-                    snprintf(out_buf, (size_t)out_size, "%s", code.c_str());
-                    return;
-                }
-            }
-            sleep(1);
-        }
-        fprintf(stderr, "[!] Failed to get 2FA Code in 90s. Cancelling sign-in...\n");
+    const int seq = ++login->challenge_seq;
+    fprintf(stderr, "[INFO] 2FA required (challenge=%d), waiting for %s/2fa.txt (timeout=%ds)\n",
+            seq, login->base_dir.c_str(), native_lite::cli_v2::kTwoFactorTimeoutSeconds);
+    fflush(stderr);
+
+    std::string code;
+    if (native_lite::cli_v2::wait_for_two_factor_code_file(
+            login->base_dir, std::to_string(seq), code,
+            native_lite::cli_v2::kTwoFactorTimeoutSeconds,
+            native_lite::cli_v2::kTwoFactorPollIntervalMs, stdout)) {
+        snprintf(out_buf, (size_t)out_size, "%s", code.c_str());
+        native_lite::cli_v2::wipe_string(code);
+        fprintf(stderr, "[INFO] 2FA code received from file; submitting\n");
+        fflush(stderr);
         return;
     }
 
-    /* Non-interactive native service mode never prompts on stdin.  Leaving the
-     * answer empty makes the DRM layer cancel rather than submit a bad password. */
-    fprintf(stderr, "[!] 2FA code required but no code source is configured\n");
+    login->timed_out.store(true, std::memory_order_release);
+    fprintf(stderr, "[WARN] 2FA code timed out after %ds; cancelling sign-in\n",
+            native_lite::cli_v2::kTwoFactorTimeoutSeconds);
+    fflush(stderr);
 }
 
-static void usage(const char *argv0) {
-    fprintf(stderr,
-            "usage: %s RUNTIME_DIR SESSION_DIR [--host HOST] [--port PORT]\n"
-            "   or: %s --runtime-dir RUNTIME_DIR --base-dir SESSION_DIR [--host HOST] [--port PORT]\n"
-            "       [--login user:pass] [--code-from-file] [--proxy URL]\n",
-            argv0, argv0);
+static std::string sanitize_error_reason(const char *raw, const std::string &secret_password) {
+    std::string msg = (raw && *raw) ? raw : "authentication failed";
+    for (char &c : msg) {
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+    }
+    if (!secret_password.empty() && msg.find(secret_password) != std::string::npos) {
+        return "authentication failed";
+    }
+    if (msg.size() > 240) msg.resize(240);
+    return msg;
 }
 
-static std::string exe_dir() {
-    char buf[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (n <= 0) return "";
-    buf[n] = '\0';
-    std::string s(buf);
-    size_t slash = s.find_last_of('/');
-    return slash == std::string::npos ? "." : s.substr(0, slash);
+static bool write_text_file_atomic(const std::string &path, const std::string &content) {
+    std::string tmp = path + ".tmp";
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    size_t written = 0;
+    while (written < content.size()) {
+        ssize_t n = write(fd, content.data() + written, content.size() - written);
+        if (n <= 0) {
+            close(fd);
+            unlink(tmp.c_str());
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+    bool ok = (fsync(fd) == 0);
+    close(fd);
+    if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+        return false;
+    }
+    chmod(path.c_str(), 0600);
+    return true;
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3) { usage(argv[0]); return 2; }
-    std::string host = "127.0.0.1";
-    int port = 12340;
-    std::string login_credentials;
-    std::string proxy;
-    bool code_from_file = false;
-    if (argv[1][0] != '-') {
-        g_runtime_dir = argv[1];
-        g_session_dir = argv[2];
+    namespace cli_v2 = native_lite::cli_v2;
+
+    cli_v2::CliConfig cli;
+    std::string parse_err;
+    if (!cli_v2::parse_cli_args(argc, argv, cli, parse_err)) {
+        fprintf(stderr, "[ERROR] %s\n%s", parse_err.c_str(), cli_v2::format_usage(argv[0]).c_str());
+        return cli_v2::kExitUsageError;
     }
-    for (int i = (argv[1][0] != '-' ? 3 : 1); i < argc; i++) {
-        std::string a = argv[i];
-        auto need_value = [&](const char *name) -> const char * {
-            if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", name); exit(2); }
-            return argv[++i];
-        };
-        if (a == "--host") host = need_value("--host");
-        else if (a == "--port") port = atoi(need_value("--port"));
-        else if (a == "--runtime-dir") g_runtime_dir = need_value("--runtime-dir");
-        else if (a == "--base-dir") g_session_dir = need_value("--base-dir");
-        else if (a == "--serve") {
-            g_session_dir = need_value("--serve <session-dir>");
-            port = atoi(need_value("--serve <port>"));
+    if (cli.help) {
+        std::string usage_text = cli_v2::format_usage(argv[0]);
+        fwrite(usage_text.data(), 1, usage_text.size(), stdout);
+        fflush(stdout);
+        return cli_v2::kExitOk;
+    }
+
+    const bool login_mode = cli.authenticate;
+    cli_v2::AuthCredentials creds;
+    if (login_mode) {
+        std::string cred_err;
+        if (!cli_v2::read_auth_credentials_from_stream(stdin, creds, cred_err)) {
+            cli_v2::emit_auth_result_error(cred_err);
+            return cli_v2::kExitUsageError;
         }
-        else if (a == "--login") login_credentials = need_value("--login");
-        else if (a == "--code-from-file") code_from_file = true;
-        else if (a == "--proxy") proxy = need_value("--proxy");
-        else if (a == "--log-level") (void)need_value("--log-level"); /* accepted for wrapper-manager compatibility */
-        else { usage(argv[0]); return 2; }
     }
-    if (g_runtime_dir.empty()) {
-        if (const char *env_rt = getenv("NATIVE_LITE_RUNTIME_DIR")) g_runtime_dir = env_rt;
-        else g_runtime_dir = exe_dir();
+
+    auto fail_startup = [&](int code, const std::string &reason) -> int {
+        if (login_mode) {
+            cli_v2::emit_auth_result_error(reason);
+        }
+        return code;
+    };
+
+    const std::string host = cli.host;
+    const int port = cli.port;
+    g_runtime_dir = cli.runtime_dir.empty() ? cli_v2::executable_dir() : cli.runtime_dir;
+    g_session_dir = cli.base_dir;
+    if (g_runtime_dir.empty() || g_session_dir.empty()) {
+        fprintf(stderr, "[ERROR] failed to resolve runtime or session directory\n");
+        return fail_startup(cli_v2::kExitUsageError, "failed to resolve runtime or session directory");
     }
-    if (g_runtime_dir.empty() || g_session_dir.empty()) { usage(argv[0]); return 2; }
     /* Absolute paths only: see absolute_dir(). */
     g_runtime_dir = absolute_dir(g_runtime_dir);
     g_session_dir = absolute_dir(g_session_dir);
     if (access(g_session_dir.c_str(), W_OK) != 0) {
+        if (login_mode) {
+            (void)mkdir(g_session_dir.c_str(), 0700);
+        }
+    }
+    if (access(g_session_dir.c_str(), W_OK) != 0) {
         fprintf(stderr, "[ERROR] session directory %s is not writable: %s\n",
                 g_session_dir.c_str(), strerror(errno));
-        return 2;
+        return fail_startup(cli_v2::kExitUsageError, "session directory is not writable");
     }
-    if (!proxy.empty()) setenv("all_proxy", proxy.c_str(), 1);
+    if (!cli.proxy.empty()) setenv("all_proxy", cli.proxy.c_str(), 1);
     if (const char *t = getenv("NATIVE_GUEST_TIMEOUT_MS")) g_guest_call_timeout_ms = atoi(t);
-    if (const char *t = getenv("NATIVE_INIT_TIMEOUT_MS")) g_init_timeout_ms = atoi(t);
+    if (const char *t = getenv("NATIVE_INIT_TIMEOUT_MS")) {
+        g_init_timeout_ms = atoi(t);
+    } else if (login_mode) {
+        /* 2FA waiting allows up to 180s; keep the enclosing init deadline above that. */
+        g_init_timeout_ms = (cli_v2::kTwoFactorTimeoutSeconds + 60) * 1000;
+    }
 
     std::string lib64 = g_runtime_dir + "/rootfs/system/lib64";
     std::string linker = g_runtime_dir + "/hybris-linker";
     std::string core = g_runtime_dir + "/libhybris-core.so";
     std::string client = g_runtime_dir + "/libdrm_client.so";
     void *lib = dlopen(client.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!lib) { fprintf(stderr, "dlopen client failed: %s\n", dlerror()); return 1; }
-    p_backend_init = (backend_init_fn)must_sym(lib, "hybris_backend_init");
+    if (!lib) {
+        fprintf(stderr, "[ERROR] dlopen client failed: %s\n", dlerror());
+        return fail_startup(cli_v2::kExitRuntimeError, "failed to load native runtime client");
+    }
+    p_backend_init = (backend_init_fn)must_sym(lib, "hybris_backend_init", login_mode);
     p_drm_init = (drm_init_fn)dlsym(lib, "aml_lib_init_guarded");
-    if (!p_drm_init) p_drm_init = (drm_init_fn)must_sym(lib, "drm_lib_init");
+    if (!p_drm_init) p_drm_init = (drm_init_fn)must_sym(lib, "drm_lib_init", login_mode);
     p_get_m3u8 = (get_m3u8_fn)dlsym(lib, "aml_get_m3u8_guarded");
-    if (!p_get_m3u8) p_get_m3u8 = (get_m3u8_fn)must_sym(lib, "drm_lib_get_m3u8");
-    p_get_account = (get_account_fn)must_sym(lib, "drm_lib_get_account");
+    if (!p_get_m3u8) p_get_m3u8 = (get_m3u8_fn)must_sym(lib, "drm_lib_get_m3u8", login_mode);
+    p_get_account = (get_account_fn)must_sym(lib, "drm_lib_get_account", login_mode);
     p_refresh_account = (refresh_account_fn)dlsym(lib, "aml_refresh_account_guarded");
     if (!p_refresh_account) p_refresh_account = (refresh_account_fn)dlsym(lib, "drm_lib_refresh_account");
     /* The guarded wrappers arm a SIGABRT recovery point: Apple throws SVError
      * when a key context is stale, and without one the bionic terminate handler
      * aborts the process. */
     p_key_capture = (key_capture_fn)dlsym(lib, "aml_key_capture_guarded");
-    if (!p_key_capture) p_key_capture = (key_capture_fn)must_sym(lib, "drm_lib_get_key_capture");
-    p_key_capture_free = (key_capture_free_fn)must_sym(lib, "drm_lib_key_capture_free");
+    if (!p_key_capture) p_key_capture = (key_capture_fn)must_sym(lib, "drm_lib_get_key_capture", login_mode);
+    p_key_capture_free = (key_capture_free_fn)must_sym(lib, "drm_lib_key_capture_free", login_mode);
     p_recovery_active = (recovery_active_fn)dlsym(lib, "drm_lib_is_recovery_active");
     p_key_context_epoch = (key_context_epoch_fn)dlsym(lib, "drm_lib_key_context_epoch");
-    p_last_error = (last_error_fn)must_sym(lib, "drm_lib_last_error");
+    p_last_error = (last_error_fn)must_sym(lib, "drm_lib_last_error", login_mode);
 
     if (p_backend_init(linker.c_str(), lib64.c_str(), core.c_str()) != 0) {
-        fprintf(stderr, "backend init failed\n"); return 1;
+        fprintf(stderr, "[ERROR] backend init failed\n");
+        return fail_startup(cli_v2::kExitRuntimeError, "native runtime backend initialization failed");
     }
     std::string android_id = read_trimmed(g_session_dir + "/ANDROID_ID");
-    std::string login_user, login_pass;
-    bool login_mode = !login_credentials.empty();
     if (login_mode) {
-        size_t colon = login_credentials.find(':');
-        if (colon == std::string::npos) { fprintf(stderr, "--login must be user:pass\n"); return 2; }
-        login_user = login_credentials.substr(0, colon);
-        login_pass = login_credentials.substr(colon + 1);
-        /* A fresh login starts from the account directory the caller supplied;
-         * wrapper-manager has already cleared it.  Keep a stable device identity
-         * per account, as wrapper-lite does. */
+        /* A fresh login starts from the account directory the caller supplied.
+         * Keep a stable device identity per account, as wrapper-lite does. */
         if (android_id.empty()) {
             uint64_t h = 1469598103934665603ULL;
-            for (unsigned char c : login_user) { h ^= c; h *= 1099511628211ULL; }
+            for (unsigned char c : creds.username) { h ^= c; h *= 1099511628211ULL; }
             char idbuf[17];
             snprintf(idbuf, sizeof(idbuf), "%016llx", (unsigned long long)h);
             android_id = idbuf;
-            std::ofstream idf(g_session_dir + "/ANDROID_ID");
-            idf << android_id << "\n";
+            if (!write_text_file_atomic(g_session_dir + "/ANDROID_ID", android_id + "\n")) {
+                fprintf(stderr, "[ERROR] failed to persist ANDROID_ID\n");
+                return fail_startup(cli_v2::kExitRuntimeError, "failed to persist device identity");
+            }
         }
     }
-    if (android_id.empty()) { fprintf(stderr, "session has no ANDROID_ID\n"); return 2; }
+    if (android_id.empty()) {
+        fprintf(stderr, "[ERROR] session has no ANDROID_ID\n");
+        return fail_startup(cli_v2::kExitUsageError, "session has no ANDROID_ID");
+    }
     std::string device = "Music/5.0.2/Android/10/Pixel 8/7663314/en-US/en-US/" + android_id;
     /* The init call reads this configuration for as long as it runs, and a
      * timed-out init keeps running, so it is never freed. */
@@ -883,15 +919,14 @@ int main(int argc, char **argv) {
         std::string login_pass;
         LoginState state;
         drm_lib_config_t cfg;
-        InitContext(const std::string &d, const std::string &l, bool code_from_stdin)
+        InitContext(const std::string &d, const std::string &l)
             : device(d), lib64(l) {
             state.base_dir = g_session_dir;
-            state.code_from_file = code_from_stdin;
         }
     };
-    auto *init_ctx = new InitContext(device, lib64, code_from_file);
-    init_ctx->login_user = login_user;
-    init_ctx->login_pass = login_pass;
+    auto *init_ctx = new InitContext(device, lib64);
+    init_ctx->login_user = creds.username;
+    init_ctx->login_pass = creds.password;
     memset(&init_ctx->cfg, 0, sizeof(init_ctx->cfg));
     drm_lib_config_t &cfg = init_ctx->cfg;
     cfg.base_dir = g_session_dir.c_str();
@@ -903,7 +938,7 @@ int main(int argc, char **argv) {
         cfg.password = init_ctx->login_pass.c_str();
         cfg.auth_cb = native_auth_cb;
         cfg.auth_ud = &init_ctx->state;
-        fprintf(stderr, "[INFO] wrapper-lite login mode\n");
+        fprintf(stderr, "[INFO] native-lite authenticate mode\n");
     }
     cfg.state_cb = native_state_cb;
     fprintf(stderr, "[INFO] native-lite initializing FairPlay/session\n");
@@ -911,15 +946,64 @@ int main(int argc, char **argv) {
     drm_lib_config_t *init_cfg = &init_ctx->cfg;
     bool init_finished = guest_call_bounded("init", [init_cfg, init_rc]() { *init_rc = p_drm_init(init_cfg); },
                                             g_init_timeout_ms);
+    if (login_mode) {
+        const std::string account_name = creds.username;
+        const bool two_factor_timed_out = init_ctx->state.timed_out.load(std::memory_order_acquire);
+
+        if (two_factor_timed_out || !init_finished) {
+            /* Do not read p_last_error() or mutate init_ctx while an unfinished
+             * guest worker thread may still be touching them. */
+            cli_v2::wipe_string(creds.password);
+            const char *reason = two_factor_timed_out
+                ? "two-factor authentication timed out"
+                : "authentication timed out";
+            fprintf(stderr, "[ERROR] %s; exiting %d\n", reason, cli_v2::kExitTimeout);
+            fflush(stderr);
+            cli_v2::emit_auth_result_error(reason);
+            _exit(cli_v2::kExitTimeout);
+        }
+
+        const int rc = *init_rc;
+        std::string safe_err;
+        if (rc != 0) {
+            safe_err = sanitize_error_reason(p_last_error(), creds.password);
+        }
+        cli_v2::wipe_string(init_ctx->login_pass);
+        cli_v2::wipe_string(creds.password);
+
+        if (rc != 0) {
+            fprintf(stderr, "[ERROR] native-lite authentication failed: %s\n", safe_err.c_str());
+            fflush(stderr);
+            cli_v2::emit_auth_result_error(safe_err);
+            _exit(cli_v2::kExitRuntimeError);
+        }
+        if (!load_account_tokens()) {
+            fprintf(stderr, "[ERROR] native-lite authentication produced no music token\n");
+            fflush(stderr);
+            cli_v2::emit_auth_result_error("authentication produced no music token");
+            _exit(cli_v2::kExitRuntimeError);
+        }
+        if (!write_text_file_atomic(g_session_dir + "/APPLE_ID", account_name + "\n")) {
+            fprintf(stderr, "[ERROR] failed to persist APPLE_ID\n");
+            fflush(stderr);
+            cli_v2::emit_auth_result_error("failed to persist account metadata");
+            _exit(cli_v2::kExitRuntimeError);
+        }
+        fprintf(stderr, "[INFO] native-lite authentication succeeded region=%s\n", g_region.c_str());
+        fflush(stderr);
+        cli_v2::emit_auth_result_ok(account_name, g_region);
+        _exit(cli_v2::kExitOk);
+    }
+
     bool degraded = !init_finished;
     if (init_finished && *init_rc != 0) {
         fprintf(stderr, "[ERROR] native-lite init failed: %s\n", p_last_error());
-        return 1;
+        return cli_v2::kExitRuntimeError;
     }
     if (degraded) {
-        if (login_mode || !getenv("NATIVE_NO_EXIT_ON_STUCK")) {
+        if (!getenv("NATIVE_NO_EXIT_ON_STUCK")) {
             fprintf(stderr, "[ERROR] native-lite init timed out after %d ms; exiting 124\n", g_init_timeout_ms);
-            _exit(124);
+            _exit(cli_v2::kExitTimeout);
         }
         /* The guest runtime never returned.  Keep the HTTP surface alive so the
          * process stays supervisable: token/status answers come from the token
@@ -932,13 +1016,7 @@ int main(int argc, char **argv) {
         g_music_token_refreshed_at.store(cached_music_token_mtime(), std::memory_order_relaxed);
     } else if (!load_account_tokens()) {
         fprintf(stderr, "[ERROR] native-lite init produced no music token\n");
-        return 1;
-    }
-    if (login_mode) {
-        std::ofstream apple_id_file(g_session_dir + "/APPLE_ID");
-        apple_id_file << login_user << "\n";
-        fprintf(stderr, "[INFO] native-lite login cached tokens\n");
-        _exit(0);
+        return cli_v2::kExitRuntimeError;
     }
     g_apple_id = read_trimmed(g_session_dir + "/APPLE_ID");
     fprintf(stderr, "[INFO] native-lite ready region=%s\n", g_region.c_str());

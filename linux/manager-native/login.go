@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -64,7 +65,7 @@ func (l *login) waitChild(d time.Duration) {
 	}
 }
 
-// checkCredentials refuses what lite cannot take as user:pass on one line.
+// checkCredentials refuses empty credentials, colon in username (legacy payload), or control line breaks/NULs.
 func checkCredentials(username, password string) string {
 	if username == "" || password == "" {
 		return "missing username or password"
@@ -149,18 +150,42 @@ func (m *Manager) beginLogin(l *login, password string) error {
 	if err := os.MkdirAll(l.dir, 0o777); err != nil {
 		return err
 	}
-	args := []string{"--login", l.username + ":" + password, "--code-from-file", "--base-dir", "/data/instances/" + l.id}
+	var p *process
+	var err error
 	if m.cfg.launcher == "native" {
-		args = []string{"--runtime-dir", m.cfg.nativeRuntime, "--login", l.username + ":" + password, "--code-from-file", "--base-dir", l.dir}
-	}
-	if m.cfg.proxy != "" {
-		args = append(args, "--proxy", m.cfg.proxy)
-	}
-	p, err := startProcess(m.launcherPath, m.wrapperDir, args, func(line string) {
-		if strings.Contains(strings.ToLower(line), "enter your 2fa code") {
-			l.promptOnce.Do(func() { close(l.prompted) })
+		// CLI protocol v2 for native-lite-server: --authenticate + stdin JSON + stdout JSON events.
+		args := []string{"--runtime-dir", m.cfg.nativeRuntime, "--base-dir", l.dir, "--authenticate"}
+		if m.cfg.proxy != "" {
+			args = append(args, "--proxy", m.cfg.proxy)
 		}
-	})
+		credLine, marshalErr := json.Marshal(struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}{Username: l.username, Password: password})
+		if marshalErr != nil {
+			return marshalErr
+		}
+		credLine = append(credLine, '\n')
+		p, err = startProcessWithInput(m.launcherPath, m.wrapperDir, args, credLine, func(line string) {
+			var evt struct {
+				Event string `json:"event"`
+			}
+			if json.Unmarshal([]byte(line), &evt) == nil && evt.Event == "twoFactorRequired" {
+				l.promptOnce.Do(func() { close(l.prompted) })
+			}
+		}, nil)
+	} else {
+		// Legacy pinned AMDL-Web/wrapper payload (rootless / root launchers).
+		args := []string{"--login", l.username + ":" + password, "--code-from-file", "--base-dir", "/data/instances/" + l.id}
+		if m.cfg.proxy != "" {
+			args = append(args, "--proxy", m.cfg.proxy)
+		}
+		p, err = startProcess(m.launcherPath, m.wrapperDir, args, func(line string) {
+			if strings.Contains(strings.ToLower(line), "enter your 2fa code") {
+				l.promptOnce.Do(func() { close(l.prompted) })
+			}
+		})
+	}
 	if err != nil {
 		return err
 	}

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -29,6 +30,8 @@ import (
 // with control files in the account directory (service).
 func TestMain(m *testing.M) {
 	switch {
+	case os.Getenv("FAKE_NATIVE") == "1":
+		os.Exit(fakeNative(os.Args[1:]))
 	case os.Getenv("FAKE_LITE") == "1":
 		os.Exit(fakeLite(os.Args[1:]))
 	case os.Getenv("FAKE_SLEEP") == "1":
@@ -36,6 +39,90 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+// fakeNative speaks CLI protocol v2 strictly, rejecting legacy wrapper-lite flags.
+func fakeNative(args []string) int {
+	opts := map[string]string{}
+	authenticate := false
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--authenticate":
+			authenticate = true
+		case "--runtime-dir", "--base-dir", "--host", "--port", "--proxy":
+			if i+1 >= len(args) {
+				fmt.Fprintf(os.Stderr, "missing value for %s\n", args[i])
+				return 2
+			}
+			opts[strings.TrimPrefix(args[i], "--")] = args[i+1]
+			i++
+		default:
+			fmt.Fprintf(os.Stderr, "unknown flag %s\n", args[i])
+			return 2
+		}
+	}
+	dir := opts["base-dir"]
+	if authenticate {
+		return fakeNativeLogin(dir, opts["proxy"])
+	}
+	return fakeService(dir, opts)
+}
+
+func fakeNativeLogin(dir, proxy string) int {
+	sc := bufio.NewScanner(os.Stdin)
+	if !sc.Scan() {
+		fmt.Println(`{"event":"authResult","ok":false,"reason":"missing credentials JSON on stdin"}`)
+		return 2
+	}
+	var creds struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.Unmarshal(sc.Bytes(), &creds); err != nil || creds.Username == "" || creds.Password == "" {
+		fmt.Println(`{"event":"authResult","ok":false,"reason":"invalid credentials JSON"}`)
+		return 2
+	}
+	user := creds.Username
+	fmt.Fprintln(os.Stderr, "[INFO] native-lite authenticate mode")
+	if proxy != "" {
+		_ = os.WriteFile(filepath.Join(dir, "login-proxy"), []byte(proxy), 0o644)
+	}
+	switch {
+	case strings.Contains(user, "fail"):
+		fmt.Fprintln(os.Stderr, "[WARN] auth error: code=-5000, message=bad password")
+		fmt.Println(`{"event":"authResult","ok":false,"reason":"bad password"}`)
+		return 1
+	case strings.Contains(user, "2fa"):
+		_ = os.Remove(filepath.Join(dir, "2fa.txt"))
+		fmt.Println(`{"event":"twoFactorRequired","challenge":"1","timeoutSeconds":180}`)
+		code := ""
+		for range 200 {
+			if raw, err := os.ReadFile(filepath.Join(dir, "2fa.txt")); err == nil {
+				trimmed := strings.TrimSpace(string(raw))
+				if trimmed != "" {
+					code = trimmed
+					_ = os.Remove(filepath.Join(dir, "2fa.txt"))
+					break
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if code != "123456" {
+			fmt.Fprintln(os.Stderr, "[WARN] 2FA code rejected or timed out")
+			fmt.Println(`{"event":"authResult","ok":false,"reason":"verification_rejected"}`)
+			return 1
+		}
+	}
+	region := "us"
+	if i := strings.Index(user, "region-"); i >= 0 {
+		region = user[i+7 : i+9]
+	}
+	_ = os.WriteFile(filepath.Join(dir, "STOREFRONT_ID"), []byte(region), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "MUSIC_TOKEN"), []byte("music-"+user), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "APPLE_ID"), []byte(user+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "token_cache.json"), []byte(`{"storefront_id":"`+region+`","music_token":"music-`+user+`"}`), 0o644)
+	fmt.Printf("{\"event\":\"authResult\",\"ok\":true,\"account\":%q,\"region\":%q}\n", user, region)
+	return 0
 }
 
 func fakeLite(args []string) int {

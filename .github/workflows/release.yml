@@ -101,6 +101,7 @@ jobs:
           mv "$PKG/native-lite-linux-amd64" "$STAGE/native-runtime"
           chmod 755 "$STAGE/native-runtime/native-lite-server"
           (cd "$STAGE/native-runtime" && sha256sum --check SHA256SUMS)
+          python3 common/smoke_cli_v2.py "$STAGE/native-runtime/native-lite-server"
 
           for rel in \
             native-lite-server \
@@ -162,6 +163,7 @@ jobs:
           # writing SHA256SUMS; verify both signature and internal checksums intact.
           codesign --verify --strict "$STAGE/native-runtime/native-lite-server"
           (cd "$STAGE/native-runtime" && shasum -a 256 -c SHA256SUMS)
+          python3 common/smoke_cli_v2.py "$STAGE/native-runtime/native-lite-server"
 
           for rel in \
             native-lite-server \
@@ -232,6 +234,7 @@ jobs:
           "$RT/auth-fake-sdk-tests.exe"
           "$RT/abort-recovery-tests.exe"
           "$RT/token-refresh-scheduler-tests.exe"
+          "$RT/cli-v2-tests.exe"
           # Run the real-Windows guest pthread handle-budget & key-0 isolation smoke test.
           (cd "$RT" && ./thread-lifecycle-smoke.exe)
 
@@ -249,6 +252,7 @@ jobs:
 
           mv "$PKG" "$STAGE/native-runtime"
           (cd "$STAGE/native-runtime" && sha256sum --check SHA256SUMS)
+          python3 common/smoke_cli_v2.py "$STAGE/native-runtime/native-lite-server.exe"
 
           for rel in \
             native-lite-server.exe \
@@ -363,6 +367,7 @@ jobs:
                   "size": size,
               }
           manifest = {
+              "protocol_version": 2,
               "repo": repo,
               "tag": tag,
               "commit": commit,

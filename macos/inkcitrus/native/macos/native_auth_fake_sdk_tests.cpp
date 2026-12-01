@@ -1,9 +1,13 @@
 #include "native_auth.h"
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 /* Fake-SDK test for the in-process login/2FA path.  It implements just the
@@ -159,10 +163,36 @@ int main() {
     shared->control = nullptr;
     uintptr_t fakeBase = reinterpret_cast<uintptr_t>(presentationSlot) - presentationOffset;
 
-    native_auth_setup(nullptr, fakeBase, "fake-user", "fake-password-");
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path sessionDir =
+        std::filesystem::temp_directory_path() / ("native-auth-fake-sdk-" + std::to_string(stamp));
+    std::error_code ec;
+    std::filesystem::create_directories(sessionDir, ec);
+    const std::filesystem::path codePath = sessionDir / "2fa.txt";
+    // Pre-seed a stale file to verify wait_for_two_factor_code_file clears it before waiting.
+    {
+        std::ofstream stale(codePath, std::ios::binary);
+        stale << "999999\n";
+    }
+    std::thread writer([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        const std::filesystem::path tmp = sessionDir / "2fa.txt.tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            out << "001234\n";
+        }
+        std::error_code renEc;
+        std::filesystem::rename(tmp, codePath, renEc);
+    });
+
+    native_auth_setup(nullptr, fakeBase, "fake-user", "fake-password-", sessionDir.c_str());
     NativeShared context{nullptr, nullptr};
     AuthOutcome outcome = native_auth_run(context);
     native_auth_finish();
+    writer.join();
+
+    const bool codeFileDeleted = !std::filesystem::exists(codePath);
+    std::filesystem::remove_all(sessionDir, ec);
 
     bool passwordShape = false;
     bool userShape = false;
@@ -179,15 +209,16 @@ int main() {
     free(presentationSlot);
 
     bool ok = outcome.accepted && outcome.codeRequested && outcome.codeSubmitted &&
-              !outcome.cancelled && outcome.challengeCount == 1 && passwordShape &&
-              userShape && responseType == 2;
-    std::printf("{\"fakeSdkAccepted\":%s,\"twoFactorRequested\":%s,\"twoFactorSubmitted\":%s,\"challengeCount\":%d,\"passwordShape\":%s,\"userNameShape\":%s,\"responseType\":%d}\n",
+              !outcome.cancelled && !outcome.timedOut && outcome.challengeCount == 1 &&
+              passwordShape && userShape && responseType == 2 && codeFileDeleted;
+    std::printf("{\"fakeSdkAccepted\":%s,\"twoFactorRequested\":%s,\"twoFactorSubmitted\":%s,\"challengeCount\":%d,\"passwordShape\":%s,\"userNameShape\":%s,\"responseType\":%d,\"codeFileDeleted\":%s}\n",
                 outcome.accepted ? "true" : "false",
                 outcome.codeRequested ? "true" : "false",
                 outcome.codeSubmitted ? "true" : "false",
                 outcome.challengeCount,
                 passwordShape ? "true" : "false",
                 userShape ? "true" : "false",
-                responseType);
+                responseType,
+                codeFileDeleted ? "true" : "false");
     return ok ? 0 : 1;
 }

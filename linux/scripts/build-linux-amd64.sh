@@ -176,6 +176,11 @@ ${CXX:-c++} -O2 -std=c++17 -Wall -Wextra -Werror \
   -lpthread -o "$WORK_ROOT/token-refresh-scheduler-tests"
 "$WORK_ROOT/token-refresh-scheduler-tests"
 
+${CXX:-c++} -O2 -std=c++17 -Wall -Wextra -Werror \
+  "$SRC_ROOT/../common/cli_v2_tests.cpp" \
+  -lpthread -o "$WORK_ROOT/cli-v2-tests"
+"$WORK_ROOT/cli-v2-tests"
+
 echo "[build] complete"
 ls -l "$RUNTIME_ROOT/libhybris-core.so" \
       "$RUNTIME_ROOT/hybris-linker/q.so" \

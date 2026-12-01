@@ -1,5 +1,7 @@
 #include "native_tokens.h"
 #include "arm-reference/cJSON.h"
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,14 +17,16 @@ extern "C" void native_call_sret1(void*, void*, void*);
 
 namespace {
 
+#include "../../../../common/storefront_ids.inc"
+
 struct String {
     alignas(8) unsigned char bytes[24]{};
 };
 
 void probe(const char* step, bool ok, size_t length = 0) {
-    std::printf("{\"event\":\"tokenProbe\",\"step\":\"%s\",\"ok\":%s,\"length\":%zu}\n",
-                step, ok ? "true" : "false", length);
-    std::fflush(stdout);
+    std::fprintf(stderr, "[INFO] tokenProbe step=%s ok=%s length=%zu\n",
+                 step, ok ? "true" : "false", length);
+    std::fflush(stderr);
 }
 
 void* lookupOptional(void* lib, const char* name) {
@@ -366,11 +370,39 @@ bool native_account_tokens(void* lib,
     return !result.user.empty();
 }
 
+std::string normalize_native_storefront(const std::string& raw) {
+    if (raw.empty()) return "";
+    if (raw.size() == 2 && std::isalpha(static_cast<unsigned char>(raw[0])) &&
+        std::isalpha(static_cast<unsigned char>(raw[1]))) {
+        std::string s = raw;
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    }
+    std::string digits;
+    for (char c : raw) {
+        if (std::isdigit(static_cast<unsigned char>(c))) digits += c;
+        else if (!digits.empty()) break;
+    }
+    return builtin_storefront_region(digits);
+}
+
 bool save_native_tokens(const char* directory, const NativeTokens& tokens) {
     std::string root = directory;
+    std::string normalized = normalize_native_storefront(tokens.storefront);
+    cJSON* cache = cJSON_CreateObject();
+    cJSON_AddStringToObject(cache, "dev_token", tokens.developer.c_str());
+    cJSON_AddStringToObject(cache, "music_token", tokens.user.c_str());
+    cJSON_AddStringToObject(cache, "storefront_id", normalized.c_str());
+    char* printed = cJSON_PrintUnformatted(cache);
+    cJSON_Delete(cache);
+    if (!printed) return false;
+    std::string cacheJson(printed);
+    cJSON_free(printed);
     return store(root + "/STOREFRONT_ID", tokens.storefront) &&
            store(root + "/DEVELOPER_TOKEN", tokens.developer) &&
-           store(root + "/MUSIC_TOKEN", tokens.user);
+           store(root + "/MUSIC_TOKEN", tokens.user) &&
+           store(root + "/token_cache.json", cacheJson);
 }
 
 bool save_native_account_name(const std::string& directory,

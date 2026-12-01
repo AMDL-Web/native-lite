@@ -9,7 +9,7 @@ add_subdirectory(../android-libc-shim libc-shim)
 add_subdirectory(../android-linker android-linker)
 add_executable(core-loader core_loader.cpp native_auth.cpp native_auth.S aapcs_printf.cpp aapcs_printf.S platform_symbols.cpp file_lock_compat.cpp crash_probe.cpp android_syscall_bridge.cpp arm64_capture.cpp native_tokens.cpp native_server.cpp native_apple_api.cpp key_context.cpp guest_threads.cpp arm-reference/cJSON.c template_capture.cpp)
 target_link_libraries(core-loader PRIVATE linker libc-shim)
-add_executable(native-auth-fake-sdk-tests native_auth_fake_sdk_tests.cpp native_auth.cpp native_auth.S arm-reference/cJSON.c template_capture.cpp)
+add_executable(native-auth-fake-sdk-tests native_auth_fake_sdk_tests.cpp native_auth.cpp native_auth.S)
 add_executable(file-lock-tests file_lock_tests.cpp file_lock_compat.cpp)
 target_link_libraries(file-lock-tests PRIVATE libc-shim)
 
@@ -21,6 +21,10 @@ add_executable(key-lane-cache-tests
 # Shared periodic token refresh scheduler unit test (common/token_refresh_scheduler.hpp).
 add_executable(token-refresh-scheduler-tests
   ${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/token_refresh_scheduler_tests.cpp)
+
+# Shared CLI protocol v2 unit test (common/cli_v2.hpp).
+add_executable(cli-v2-tests
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/cli_v2_tests.cpp)
 
 # Deterministic guest thread cap test (refusal path cannot be reached by the
 # light soak workload).

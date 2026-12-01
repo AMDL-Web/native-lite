@@ -4,10 +4,12 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -48,6 +50,63 @@ func startProcess(path, dir string, args []string, onLine func(string)) (*proces
 		for sc.Scan() {
 			onLine(strings.TrimRight(sc.Text(), "\r"))
 		}
+	}()
+	go func() {
+		p.err = cmd.Wait()
+		close(p.done)
+	}()
+	return p, nil
+}
+
+// startProcessWithInput runs path with args in dir, feeding stdinData to its
+// standard input and streaming stdout and stderr lines separately.
+func startProcessWithInput(path, dir string, args []string, stdinData []byte, onStdout, onStderr func(string)) (*process, error) {
+	cmd := exec.Command(path, args...)
+	cmd.Dir = dir
+	if stdinData != nil {
+		cmd.Stdin = bytes.NewReader(stdinData)
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		outR.Close()
+		outW.Close()
+		return nil, err
+	}
+	cmd.Stdout = outW
+	cmd.Stderr = errW
+	ownGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		outR.Close()
+		outW.Close()
+		errR.Close()
+		errW.Close()
+		return nil, err
+	}
+	outW.Close()
+	errW.Close()
+	p := &process{cmd: cmd, done: make(chan struct{}), output: make(chan struct{})}
+	var wg sync.WaitGroup
+	scan := func(r *os.File, cb func(string)) {
+		defer wg.Done()
+		defer r.Close()
+		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 64<<10), 1<<20)
+		for sc.Scan() {
+			if cb != nil {
+				cb(strings.TrimRight(sc.Text(), "\r"))
+			}
+		}
+	}
+	wg.Add(2)
+	go scan(outR, onStdout)
+	go scan(errR, onStderr)
+	go func() {
+		wg.Wait()
+		close(p.output)
 	}()
 	go func() {
 		p.err = cmd.Wait()

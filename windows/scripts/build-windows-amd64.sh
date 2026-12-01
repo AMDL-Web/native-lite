@@ -166,6 +166,10 @@ g++ -O2 -std=c++17 -Wall -Wextra -Werror -static -pthread \
   "$SRC_ROOT/../common/token_refresh_scheduler_tests.cpp" \
   -lwinpthread \
   -o "$RUNTIME_ROOT/token-refresh-scheduler-tests.exe"
+g++ -O2 -std=c++17 -Wall -Wextra -Werror -static -pthread \
+  "$SRC_ROOT/../common/cli_v2_tests.cpp" \
+  -lwinpthread \
+  -o "$RUNTIME_ROOT/cli-v2-tests.exe"
 # Guest pthread lifecycle regression test: resolves the shim hooks from
 # libhybris-core.dll and asserts detached/joined/unreaped-thread churn does
 # not grow the process handle count (docs/windows.md section 7 leak).
