@@ -32,7 +32,8 @@ echo "[build-macos] configuring & building core-loader in $BUILD_DIR..."
 cmake -S "$INKCITRUS/native/macos" -B "$BUILD_DIR" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_OSX_ARCHITECTURES=arm64 \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5
 cmake --build "$BUILD_DIR" --target core-loader -j "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
 if [ ! -x "$BUILD_DIR/core-loader" ]; then
