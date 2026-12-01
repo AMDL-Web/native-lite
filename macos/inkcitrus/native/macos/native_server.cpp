@@ -79,24 +79,6 @@ std::string b64encode(const unsigned char* data, size_t len) {
     }
     return out;
 }
-int b64value(char c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-}
-bool b64decode(const std::string& in, std::vector<unsigned char>& out) {
-    out.clear(); int val = 0, bits = -8;
-    for (char c : in) {
-        if (c == '=' || c == '\n' || c == '\r') continue;
-        int v = b64value(c); if (v < 0) return false;
-        val = (val << 6) | v; bits += 6;
-        if (bits >= 0) { out.push_back((unsigned char)((val >> bits) & 0xff)); bits -= 8; }
-    }
-    return true;
-}
 
 #include "storefront_ids.inc"
 
@@ -218,13 +200,10 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
          * without guessing from the platform.  See docs/native-backend.md. */
         cJSON* capabilities = cJSON_CreateObject();
         /* /key serves an arm64 template that amcore-go decrypts with a lifted
-         * chain, verified byte-exactly against /decrypt-sample on long samples
-         * across licenses. It is on by default; /decrypt-sample stays as the
-         * fallback. MACOS_KEY_ARM64=0 turns /key off for experiments. */
+         * chain. MACOS_KEY_ARM64=0 turns /key off for experiments. */
         const char* keyEnv = std::getenv("MACOS_KEY_ARM64");
         const bool arm64Key = keyEnv == nullptr || std::string(keyEnv) != "0";
         cJSON_AddBoolToObject(capabilities, "key", arm64Key);
-        cJSON_AddBoolToObject(capabilities, "decryptSample", true);
         cJSON_AddItemToObject(data, "capabilities", capabilities);
         /* A lease refresh invalidates every key template, the arm64 ones included:
          * clients cache a template only while this epoch stays the same. */
@@ -394,54 +373,6 @@ int native_server_run(void* library, uintptr_t base, NativeShared, const std::st
             cJSON_AddItemToObject(data, "verify", verify);
         }
         res.set_content(jsonSuccess(data), "application/json");
-    });
-
-    // Explicit native backend endpoint for consumers that cannot use x86 /key
-    // templates. Input and output samples are base64. Decryption follows the
-    // proven cbcs audio shape: the 16-byte-aligned prefix is transformed.
-    server.Post("/decrypt-sample", [](const httplib::Request& req, httplib::Response& res) {
-        cJSON* root = cJSON_ParseWithLength(req.body.data(), req.body.size());
-        if (!root) { res.set_content(jsonError(400, "invalid JSON body"), "application/json"); return; }
-        const char* adam = cstr(root, "adamId");
-        const char* uri = cstr(root, "uri");
-        const char* sample64 = cstr(root, "sample");
-        std::vector<unsigned char> sample;
-        bool valid = adam && uri && sample64 && b64decode(sample64, sample) && !sample.empty();
-        if (!valid) {
-            cJSON_Delete(root);
-            res.set_content(jsonError(400, "missing adamId, uri, or sample"), "application/json");
-            return;
-        }
-        size_t aligned = sample.size() & ~size_t(15);
-        if (!aligned) {
-            cJSON_Delete(root);
-            res.set_content(jsonError(400, "sample too short"), "application/json");
-            return;
-        }
-        std::string adamId(adam), keyUri(uri);
-        const int timeout = native_lite::guest_timeout_ms("NATIVE_GUEST_DECRYPT_TIMEOUT_MS", 30000);
-        int decryptRc = -1;
-        bool finished = native_lite::run_guest_bounded<int>("decrypt-sample", timeout,
-            [&]() { return native_key_context_decrypt(adamId.c_str(), keyUri.c_str(), sample.data(), aligned); },
-            &decryptRc);
-        if (!finished) {
-            cJSON_Delete(root);
-            res.status = 503;
-            res.set_content(jsonError(503, "guest decrypt timed out"), "application/json");
-            return;
-        }
-        if (decryptRc != 0) {
-            cJSON_Delete(root);
-            res.set_content(jsonError(500, "key context creation failed"), "application/json");
-            return;
-        }
-        cJSON* data = cJSON_CreateObject();
-        cJSON_AddStringToObject(data, "adamId", adam);
-        cJSON_AddStringToObject(data, "keyUri", uri);
-        cJSON_AddNumberToObject(data, "decryptedBytes", double(aligned));
-        cJSON_AddStringToObject(data, "sample", b64encode(sample.data(), sample.size()).c_str());
-        res.set_content(jsonSuccess(data), "application/json");
-        cJSON_Delete(root);
     });
 
     server.set_error_handler([](const httplib::Request&, httplib::Response& res) {

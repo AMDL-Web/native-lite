@@ -254,6 +254,7 @@ _ZN21SVFootHillSessionCtrl14decryptContextERKNSt6__ndk112basic_stringIcNS0_11cha
 	struct shared_ptr *ret, void *sessCtrlInstance, union std_string *ckc);
 extern void _ZNSt6__ndk110shared_ptrI18SVFootHillPContextED2Ev(struct shared_ptr *);
 extern void _ZNSt6__ndk119__shared_weak_count16__release_sharedEv(void *);
+extern void _ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev(void *);
 extern void **_ZNK18SVFootHillPContext9kdContextEv(void *);
 extern long NfcRKVnxuKZy04KWbdFu71Ou(void *, uint32_t, void *, void *, size_t);
 

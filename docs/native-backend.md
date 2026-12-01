@@ -63,18 +63,18 @@ existing `regions` and `name` members:
   "data": {
     "regions": ["cn"],
     "name": "",
-    "capabilities": { "key": false, "decryptSample": true }
+    "capabilities": { "key": true },
+    "keyEpoch": 1
   }
 }
 ```
 
-- `key`: the backend can serve `/key` templates in the x86 Temari layout that
-  `amcore-go/fairplay` decrypts byte-exactly. A backend must report `false`
-  here unless that has been verified against real samples for the session it
-  is serving; an unverified capture is not a template.
-- `decryptSample`: the backend serves `POST /decrypt-sample` and the returned
-  plaintext is verified for the codecs it advertises (on macOS: ALAC and
-  AAC-LC, content and prefetch lanes).
+- `key`: the backend serves `/key` templates decrypted byte-exactly by
+  `amcore-go/fairplay` (x86_64 Temari on Linux/Windows; lifted arm64 template on
+  macOS arm64).
+- `POST /decrypt-sample` has been removed across all three platforms now that
+  all platforms serve verified `/key` templates and align directly with
+  `wrapper-lite`'s HTTP contract.
 
 Current values by platform:
 

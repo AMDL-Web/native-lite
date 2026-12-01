@@ -15,6 +15,7 @@
 #include <ctime>
 #include <dlfcn.h>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -41,7 +42,6 @@ typedef char *(*get_m3u8_fn)(unsigned long);
 typedef char *(*get_account_fn)(void);
 typedef int (*key_capture_fn)(const char *, const char *, drm_key_capture_t *);
 typedef void (*key_capture_free_fn)(drm_key_capture_t *);
-typedef int (*decrypt_sample_fn)(const char *, const char *, uint8_t *, uint32_t);
 typedef int (*recovery_active_fn)(void);
 typedef unsigned (*key_context_epoch_fn)(void);
 typedef const char *(*last_error_fn)(void);
@@ -52,7 +52,6 @@ static get_m3u8_fn p_get_m3u8;
 static get_account_fn p_get_account;
 static key_capture_fn p_key_capture;
 static key_capture_free_fn p_key_capture_free;
-static decrypt_sample_fn p_decrypt_sample;
 static recovery_active_fn p_recovery_active;
 static key_context_epoch_fn p_key_context_epoch;
 static last_error_fn p_last_error;
@@ -95,11 +94,57 @@ static void schedule_process_recycle(const char *what)
     }).detach();
 }
 
-struct GuestCallGate {
-    std::mutex mutex;
-    std::condition_variable cv;
+/* Persistent single-thread guest executor.  Guest calls are already serialized
+ * by g_playback_mutex; reusing one worker thread avoids per-request detached
+ * thread churn and the glibc malloc per-thread arena fragmentation it caused
+ * under sustained /m3u8 + /key soak loads.  If a call exceeds its deadline the
+ * caller marks g_guest_stuck and schedules a process recycle (_exit(124)),
+ * preserving the original watchdog semantics. */
+struct GuestExecutor {
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::function<void()> task;
+    bool has_task = false;
     bool done = false;
+    bool started = false;
+
+    void start_locked() {
+        if (started) return;
+        started = true;
+        std::thread([this]() {
+            for (;;) {
+                std::function<void()> job;
+                {
+                    std::unique_lock<std::mutex> lock(mu);
+                    cv_work.wait(lock, [this] { return has_task; });
+                    job = std::move(task);
+                    has_task = false;
+                }
+                job();
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    done = true;
+                }
+                cv_done.notify_all();
+            }
+        }).detach();
+    }
+
+    template <typename Fn>
+    bool run(Fn &&fn, int timeout_ms) {
+        std::unique_lock<std::mutex> lock(mu);
+        start_locked();
+        task = std::forward<Fn>(fn);
+        done = false;
+        has_task = true;
+        cv_work.notify_one();
+        return cv_done.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                                [this] { return done; });
+    }
 };
+
+static GuestExecutor g_guest_executor;
 
 static long long monotonic_ms() {
     return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -128,35 +173,19 @@ static bool guest_call_bounded(const char *what, Fn fn, int timeout_ms = -1)
         g_playback_mutex.unlock();
         return false;
     }
-    /* Research switch (phase 5): run the guest call on the calling thread.
-     * libhybris executes the Android code on whatever thread calls into it, and
-     * a helper thread changes the guest's idea of the main thread.  Only used to
-     * compare run backgrounds; production keeps the watchdog thread. */
+    /* Research switch (phase 5): run the guest call on the calling thread. */
     if (getenv("NATIVE_INLINE_GUEST")) {
         fn();
         g_playback_mutex.unlock();
         return true;
     }
-    auto gate = std::make_shared<GuestCallGate>();
-    std::thread worker([gate, fn]() {
-        fn();
-        {
-            std::lock_guard<std::mutex> lock(gate->mutex);
-            gate->done = true;
-        }
-        gate->cv.notify_all();
-    });
-    worker.detach();
-    std::unique_lock<std::mutex> lock(gate->mutex);
-    if (!gate->cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                           [&] { return gate->done; })) {
+    if (!g_guest_executor.run(std::move(fn), timeout_ms)) {
         g_guest_stuck.store(true);
         fprintf(stderr, "[ERROR] guest call %s exceeded %d ms; marking the guest backend stuck\n",
                 what, timeout_ms);
         schedule_process_recycle(what);
         return false;
     }
-    lock.unlock();
     g_playback_mutex.unlock();
     return true;
 }
@@ -192,33 +221,6 @@ static std::string read_trimmed(const std::string &path) {
     std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
     return s;
-}
-
-/* /decrypt-sample carries ciphertext as base64 in JSON, like wrapper-lite. */
-static int b64_value(char c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+' || c == '-') return 62;
-    if (c == '/' || c == '_') return 63;
-    return -1;
-}
-
-static bool b64_decode(const std::string &in, std::vector<uint8_t> &out) {
-    out.clear();
-    int val = 0, bits = -8;
-    for (char c : in) {
-        if (c == '=' || c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
-        int v = b64_value(c);
-        if (v < 0) return false;
-        val = (val << 6) | v;
-        bits += 6;
-        if (bits >= 0) {
-            out.push_back((uint8_t)((val >> bits) & 0xff));
-            bits -= 8;
-        }
-    }
-    return true;
 }
 
 static std::string json_dump(cJSON *root) {
@@ -547,55 +549,6 @@ static void handle_license(const httplib::Request &req, httplib::Response &res) 
     res.set_content(json_success(data), "application/json");
 }
 
-/* POST /decrypt-sample {"adamId","uri","sample":<base64>} → decrypted sample.
- * Linux has a verified /key, but the portability contract in
- * docs/native-backend.md requires this endpoint on every platform: clients that
- * cannot consume an x86 Temari template decrypt through the guest instead. */
-static void handle_decrypt_sample(const httplib::Request &req, httplib::Response &res) {
-    cJSON *root = cJSON_ParseWithLength(req.body.data(), req.body.size());
-    if (!root) { res.set_content(json_error(400, "invalid JSON body"), "application/json"); return; }
-    const char *adam_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "adamId"));
-    const char *uri_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "uri"));
-    const char *sample_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "sample"));
-    std::string adamId = adam_s ? adam_s : "";
-    std::string uri = uri_s ? uri_s : "";
-    std::vector<uint8_t> sample;
-    bool valid = !adamId.empty() && !uri.empty() && sample_s && b64_decode(sample_s, sample) && !sample.empty();
-    cJSON_Delete(root);
-    if (!valid) {
-        res.set_content(json_error(400, "missing adamId, uri, or sample"), "application/json");
-        return;
-    }
-    /* FairPlay decrypts whole blocks; leave the unaligned tail untouched, which
-     * is what wrapper-lite and the other native backends report. */
-    size_t aligned = sample.size() & ~size_t(15);
-    if (!aligned) {
-        res.set_content(json_error(400, "sample too short"), "application/json");
-        return;
-    }
-    int rc = -1;
-    bool decrypt_ok = guest_call_with_recovery_retry("decrypt-sample", [&]() {
-        rc = p_decrypt_sample(adamId.c_str(), uri.c_str(), sample.data(), (uint32_t)aligned);
-        return rc == 0;
-    });
-    if (!decrypt_ok && g_guest_stuck.load()) {
-        res.status = 503;
-        res.set_content(json_error(503, "guest decrypt timed out"), "application/json");
-        return;
-    }
-    if (rc != 0) {
-        res.set_content(json_error(500, "key context creation failed"), "application/json");
-        return;
-    }
-    cJSON *data = cJSON_CreateObject();
-    cJSON_AddStringToObject(data, "adamId", adamId.c_str());
-    cJSON_AddStringToObject(data, "keyUri", uri.c_str());
-    cJSON_AddNumberToObject(data, "decryptedBytes", (double)aligned);
-    std::string encoded = b64_encode(sample.data(), sample.size());
-    cJSON_AddStringToObject(data, "sample", encoded.c_str());
-    res.set_content(json_success(data), "application/json");
-}
-
 static void handle_token(const httplib::Request &, httplib::Response &res) {
     std::string region, music_token;
     {
@@ -742,8 +695,6 @@ int main(int argc, char **argv) {
     p_key_capture = (key_capture_fn)dlsym(lib, "aml_key_capture_guarded");
     if (!p_key_capture) p_key_capture = (key_capture_fn)must_sym(lib, "drm_lib_get_key_capture");
     p_key_capture_free = (key_capture_free_fn)must_sym(lib, "drm_lib_key_capture_free");
-    p_decrypt_sample = (decrypt_sample_fn)dlsym(lib, "aml_decrypt_sample_guarded");
-    if (!p_decrypt_sample) p_decrypt_sample = (decrypt_sample_fn)must_sym(lib, "drm_lib_decrypt_sample");
     p_recovery_active = (recovery_active_fn)dlsym(lib, "drm_lib_is_recovery_active");
     p_key_context_epoch = (key_context_epoch_fn)dlsym(lib, "drm_lib_key_context_epoch");
     p_last_error = (last_error_fn)must_sym(lib, "drm_lib_last_error");
@@ -855,7 +806,6 @@ int main(int argc, char **argv) {
     svr.Get("/webplayback", handle_webplayback);
     svr.Get("/token", handle_token);
     svr.Post("/license", handle_license);
-    svr.Post("/decrypt-sample", handle_decrypt_sample);
     svr.Get("/status", [](const httplib::Request &, httplib::Response &res) {
         cJSON *data = cJSON_CreateObject();
         cJSON *regions = cJSON_CreateArray();
@@ -869,7 +819,6 @@ int main(int argc, char **argv) {
         cJSON_AddStringToObject(data, "name", g_apple_id.c_str());
         cJSON *capabilities = cJSON_CreateObject();
         cJSON_AddBoolToObject(capabilities, "key", true);
-        cJSON_AddBoolToObject(capabilities, "decryptSample", true);
         cJSON_AddItemToObject(data, "capabilities", capabilities);
         unsigned key_epoch = p_key_context_epoch ? p_key_context_epoch() : 1;
         cJSON_AddNumberToObject(data, "keyEpoch", (double)key_epoch);

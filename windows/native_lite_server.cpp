@@ -47,7 +47,6 @@ typedef char *(*get_account_fn)(void);
 typedef int (*key_capture_fn)(const char *, const char *, drm_key_capture_t *);
 typedef void (*key_capture_free_fn)(drm_key_capture_t *);
 typedef const char *(*last_error_fn)(void);
-typedef int (*decrypt_sample_fn)(const char *, const char *, uint8_t *, uint32_t);
 typedef int (*key_context_count_fn)(void);
 typedef unsigned (*key_context_epoch_fn)(void);
 typedef unsigned (*lease_epoch_fn)(void);
@@ -78,7 +77,6 @@ static get_account_fn p_get_account;
 static key_capture_fn p_key_capture;
 static key_capture_free_fn p_key_capture_free;
 static last_error_fn p_last_error;
-static decrypt_sample_fn p_decrypt_sample;
 static key_context_count_fn p_key_context_count;
 static key_context_epoch_fn p_key_context_epoch;
 static lease_epoch_fn p_lease_epoch;
@@ -173,32 +171,6 @@ static std::string b64_encode(const uint8_t *data, size_t len) {
         out += (i + 2 < len) ? tbl[n & 63] : '=';
     }
     return out;
-}
-
-static int b64_value(char c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-}
-
-static bool b64_decode(const std::string &in, std::vector<uint8_t> &out) {
-    out.clear();
-    int val = 0, bits = -8;
-    for (char c : in) {
-        if (c == '=' || c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
-        int v = b64_value(c);
-        if (v < 0) return false;
-        val = (val << 6) | v;
-        bits += 6;
-        if (bits >= 0) {
-            out.push_back((uint8_t)((val >> bits) & 0xff));
-            bits -= 8;
-        }
-    }
-    return true;
 }
 
 /* Guest calls are synchronous and have no safe cancellation primitive.  Run
@@ -690,57 +662,6 @@ static void handle_license(const httplib::Request &req, httplib::Response &res) 
     res.set_content(json_success(data), "application/json");
 }
 
-static void handle_decrypt_sample(const httplib::Request &req, httplib::Response &res) {
-    cJSON *root = cJSON_ParseWithLength(req.body.data(), req.body.size());
-    if (!root) { res.set_content(json_error(400, "invalid JSON body"), "application/json"); return; }
-    const char *adam_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "adamId"));
-    const char *uri_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "uri"));
-    const char *sample_s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "sample"));
-    std::string adamId = adam_s ? adam_s : "", uri = uri_s ? uri_s : "";
-    auto sample = std::make_shared<std::vector<uint8_t>>();
-    bool valid = !adamId.empty() && !uri.empty() && sample_s && b64_decode(sample_s, *sample) && !sample->empty();
-    if (!valid) {
-        cJSON_Delete(root);
-        res.set_content(json_error(400, "missing adamId, uri, or sample"), "application/json");
-        return;
-    }
-    size_t aligned = sample->size() & ~size_t(15);
-    if (!aligned) {
-        cJSON_Delete(root);
-        res.set_content(json_error(400, "sample too short"), "application/json");
-        return;
-    }
-    struct DecryptCallResult { int rc = -1; } call;
-    int timeout = guest_timeout_ms("NATIVE_GUEST_DECRYPT_TIMEOUT_MS", 45000);
-    std::string adam_copy = adamId, uri_copy = uri;
-    GuestOutcome outcome = run_guest_recovering<DecryptCallResult>("decrypt-sample", timeout, [adam_copy, uri_copy, sample, aligned] {
-            DecryptCallResult r;
-            r.rc = p_decrypt_sample(adam_copy.c_str(), uri_copy.c_str(), sample->data(), (uint32_t)aligned);
-            return r;
-        }, &call);
-    if (outcome != GuestOutcome::Ok) {
-        cJSON_Delete(root);
-        res.status = 503;
-        res.set_content(json_error(503, outcome == GuestOutcome::Busy
-                                            ? "lease recovery in progress"
-                                            : "guest decrypt timed out"), "application/json");
-        return;
-    }
-    if (call.rc != 0) {
-        cJSON_Delete(root);
-        res.set_content(json_error(500, "key context creation failed"), "application/json");
-        return;
-    }
-    std::string encoded = b64_encode(sample->data(), sample->size());
-    cJSON *data = cJSON_CreateObject();
-    cJSON_AddStringToObject(data, "adamId", adamId.c_str());
-    cJSON_AddStringToObject(data, "keyUri", uri.c_str());
-    cJSON_AddNumberToObject(data, "decryptedBytes", (double)aligned);
-    cJSON_AddStringToObject(data, "sample", encoded.c_str());
-    res.set_content(json_success(data), "application/json");
-    cJSON_Delete(root);
-}
-
 static void handle_token(const httplib::Request &, httplib::Response &res) {
     std::string region, music_token;
     {
@@ -888,8 +809,6 @@ int main(int argc, char **argv) {
     if (!p_key_capture) p_key_capture = (key_capture_fn)must_sym(lib, "drm_lib_get_key_capture");
     p_key_capture_free = (key_capture_free_fn)must_sym(lib, "drm_lib_key_capture_free");
     p_last_error = (last_error_fn)must_sym(lib, "drm_lib_last_error");
-    p_decrypt_sample = (decrypt_sample_fn)platform_dlsym(lib, "aml_decrypt_sample_guarded");
-    if (!p_decrypt_sample) p_decrypt_sample = (decrypt_sample_fn)must_sym(lib, "drm_lib_decrypt_sample");
     p_recovery_active = (recovery_active_fn)platform_dlsym(lib, "drm_lib_is_recovery_active");
     p_recovery_pending = (recovery_pending_fn)platform_dlsym(lib, "aml_recovery_pending_take");
     p_schedule_recovery = (schedule_recovery_fn)platform_dlsym(lib, "drm_lib_schedule_recovery");
@@ -994,7 +913,6 @@ int main(int argc, char **argv) {
     svr.Get("/webplayback", handle_webplayback);
     svr.Get("/token", handle_token);
     svr.Post("/license", handle_license);
-    svr.Post("/decrypt-sample", handle_decrypt_sample);
     svr.Get("/status", [](const httplib::Request &, httplib::Response &res) {
         cJSON *data = cJSON_CreateObject();
         cJSON *regions = cJSON_CreateArray();
@@ -1008,7 +926,6 @@ int main(int argc, char **argv) {
         cJSON_AddStringToObject(data, "name", g_apple_id.c_str());
         cJSON *capabilities = cJSON_CreateObject();
         cJSON_AddBoolToObject(capabilities, "key", true);
-        cJSON_AddBoolToObject(capabilities, "decryptSample", true);
         cJSON_AddItemToObject(data, "capabilities", capabilities);
         /* A lease refresh invalidates every key template; clients cache a
          * template only while this epoch stays unchanged. */

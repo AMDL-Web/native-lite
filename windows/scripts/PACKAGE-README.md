@@ -57,9 +57,7 @@ Optional environment variables:
 | `NATIVE_GUEST_INIT_TIMEOUT_MS` | 90000 | bound on session/FairPlay init |
 | `NATIVE_GUEST_M3U8_TIMEOUT_MS` | 30000 | bound on `/m3u8` |
 | `NATIVE_GUEST_KEY_TIMEOUT_MS` | 45000 | bound on `/key` |
-| `NATIVE_GUEST_DECRYPT_TIMEOUT_MS` | 45000 | bound on `/decrypt-sample` |
 | `NATIVE_GUEST_MAX_THREADS` | 256 | hard cap on guest-created threads |
-| `NATIVE_KD_LRU` | 16 | bound on cached FairPlay key contexts |
 | `NATIVE_STATS_INTERVAL_MS` | 60000 | period of the `[stats]` log line |
 | `all_proxy` | unset | outbound proxy for Apple requests |
 
@@ -67,8 +65,7 @@ Optional environment variables:
 
 `GET /status`, `GET /token`, `GET /m3u8?adamId=`, `GET /key?adamId=&uri=`,
 `GET /lyrics?adamId=&language=&syllable=&script=`, `GET /webplayback?adamId=`,
-`POST /license` with `{adamId,challenge,uri,drm-type}`, and
-`POST /decrypt-sample` with `{adamId,uri,sample}` (base64, up to 4 MiB).
+and `POST /license` with `{adamId,challenge,uri,drm-type}`.
 
 Success is `{"code":0,"msg":"SUCCESS","data":{...}}`, failure
 `{"code":<n>,"msg":"..."}`. Nothing is authenticated on this port: keep it on
