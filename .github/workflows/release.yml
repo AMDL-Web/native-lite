@@ -31,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -63,8 +63,8 @@ jobs:
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git diff --name-only "$BEFORE_SHA..$COMMIT_SHA" -- \
-            common linux macos windows .github/workflows/release.yml | grep -q .; then
+          if [ -n "$(git diff --name-only "$BEFORE_SHA..$COMMIT_SHA" -- \
+            common linux macos windows .github/workflows/release.yml)" ]; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           else
             echo "No runtime source changes in $BEFORE_SHA..$COMMIT_SHA; skipping build."
@@ -75,7 +75,7 @@ jobs:
     name: Build linux-amd64
     needs: plan
     if: needs.plan.outputs.should_build == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -100,6 +100,7 @@ jobs:
 
           mv "$PKG/native-lite-linux-amd64" "$STAGE/native-runtime"
           chmod 755 "$STAGE/native-runtime/native-lite-server"
+          (cd "$STAGE/native-runtime" && sha256sum --check SHA256SUMS)
 
           for rel in \
             native-lite-server \
@@ -157,7 +158,10 @@ jobs:
 
           mv "$PKG/native-lite-macos-arm64" "$STAGE/native-runtime"
           chmod 755 "$STAGE/native-runtime/native-lite-server"
-          codesign --force --sign - "$STAGE/native-runtime/native-lite-server"
+          # package-macos-arm64.sh already ad-hoc signs native-lite-server before
+          # writing SHA256SUMS; verify both signature and internal checksums intact.
+          codesign --verify --strict "$STAGE/native-runtime/native-lite-server"
+          (cd "$STAGE/native-runtime" && shasum -a 256 -c SHA256SUMS)
 
           for rel in \
             native-lite-server \
@@ -235,6 +239,7 @@ jobs:
             bash windows/scripts/package-windows-amd64.sh "$WORK" "$RT" "$PKG"
 
           mv "$PKG" "$STAGE/native-runtime"
+          (cd "$STAGE/native-runtime" && sha256sum --check SHA256SUMS)
 
           for rel in \
             native-lite-server.exe \
@@ -374,6 +379,14 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          # Refuse to overwrite or attach assets to an existing tag pointing at a different commit.
+          peeled=$(git ls-remote --tags origin "refs/tags/${TAG}^{}" | awk '{print $1}' | head -n1)
+          direct=$(git ls-remote --tags origin "refs/tags/${TAG}" | awk '{print $1}' | head -n1)
+          existing="${peeled:-$direct}"
+          if [ -n "$existing" ] && [ "$existing" != "$COMMIT_SHA" ]; then
+            echo "::error::Tag $TAG already points to $existing, refusing to upload assets built from $COMMIT_SHA"
+            exit 1
+          fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
               dist/native-runtime-*.zip dist/native-runtime-*.zip.sha256 dist/manifest.json
