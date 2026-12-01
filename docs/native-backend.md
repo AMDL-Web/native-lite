@@ -87,6 +87,21 @@ developer token scraped from the site's JavaScript, not the Android
 storeservices developer token. The web token may be cached in memory and
 refreshed after failure or expiry.
 
+### `/token` periodic refresh
+
+All three platforms run a shared background refresh scheduler
+(`common/token_refresh_scheduler.hpp`) while serving:
+
+- On startup, the first refresh is scheduled from the cached `MUSIC_TOKEN` age
+  (`interval - age`, clamped to `[5s, interval]`, default `interval = 1800s`).
+- Each refresh fetches live storefront, developer, and music tokens from Apple,
+  atomically updates `STOREFRONT_ID` / `MUSIC_TOKEN` / `token_cache.json`, and
+  advances `refreshed_at` and `next_refresh_at` returned by `GET /token`.
+- Failed refreshes keep the last valid token active and retry with exponential
+  backoff (60s doubling up to the refresh interval), resetting on recovery.
+- `SIGINT` / `SIGTERM` (POSIX) and console control events (Windows) wake the
+  scheduler's condition variable immediately for clean process exit.
+
 ## `/key` availability matrix
 
 - Linux x86_64: real x86_64 Dobby `/key` templates verified with Go Temari.

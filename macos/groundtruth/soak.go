@@ -15,9 +15,10 @@ import (
 )
 
 type soakLane struct {
-	lane    gt.Lane
-	samples [][]byte
-	oracle  []byte
+	lane     gt.Lane
+	samples  [][]byte
+	baseline [][]byte
+	oracle   []byte
 }
 
 type soakStats struct {
@@ -25,18 +26,19 @@ type soakStats struct {
 	samples    int
 	mismatches int
 	errors     int
+	keyCalls   int
 	m3u8Calls  int
 	webCalls   int
 	maxReqMS   int
 }
 
 // runSoak keeps the backend under a light, realistic load: it cycles the
-// prepared key lanes, decrypts samples, and verifies each one is plausible for
-// its codec (and byte-equal to the x86 oracle when one is available).  A lease
-// or m3u8 call is mixed in at a much lower rate because those are the expensive
-// guest paths and the account is shared.
+// prepared key lanes, requests /key templates, decrypts samples locally via
+// amcore-go/fairplay, and verifies every sample is codec-plausible and
+// byte-equal to the lane baseline (and x86 oracle when available).
 func runSoak(client *http.Client, base, workDir string, songs []string, oracleDir string,
 	seconds, sleepMS, batch, pid, segment int) error {
+	_ = workDir
 	var lanes []soakLane
 	for _, song := range songs {
 		master, err := getM3U8(client, base, song)
@@ -56,7 +58,28 @@ func runSoak(client *http.Client, base, workDir string, songs []string, oracleDi
 				// A missing variant is not fatal for the soak; keep the rest.
 				continue
 			}
-			entry := soakLane{lane: lane, samples: samples}
+			usable := samples[:0]
+			for _, ct := range samples {
+				if len(ct) >= 16 {
+					usable = append(usable, ct)
+				}
+			}
+			if len(usable) == 0 {
+				continue
+			}
+			keyRes, err := gt.FetchKeyTemplate(client, base, lane.Adam, lane.KeyURI, "")
+			if err != nil {
+				return fmt.Errorf("initial /key failed for %s: %w", lane.Name, err)
+			}
+			baseline := make([][]byte, 0, len(usable))
+			for _, ct := range usable {
+				plain, aligned, err := gt.DecryptWithTemplate(keyRes.Template, ct)
+				if err != nil {
+					return fmt.Errorf("initial decrypt failed for %s: %w", lane.Name, err)
+				}
+				baseline = append(baseline, bytes.Clone(plain[:aligned]))
+			}
+			entry := soakLane{lane: lane, samples: usable, baseline: baseline}
 			if oracleDir != "" {
 				if raw, readErr := readOracle(oracleDir, lane); readErr == nil {
 					entry.oracle = raw
@@ -87,34 +110,50 @@ func runSoak(client *http.Client, base, workDir string, songs []string, oracleDi
 		round++
 		for i := range lanes {
 			entry := &lanes[i]
-			target := entry.samples[0]
 			reqStart := time.Now()
-			got, err := gt.DecryptSample(client, base, entry.lane.Adam, entry.lane.KeyURI, target)
+			keyRes, err := gt.FetchKeyTemplate(client, base, entry.lane.Adam, entry.lane.KeyURI, "")
 			took := time.Since(reqStart)
 			if took.Milliseconds() > int64(stats.maxReqMS) {
 				stats.maxReqMS = int(took.Milliseconds())
 			}
 			if err != nil {
 				stats.errors++
-				fmt.Printf("{\"soak\":\"error\",\"lane\":%q,\"error\":%q}\n", entry.lane.Name, err.Error())
+				fmt.Printf("{\"soak\":\"error\",\"op\":\"key\",\"lane\":%q,\"error\":%q}\n", entry.lane.Name, err.Error())
 				continue
 			}
-			stats.samples++
-			if !gt.Plausible(entry.lane.Codec, got) {
-				stats.mismatches++
-				fmt.Printf("{\"soak\":\"implausible\",\"lane\":%q,\"round\":%d,\"sha\":%q}\n",
-					entry.lane.Name, round, gt.Hash(got))
-			}
-			if entry.oracle != nil && !bytes.Equal(got, entry.oracle) {
-				stats.mismatches++
-				fmt.Printf("{\"soak\":\"oracleMismatch\",\"lane\":%q,\"round\":%d,\"sha\":%q,\"oracleSha\":%q}\n",
-					entry.lane.Name, round, gt.Hash(got), gt.Hash(entry.oracle))
+			stats.keyCalls++
+
+			for sIdx, ct := range entry.samples {
+				plain, aligned, err := gt.DecryptWithTemplate(keyRes.Template, ct)
+				if err != nil {
+					stats.errors++
+					fmt.Printf("{\"soak\":\"error\",\"op\":\"decrypt\",\"lane\":%q,\"sample\":%d,\"error\":%q}\n",
+						entry.lane.Name, sIdx, err.Error())
+					continue
+				}
+				got := plain[:aligned]
+				stats.samples++
+				if !gt.Plausible(entry.lane.Codec, plain) {
+					stats.mismatches++
+					fmt.Printf("{\"soak\":\"implausible\",\"lane\":%q,\"round\":%d,\"sample\":%d,\"sha\":%q}\n",
+						entry.lane.Name, round, sIdx, gt.Hash(got))
+				}
+				if sIdx < len(entry.baseline) && !bytes.Equal(got, entry.baseline[sIdx]) {
+					stats.mismatches++
+					fmt.Printf("{\"soak\":\"baselineMismatch\",\"lane\":%q,\"round\":%d,\"sample\":%d,\"sha\":%q,\"wantSha\":%q}\n",
+						entry.lane.Name, round, sIdx, gt.Hash(got), gt.Hash(entry.baseline[sIdx]))
+				}
+				if sIdx == 0 && entry.oracle != nil && !bytes.Equal(got, entry.oracle) {
+					stats.mismatches++
+					fmt.Printf("{\"soak\":\"oracleMismatch\",\"lane\":%q,\"round\":%d,\"sha\":%q,\"oracleSha\":%q}\n",
+						entry.lane.Name, round, gt.Hash(got), gt.Hash(entry.oracle))
+				}
 			}
 		}
 		stats.iterations++
 
 		// Expensive guest paths at a much lower rate: one playlist lease call
-		// every 8 rounds, one status call every 16.
+		// every 8 rounds, one status + token check every 16.
 		if round%8 == 0 {
 			song := songs[round/8%len(songs)]
 			reqStart := time.Now()
@@ -134,6 +173,14 @@ func runSoak(client *http.Client, base, workDir string, songs []string, oracleDi
 				fmt.Printf("{\"soak\":\"statusError\",\"round\":%d,\"error\":%q}\n", round, err.Error())
 			} else {
 				stats.webCalls++
+			}
+			if tok, err := checkToken(client, base); err != nil || tok.MusicTokenLen == 0 {
+				stats.errors++
+				errMsg := "empty music token"
+				if err != nil {
+					errMsg = err.Error()
+				}
+				fmt.Printf("{\"soak\":\"tokenError\",\"round\":%d,\"error\":%q}\n", round, errMsg)
 			}
 			if rss, err := processRSSKb(pid); err == nil {
 				if rss > peakRSS {
@@ -156,6 +203,7 @@ func runSoak(client *http.Client, base, workDir string, songs []string, oracleDi
 		"samples":      stats.samples,
 		"mismatches":   stats.mismatches,
 		"errors":       stats.errors,
+		"keyCalls":     stats.keyCalls,
 		"m3u8Calls":    stats.m3u8Calls,
 		"statusCalls":  stats.webCalls,
 		"wallSeconds":  int(time.Since(start).Seconds()),

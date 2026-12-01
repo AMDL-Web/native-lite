@@ -143,7 +143,7 @@ extern "C" int aml_recover_refresh_guarded(void)
  * context has gone stale (a new lease invalidates every content key context).
  * Without a recovery point that exception reaches the bionic terminate handler
  * and aborts the whole process — observed after ~11 minutes of continuous
- * /key + /decrypt-sample traffic on Linux, on the first request after the
+ * /key traffic on Linux, on the first request after the
  * playback lease rotated.  Both entry points therefore arm the same SIGABRT
  * recovery point as aml_open_kd_ctx_guarded, and report failure instead of
  * dying.  The failing call is serialised by g_fp_call_mutex in drm_lib.c; a
@@ -247,6 +247,40 @@ extern "C" char *aml_get_m3u8_guarded(unsigned long adam_id)
     } catch (...) {
         mygo_native_diagnostic("guard_cpp_exception", 2);
         fprintf(stderr, "[guard] m3u8: unknown C++ exception\n");
+        fflush(stderr);
+    }
+    g_recovery_valid = false;
+    sigaction(SIGABRT, &old_sa, nullptr);
+    return result;
+}
+
+extern "C" char *aml_refresh_account_guarded(void)
+{
+    struct sigaction sa{}, old_sa{};
+    sa.sa_handler = sigabrt_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NODEFER;
+    sigaction(SIGABRT, &sa, &old_sa);
+
+    char *result = nullptr;
+    g_recovery_valid = true;
+    if (sigsetjmp(g_recovery_jmp, 1) != 0) {
+        g_recovery_valid = false;
+        mygo_native_diagnostic("guard_abort", SIGABRT);
+        fprintf(stderr, "[guard] token refresh: SVError escaped\n");
+        fflush(stderr);
+        sigaction(SIGABRT, &old_sa, nullptr);
+        return nullptr;
+    }
+    try {
+        result = drm_lib_refresh_account();
+    } catch (const std::exception &e) {
+        mygo_native_diagnostic("guard_cpp_exception", 1);
+        fprintf(stderr, "[guard] token refresh exception: %s\n", e.what());
+        fflush(stderr);
+    } catch (...) {
+        mygo_native_diagnostic("guard_cpp_exception", 2);
+        fprintf(stderr, "[guard] token refresh: unknown C++ exception\n");
         fflush(stderr);
     }
     g_recovery_valid = false;

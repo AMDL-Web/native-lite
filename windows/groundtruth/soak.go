@@ -2,16 +2,11 @@
 //
 // The soak keeps a small set of key lanes warm (two songs, ALAC and AAC
 // variants, two media segments each, plus the prefetch lanes) and cycles
-// through them at a light rate: one /m3u8, one /key and a few /decrypt-sample
-// requests per round.  Every decrypted sample is compared byte-for-byte against
-// pure-Go Temari with the template /key returned for that lane, so a plaintext
-// regression is counted instead of hidden.
-//
-// A playback-lease rotation that lands between /key and /decrypt-sample makes
-// that pairing stale for a reason that is not a runtime defect (see
-// -rotationcheck).  Such a mismatch is re-checked against a template captured
-// after the rotation and counted as a rotation-race; only a mismatch that
-// survives the re-capture is a plaintext failure.
+// through them at a light rate: one /m3u8 and one /key request per round,
+// decrypting cached ciphertext samples locally via amcore-go/fairplay.
+// Every decrypted sample is checked for codec plausibility and compared
+// byte-for-byte against the lane's baseline plaintext established at warm-up,
+// so any template corruption or lease-rotation regression is caught immediately.
 //
 // Nothing secret is printed: lanes are named, sizes and counts are reported,
 // and mismatches are reported as hashes.
@@ -30,8 +25,8 @@ import (
 	gt "native-lite/common/groundtruth"
 )
 
-// soakEntry is a warm key lane plus the plaintext the current template should
-// produce for its cached ciphertext samples.
+// soakEntry is a warm key lane plus the baseline plaintext established on the
+// initial /key capture for its cached ciphertext samples.
 type soakEntry struct {
 	lane    gt.Lane
 	song    string // catalog adamId for /m3u8 (the prefetch lane's adam is 0)
@@ -44,7 +39,7 @@ type soakStats struct {
 	lanes         int
 	samples       int
 	mismatches    int
-	rotationRaces int // template captured before a lease rotation; re-captured and matched
+	rotationRaces int // transient /key 503 during lease recovery that settled cleanly
 	errors        int
 	keyCalls      int
 	m3u8Calls     int
@@ -81,60 +76,61 @@ func runSoak(client *http.Client, base, work string, songs []string, seconds, sl
 		start := time.Now()
 		if env, err := gt.EnvelopeGet(client, base+"/m3u8?adamId="+lane.song); err != nil || env.Code != 0 {
 			stats.errors++
-			fmt.Printf("{\"soak\":\"error\",\"round\":%d,\"op\":\"m3u8\",\"err\":%q}\n", round, err.Error())
+			errMsg := ""
+			if err != nil {
+				errMsg = err.Error()
+			} else {
+				errMsg = fmt.Sprintf("code %d %s", env.Code, env.Msg)
+			}
+			fmt.Printf("{\"soak\":\"error\",\"round\":%d,\"op\":\"m3u8\",\"err\":%q}\n", round, errMsg)
 		} else {
 			stats.m3u8Calls++
 		}
 		trackDuration(&stats, start)
 
-		// /key refreshes the template for this lane; the lane's own samples are
-		// verified against whatever the endpoint returns now.
+		// /key captures a fresh template for this lane; verify it decrypts all
+		// cached samples byte-identically to the baseline.
 		start = time.Now()
-		tmpl, _, _, err := fetchTemplate(client, base, lane.lane, "")
+		keyRes, err := gt.FetchKeyTemplate(client, base, lane.lane.Adam, lane.lane.KeyURI, "")
+		if err != nil {
+			// A lease rotation in progress can cause a transient 503; retry
+			// once after settling before recording an error.
+			if settled, ok := retryKeyAfterRotation(client, base, lane.lane); ok {
+				keyRes = settled
+				err = nil
+				stats.rotationRaces++
+			}
+		}
+		trackDuration(&stats, start)
 		if err != nil {
 			stats.errors++
 			fmt.Printf("{\"soak\":\"error\",\"round\":%d,\"op\":\"key\",\"lane\":%q,\"err\":%q}\n", round, lane.lane.Name, err.Error())
 		} else {
 			stats.keyCalls++
-			// Decrypt this round's samples with the fresh template too, so a
-			// rotated license cannot make the soak vacuous.
-			lane.want = lane.want[:0]
-			for _, ct := range lane.samples {
-				lane.want = append(lane.want, tmpl.decrypt(ct)[:len(ct)&^15])
+			n := batch
+			if n > len(lane.samples) {
+				n = len(lane.samples)
 			}
-		}
-		trackDuration(&stats, start)
-
-		n := batch
-		if n > len(lane.samples) {
-			n = len(lane.samples)
-		}
-		for i := 0; i < n && i < len(lane.want); i++ {
-			start = time.Now()
-			got, err := gt.DecryptSample(client, base, lane.lane.Adam, lane.lane.KeyURI, lane.samples[i])
-			trackDuration(&stats, start)
-			stats.samples++
-			if err != nil {
-				stats.errors++
-				fmt.Printf("{\"soak\":\"error\",\"round\":%d,\"op\":\"decrypt\",\"lane\":%q,\"err\":%q}\n", round, lane.lane.Name, err.Error())
-				continue
-			}
-			if !bytes.Equal(got, lane.want[i]) {
-				// A rotation between /key and /decrypt-sample invalidates the
-				// template (it captures state tied to a key context the
-				// rotation released) while the endpoint keeps decrypting
-				// correctly with the rebuilt context — measured with
-				// -rotationcheck.  Re-capture once before calling it a defect.
-				if fresh, ok := resettleAfterRotation(client, base, lane, i); ok {
-					stats.rotationRaces++
-					fmt.Printf("{\"soak\":\"rotation-race\",\"round\":%d,\"lane\":%q,\"sample\":%d,\"nativeSha\":%q,\"staleSha\":%q,\"freshSha\":%q}\n",
-						round, lane.lane.Name, i, gt.Hash(got), gt.Hash(lane.want[i]), gt.Hash(fresh))
-					lane.want[i] = fresh
+			for i := 0; i < n; i++ {
+				plain, aligned, decErr := gt.DecryptWithTemplate(keyRes.Template, lane.samples[i])
+				stats.samples++
+				if decErr != nil {
+					stats.errors++
+					fmt.Printf("{\"soak\":\"error\",\"round\":%d,\"op\":\"decrypt\",\"lane\":%q,\"err\":%q}\n", round, lane.lane.Name, decErr.Error())
 					continue
 				}
-				stats.mismatches++
-				fmt.Printf("{\"soak\":\"mismatch\",\"round\":%d,\"lane\":%q,\"sample\":%d,\"nativeSha\":%q,\"temariSha\":%q}\n",
-					round, lane.lane.Name, i, gt.Hash(got), gt.Hash(lane.want[i]))
+				got := plain[:aligned]
+				if !gt.Plausible(lane.lane.Codec, plain) {
+					stats.mismatches++
+					fmt.Printf("{\"soak\":\"implausible\",\"round\":%d,\"lane\":%q,\"sample\":%d,\"sha\":%q}\n",
+						round, lane.lane.Name, i, gt.Hash(got))
+					continue
+				}
+				if i < len(lane.want) && !bytes.Equal(got, lane.want[i]) {
+					stats.mismatches++
+					fmt.Printf("{\"soak\":\"mismatch\",\"round\":%d,\"lane\":%q,\"sample\":%d,\"gotSha\":%q,\"wantSha\":%q}\n",
+						round, lane.lane.Name, i, gt.Hash(got), gt.Hash(lane.want[i]))
+				}
 			}
 		}
 
@@ -182,9 +178,11 @@ func runSoak(client *http.Client, base, work string, songs []string, seconds, sl
 	return nil
 }
 
-// prepareSoakLanes warms every (song, codec, segment) key lane and caches the
-// ciphertext samples the rounds keep re-decrypting.
+// prepareSoakLanes warms every (song, codec, segment) key lane, caches the
+// ciphertext samples, and records the baseline plaintext from an initial /key
+// template capture.
 func prepareSoakLanes(client *http.Client, base, work string, songs []string, batch int) ([]soakEntry, error) {
+	_ = work
 	var out []soakEntry
 	for _, song := range songs {
 		master := getM3U8(client, base, song)
@@ -204,8 +202,8 @@ func prepareSoakLanes(client *http.Client, base, work string, songs []string, ba
 				continue
 			}
 			// A fragment can start with a sample smaller than one cipher block
-			// (AAC priming frames); /decrypt-sample refuses those, so they are
-			// not verification material.
+			// (AAC priming frames); skip those because FairPlay decrypts only
+			// full 16-byte blocks.
 			usable := samples[:0]
 			for _, s := range samples {
 				if len(s) >= 16 {
@@ -216,34 +214,41 @@ func prepareSoakLanes(client *http.Client, base, work string, songs []string, ba
 				fmt.Printf("{\"soak\":\"skip\",\"lane\":%q,\"reason\":\"no sample of one cipher block\"}\n", lane.Name)
 				continue
 			}
-			out = append(out, soakEntry{lane: lane, song: song, samples: usable})
+			keyRes, err := gt.FetchKeyTemplate(client, base, lane.Adam, lane.KeyURI, "")
+			if err != nil {
+				fmt.Printf("{\"soak\":\"skip\",\"lane\":%q,\"reason\":%q}\n", lane.Name, err.Error())
+				continue
+			}
+			want := make([][]byte, 0, len(usable))
+			okLane := true
+			for _, ct := range usable {
+				plain, aligned, decErr := gt.DecryptWithTemplate(keyRes.Template, ct)
+				if decErr != nil {
+					okLane = false
+					break
+				}
+				want = append(want, bytes.Clone(plain[:aligned]))
+			}
+			if !okLane {
+				continue
+			}
+			out = append(out, soakEntry{lane: lane, song: song, samples: usable, want: want})
 		}
 	}
 	return out, nil
 }
 
-// resettleAfterRotation handles a mismatch that may be a rotation landing inside
-// the round: wait for the refresh to finish (the server answers 503 for guest
-// work while it runs), decrypt the sample again, capture a template again, and
-// report whether *those* two agree.  Only a mismatch that survives settling is a
-// plaintext defect.  Returns the fresh expectation so the caller can cache it.
-func resettleAfterRotation(client *http.Client, base string, lane *soakEntry, idx int) ([]byte, bool) {
+// retryKeyAfterRotation retries /key briefly when a lease refresh is in
+// progress (the server may answer 503 while rebuilding the playback lease).
+func retryKeyAfterRotation(client *http.Client, base string, lane gt.Lane) (gt.KeyTemplateResult, bool) {
 	for attempt := 0; attempt < 3; attempt++ {
 		time.Sleep(2 * time.Second)
-		got, err := gt.DecryptSample(client, base, lane.lane.Adam, lane.lane.KeyURI, lane.samples[idx])
-		if err != nil {
-			continue
-		}
-		tmpl, _, _, err := fetchTemplate(client, base, lane.lane, "")
-		if err != nil {
-			continue
-		}
-		want := tmpl.decrypt(lane.samples[idx])[:len(lane.samples[idx])&^15]
-		if bytes.Equal(got, want) {
-			return want, true
+		keyRes, err := gt.FetchKeyTemplate(client, base, lane.Adam, lane.KeyURI, "")
+		if err == nil {
+			return keyRes, true
 		}
 	}
-	return nil, false
+	return gt.KeyTemplateResult{}, false
 }
 
 func laneNames(lanes []soakEntry) string {

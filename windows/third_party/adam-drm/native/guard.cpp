@@ -422,6 +422,30 @@ extern "C" char *aml_get_m3u8_guarded(unsigned long adam_id)
     return result;
 }
 
+extern "C" char *aml_refresh_account_guarded(void)
+{
+    install_guest_abort_hook();
+    if (__builtin_setjmp(g_recovery_jmp) != 0) {
+        mygo_native_diagnostic("guard_abort", SIGABRT);
+        fprintf(stderr, "[guard] token refresh: SVError escaped\n");
+        fflush(stderr);
+        return nullptr;
+    }
+    g_recovery_valid = 1;
+    char *result = nullptr;
+    try {
+        result = drm_lib_refresh_account();
+    } catch (const std::exception &e) {
+        mygo_native_diagnostic("guard_cpp_exception", 1);
+        fprintf(stderr, "[guard] token refresh exception: %s\n", e.what());
+    } catch (...) {
+        mygo_native_diagnostic("guard_cpp_exception", 2);
+        fprintf(stderr, "[guard] token refresh: unknown C++ exception\n");
+    }
+    g_recovery_valid = 0;
+    return result;
+}
+
 /* The recovery worker's own refresh requests a lease from the network, so it can
  * abort too; without a recovery point that kills the worker thread. */
 extern "C" int aml_recover_refresh_guarded(void)

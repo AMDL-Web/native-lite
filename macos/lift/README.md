@@ -132,8 +132,8 @@ table value for every later block (the trace's 0x9b was the transient race).
 
 ## Not done yet
 
-* A long-sample `/decrypt-sample` ground-truth run on the live account (blocked by
-  the single-account lock while the app holds the session).
+* A long-sample `/key` + `amcore-go/fairplay` ground-truth run on a live account
+  (the former `/decrypt-sample` HTTP route was retired in PR #4).
 * Trimming the template to the frame slots the lifted code actually reads.
 * (done) Performance: ~84 MB/s single-core after dropping the load/store bounds
   checks (was ~15 MB/s); x86 Temari is ~115 MB/s.

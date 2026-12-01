@@ -789,6 +789,41 @@ void _ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev(void
     if (fn) fn(str);
 }
 
+void *_ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm(void *str, const char *s, size_t len) {
+    static void *(__attribute__((sysv_abi)) *fn)(void *, const char *, size_t) = NULL;
+    static int resolved = 0;
+    if (!str) return NULL;
+    if (!resolved) {
+        resolved = 1;
+        if (have_export("_ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm"))
+            fn = sym("_ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm");
+    }
+    return fn ? fn(str, s, len) : NULL;
+}
+
+void *guest_operator_new(size_t n) {
+    static void *(__attribute__((sysv_abi)) *fn)(size_t) = NULL;
+    static int resolved = 0;
+    if (!resolved) {
+        resolved = 1;
+        if (have_export("_Znwm"))
+            fn = sym("_Znwm");
+    }
+    return fn ? fn(n) : malloc(n);
+}
+
+void _ZN17storeservicescore10URLRequestD2Ev(void *req) {
+    static void (__attribute__((sysv_abi)) *fn)(void *) = NULL;
+    static int resolved = 0;
+    if (!req) return;
+    if (!resolved) {
+        resolved = 1;
+        if (have_export("_ZN17storeservicescore10URLRequestD2Ev"))
+            fn = sym("_ZN17storeservicescore10URLRequestD2Ev");
+    }
+    if (fn) fn(req);
+}
+
 void **_ZNK18SVFootHillPContext9kdContextEv(void *obj) {
     static void **(__attribute__((sysv_abi)) *fn)(void*) = NULL;
     if (!fn) fn = sym("_ZNK18SVFootHillPContext9kdContextEv");

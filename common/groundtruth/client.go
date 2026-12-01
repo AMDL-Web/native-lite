@@ -1,10 +1,7 @@
 // Package groundtruth holds the platform-neutral parts of the native-lite
 // verification harnesses: envelope/HTTP plumbing, HLS lane discovery, sample
-// extraction and the shared license check.  The per-platform commands
-// (macos/groundtruth, windows/groundtruth) decide how a decrypted sample is
-// proven correct: Windows compares against pure-Go Temari using the template
-// /key returned for the same lane, macOS compares against a private x86-oracle
-// pair or falls back to codec plausibility plus repeat stability.
+// extraction, /key template fetching + offline amcore-go/fairplay decryption,
+// and the shared Widevine license check.
 package groundtruth
 
 import (
