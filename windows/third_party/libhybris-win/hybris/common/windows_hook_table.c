@@ -560,16 +560,24 @@ static int __attribute__((sysv_abi)) _bionic_pthread_setschedparam_impl(uintptr_
  * destructors were historically dropped at key_create — leaking every
  * per-thread allocation guest code hangs on its TLS keys (part of the ~100 KB
  * RSS per guest network request).  Keys are now shim indexes into per-thread
- * TLS arrays, and the destructors run in _gt_tls_sweep at thread exit. */
+ * TLS arrays, and the destructors run in _gt_tls_sweep at thread exit.
+ *
+ * Slot 0 is permanently reserved and rejected as an invalid key (matching real
+ * bionic, whose pthread_key_t values are never 0): bionic libc.so keeps
+ * uninitialized zero-filled pthread_key_t globals (__bionic_tls_strerror_key,
+ * __bionic_tls_basename_key, etc.) whose .init_array constructors do not run
+ * under libhybris.  Handing out key 0 lets guest libc.so overwrite slot 0
+ * (e.g. libdispatch's dispatch_tsd_key) with a string buffer ("Unknown error
+ * 58"), causing libdispatch's TSD destructor to abort with ud2 on thread exit. */
 static int __attribute__((sysv_abi)) _bionic_key_create(void *key_out, void (*dtor)(void *))
 {
   _gt_ready();
   if (!key_out) return EINVAL;
   EnterCriticalSection(&g_gt_cs);
-  for (int i = 0; i < GT_KEY_MAX; i++) if (!g_gt_keys[i].used) {
+  for (int i = 1; i < GT_KEY_MAX; i++) if (!g_gt_keys[i].used) {
     g_gt_keys[i].used = 1; g_gt_keys[i].dtor = dtor;
     LeaveCriticalSection(&g_gt_cs);
-    /* bionic pthread_key_t is a 4-byte int */
+    /* bionic pthread_key_t is a 4-byte int (never 0) */
     *(int *)key_out = i;
     return 0;
   }
@@ -579,7 +587,7 @@ static int __attribute__((sysv_abi)) _bionic_key_create(void *key_out, void (*dt
 static int __attribute__((sysv_abi)) _bionic_key_delete(int key)
 {
   _gt_ready();
-  if ((unsigned)key >= GT_KEY_MAX) return EINVAL;
+  if (key <= 0 || (unsigned)key >= GT_KEY_MAX) return EINVAL;
   EnterCriticalSection(&g_gt_cs);
   int was = g_gt_keys[key].used;
   g_gt_keys[key].used = 0; g_gt_keys[key].dtor = NULL;
@@ -589,7 +597,7 @@ static int __attribute__((sysv_abi)) _bionic_key_delete(int key)
 static int __attribute__((sysv_abi)) _bionic_setspecific_impl(int key, const void *value)
 {
   _gt_ready();
-  if ((unsigned)key >= GT_KEY_MAX) return EINVAL;
+  if (key <= 0 || (unsigned)key >= GT_KEY_MAX) return EINVAL;
   void **kv = _gt_keyvals(1);
   if (!kv) return 12; /* ENOMEM */
   kv[key] = (void *)value;
@@ -598,7 +606,7 @@ static int __attribute__((sysv_abi)) _bionic_setspecific_impl(int key, const voi
 static void *__attribute__((sysv_abi)) _bionic_getspecific_impl(int key)
 {
   _gt_ready();
-  if ((unsigned)key >= GT_KEY_MAX) return NULL;
+  if (key <= 0 || (unsigned)key >= GT_KEY_MAX) return NULL;
   void **kv = _gt_keyvals(0);
   return kv ? kv[key] : NULL;
 }
@@ -612,9 +620,10 @@ static void _gt_tls_sweep(void)
     void (*dtors[GT_KEY_MAX])(void *);
     int ran = 0;
     EnterCriticalSection(&g_gt_cs);
-    for (int i = 0; i < GT_KEY_MAX; i++) dtors[i] = g_gt_keys[i].used ? g_gt_keys[i].dtor : NULL;
+    dtors[0] = NULL;
+    for (int i = 1; i < GT_KEY_MAX; i++) dtors[i] = g_gt_keys[i].used ? g_gt_keys[i].dtor : NULL;
     LeaveCriticalSection(&g_gt_cs);
-    for (int i = 0; i < GT_KEY_MAX; i++) {
+    for (int i = 1; i < GT_KEY_MAX; i++) {
       if (!dtors[i] || !kv[i]) continue;
       void *v = kv[i];
       kv[i] = NULL;   /* POSIX: cleared before the destructor runs */
@@ -761,6 +770,7 @@ static char  *__attribute__((sysv_abi)) _s_strchr(const char *s,int c){ return _
 static char  *__attribute__((sysv_abi)) _s_strrchr(const char *s,int c){ return _lowp(s)?NULL:strrchr(s,c); }
 static char  *__attribute__((sysv_abi)) _s_strstr(const char *h,const char *n){ if(_lowp(h)||_lowp(n))return NULL; return strstr(h,n); }
 static char  *__attribute__((sysv_abi)) _s_strdup(const char *s){ return _lowp(s)?NULL:_strdup(s); }
+static char  *__attribute__((sysv_abi)) _s_strerror(int errnum){ return strerror(errnum); }
 static long      __attribute__((sysv_abi)) _s_strtol(const char *s,char **e,int b){ return _lowp(s)?0:strtol(s,e,b); }
 static unsigned long __attribute__((sysv_abi)) _s_strtoul(const char *s,char **e,int b){ return _lowp(s)?0:strtoul(s,e,b); }
 static long long __attribute__((sysv_abi)) _s_strtoll(const char *s,char **e,int b){ return _lowp(s)?0:strtoll(s,e,b); }
@@ -1251,6 +1261,7 @@ static const struct _w32_hook win32_hooks[] = {
     HA(strcmp,_s_strcmp), HA(strncmp,_s_strncmp), HA(strcasecmp,_s_strcasecmp), HA(strncasecmp,_s_strncasecmp),
     HA(strcpy,_s_strcpy), HA(strncpy,_s_strncpy), HA(strcat,_s_strcat), HA(strncat,_s_strncat),
     HA(strlen,_s_strlen), HA(strchr,_s_strchr), HA(strrchr,_s_strrchr), HA(strstr,_s_strstr), HA(strdup,_s_strdup),
+    HA(strerror,_s_strerror),
     HA(strtol,_s_strtol), HA(strtoul,_s_strtoul), HA(strtoll,_s_strtoll), HA(strtoull,_s_strtoull),
     HA(strtod,_s_strtod), HA(strtof,_s_strtof), HA(atoi,_s_atoi), HA(atol,_s_atol), HA(atoll,_s_atoll), HA(atof,_s_atof),
 
