@@ -102,6 +102,7 @@ func newManager(cfg config, logger *log.Logger) *Manager {
 	if cfg.launcher == "native" {
 		/* Native mode has no chroot/rootfs: keep account state directly under
 		 * data/instances and execute the host binary instead of a payload launcher. */
+		wrapperDir = cfg.nativeRuntime
 		instancesDir = filepath.Join(cfg.dataDir, "instances")
 		launcherPath = filepath.Join(cfg.nativeRuntime, "native-lite-server")
 	}
@@ -270,9 +271,11 @@ func (m *Manager) startService(a *account, stop <-chan struct{}) (*process, erro
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"--base-dir", "/data/instances/" + a.id, "--host", "127.0.0.1", "--port", strconv.Itoa(port)}
+	var args []string
 	if m.cfg.launcher == "native" {
 		args = []string{"--runtime-dir", m.cfg.nativeRuntime, "--base-dir", m.accountDir(a.id), "--host", "127.0.0.1", "--port", strconv.Itoa(port)}
+	} else {
+		args = []string{"--base-dir", "/data/instances/" + a.id, "--host", "127.0.0.1", "--port", strconv.Itoa(port), "--log-level", "info"}
 	}
 	if m.cfg.proxy != "" {
 		args = append(args, "--proxy", m.cfg.proxy)

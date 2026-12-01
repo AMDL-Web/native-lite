@@ -1023,13 +1023,13 @@ int main(int argc, char **argv) {
     int init_timeout = guest_timeout_ms("NATIVE_GUEST_INIT_TIMEOUT_MS", default_init_timeout);
     bool init_finished = run_guest_bounded<int>("init", init_timeout, [&cfg] { return p_drm_init(&cfg); }, &init_rc);
     if (login_mode) {
-        const std::string account_name = init_ctx->login_user;
+        const std::string account_name = creds.username;
         const bool two_factor_timed_out = init_ctx->state.timed_out.load(std::memory_order_acquire);
-        std::string safe_err = sanitize_error_reason(p_last_error(), creds.password);
-        cli_v2::wipe_string(init_ctx->login_pass);
-        cli_v2::wipe_string(creds.password);
 
         if (two_factor_timed_out || !init_finished) {
+            /* Do not read p_last_error() or mutate init_ctx while an unfinished
+             * guest worker thread may still be touching them. */
+            cli_v2::wipe_string(creds.password);
             const char *reason = two_factor_timed_out
                 ? "two-factor authentication timed out"
                 : "authentication timed out";
@@ -1038,6 +1038,14 @@ int main(int argc, char **argv) {
             cli_v2::emit_auth_result_error(reason);
             portable_exit_now(cli_v2::kExitTimeout);
         }
+
+        std::string safe_err;
+        if (init_rc != 0) {
+            safe_err = sanitize_error_reason(p_last_error(), creds.password);
+        }
+        cli_v2::wipe_string(init_ctx->login_pass);
+        cli_v2::wipe_string(creds.password);
+
         if (init_rc != 0) {
             fprintf(stderr, "[ERROR] native-lite authentication failed: %s\n", safe_err.c_str());
             fflush(stderr);

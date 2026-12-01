@@ -117,6 +117,10 @@ void test_cli_invalid_options() {
         {"native-lite-server", "--port", "65536"},
         {"native-lite-server", "--port", "123abc"},
         {"native-lite-server", "--proxy"},
+        {"native-lite-server", "--proxy", "--authenticate"},
+        {"native-lite-server", "--host", "--help"},
+        {"native-lite-server", "--runtime-dir", "--authenticate"},
+        {"native-lite-server", "--base-dir", "--port", "12340"},
     };
     for (const auto& args : bad_cases) {
         CHECK(!parse_vec(args, cfg, err));

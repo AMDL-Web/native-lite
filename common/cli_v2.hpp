@@ -113,6 +113,13 @@ inline bool parse_port(const char* raw, int& port_out) {
     return true;
 }
 
+inline bool is_known_flag(const std::string& token) {
+    return token == "-h" || token == "--help" ||
+           token == "--runtime-dir" || token == "--base-dir" ||
+           token == "--host" || token == "--port" ||
+           token == "--proxy" || token == "--authenticate";
+}
+
 inline bool parse_cli_args(int argc, const char* const* argv, CliConfig& out, std::string& error) {
     out = CliConfig{};
     error.clear();
@@ -128,11 +135,16 @@ inline bool parse_cli_args(int argc, const char* const* argv, CliConfig& out, st
                 error = std::string("missing value for ") + flag;
                 return nullptr;
             }
-            const char* val = argv[++i];
+            const char* val = argv[i + 1];
             if (*val == '\0') {
                 error = std::string("empty value for ") + flag;
                 return nullptr;
             }
+            if (is_known_flag(val)) {
+                error = std::string("missing value for ") + flag;
+                return nullptr;
+            }
+            ++i;
             return val;
         };
 

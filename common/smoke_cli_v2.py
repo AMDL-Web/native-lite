@@ -59,6 +59,8 @@ def main():
         ["--runtime-dir"],
         ["--base-dir"],
         ["--host"],
+        ["--proxy", "--authenticate"],
+        ["--host", "--help"],
     ]
     for args in bad_arg_cases:
         proc = run_bin(binary, args)

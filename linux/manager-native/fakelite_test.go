@@ -30,6 +30,8 @@ import (
 // with control files in the account directory (service).
 func TestMain(m *testing.M) {
 	switch {
+	case os.Getenv("FAKE_NATIVE") == "1":
+		os.Exit(fakeNative(os.Args[1:]))
 	case os.Getenv("FAKE_LITE") == "1":
 		os.Exit(fakeLite(os.Args[1:]))
 	case os.Getenv("FAKE_SLEEP") == "1":
@@ -39,31 +41,34 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func fakeLite(args []string) int {
+// fakeNative speaks CLI protocol v2 strictly, rejecting legacy wrapper-lite flags.
+func fakeNative(args []string) int {
 	opts := map[string]string{}
 	authenticate := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--authenticate":
 			authenticate = true
-		default:
-			if i+1 < len(args) {
-				opts[strings.TrimPrefix(args[i], "--")] = args[i+1]
-				i++
+		case "--runtime-dir", "--base-dir", "--host", "--port", "--proxy":
+			if i+1 >= len(args) {
+				fmt.Fprintf(os.Stderr, "missing value for %s\n", args[i])
+				return 2
 			}
+			opts[strings.TrimPrefix(args[i], "--")] = args[i+1]
+			i++
+		default:
+			fmt.Fprintf(os.Stderr, "unknown flag %s\n", args[i])
+			return 2
 		}
 	}
-	cwd, _ := os.Getwd()
-	dir := filepath.Join(cwd, "rootfs", opts["base-dir"])
+	dir := opts["base-dir"]
 	if authenticate {
-		return fakeLogin(dir, opts["proxy"])
+		return fakeNativeLogin(dir, opts["proxy"])
 	}
 	return fakeService(dir, opts)
 }
 
-func has(dir, name string) bool { _, err := os.Stat(filepath.Join(dir, name)); return err == nil }
-
-func fakeLogin(dir, proxy string) int {
+func fakeNativeLogin(dir, proxy string) int {
 	sc := bufio.NewScanner(os.Stdin)
 	if !sc.Scan() {
 		fmt.Println(`{"event":"authResult","ok":false,"reason":"missing credentials JSON on stdin"}`)
@@ -87,12 +92,6 @@ func fakeLogin(dir, proxy string) int {
 		fmt.Fprintln(os.Stderr, "[WARN] auth error: code=-5000, message=bad password")
 		fmt.Println(`{"event":"authResult","ok":false,"reason":"bad password"}`)
 		return 1
-	case strings.Contains(user, "notokens"):
-		fmt.Printf("{\"event\":\"authResult\",\"ok\":true,\"account\":%q,\"region\":\"us\"}\n", user)
-		return 0
-	case strings.Contains(user, "hang"):
-		time.Sleep(5 * time.Minute)
-		return 124
 	case strings.Contains(user, "2fa"):
 		_ = os.Remove(filepath.Join(dir, "2fa.txt"))
 		fmt.Println(`{"event":"twoFactorRequired","challenge":"1","timeoutSeconds":180}`)
@@ -120,8 +119,73 @@ func fakeLogin(dir, proxy string) int {
 	}
 	_ = os.WriteFile(filepath.Join(dir, "STOREFRONT_ID"), []byte(region), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "MUSIC_TOKEN"), []byte("music-"+user), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "APPLE_ID"), []byte(user+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "token_cache.json"), []byte(`{"storefront_id":"`+region+`","music_token":"music-`+user+`"}`), 0o644)
 	fmt.Printf("{\"event\":\"authResult\",\"ok\":true,\"account\":%q,\"region\":%q}\n", user, region)
-	fmt.Fprintln(os.Stderr, "[INFO] login complete, exiting")
+	return 0
+}
+
+func fakeLite(args []string) int {
+	opts := map[string]string{}
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--code-from-file":
+			opts["code-from-file"] = "1"
+		default:
+			if i+1 < len(args) {
+				opts[strings.TrimPrefix(args[i], "--")] = args[i+1]
+				i++
+			}
+		}
+	}
+	cwd, _ := os.Getwd()
+	dir := filepath.Join(cwd, "rootfs", opts["base-dir"])
+	if login, ok := opts["login"]; ok {
+		return fakeLogin(dir, opts["base-dir"], login, opts["proxy"])
+	}
+	return fakeService(dir, opts)
+}
+
+func has(dir, name string) bool { _, err := os.Stat(filepath.Join(dir, name)); return err == nil }
+
+func fakeLogin(dir, baseDir, cred, proxy string) int {
+	user, _, _ := strings.Cut(cred, ":")
+	fmt.Println("[INFO] wrapper-lite login mode")
+	if proxy != "" {
+		_ = os.WriteFile(filepath.Join(dir, "login-proxy"), []byte(proxy), 0o644)
+	}
+	switch {
+	case strings.Contains(user, "fail"):
+		fmt.Println("[WARN] auth error: code=-5000, message=bad password")
+		return 1
+	case strings.Contains(user, "notokens"):
+		return 0
+	case strings.Contains(user, "hang"):
+		time.Sleep(5 * time.Minute)
+		return 1
+	case strings.Contains(user, "2fa"):
+		fmt.Fprintf(os.Stderr, "[WARN] Enter your 2FA code into %s/2fa.txt\n", baseDir)
+		code := ""
+		for range 200 {
+			if raw, err := os.ReadFile(filepath.Join(dir, "2fa.txt")); err == nil {
+				code = strings.TrimSpace(string(raw))
+				_ = os.Remove(filepath.Join(dir, "2fa.txt"))
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if code != "123456" {
+			fmt.Println("[WARN] 2FA code timeout (60s), aborting login")
+			return 1
+		}
+	}
+	region := "us"
+	if i := strings.Index(user, "region-"); i >= 0 {
+		region = user[i+7 : i+9]
+	}
+	_ = os.WriteFile(filepath.Join(dir, "STOREFRONT_ID"), []byte(region), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "MUSIC_TOKEN"), []byte("music-"+user), 0o644)
+	fmt.Println("[INFO] login complete, exiting")
 	if strings.Contains(user, "late") {
 		time.Sleep(2 * time.Second)
 	}
