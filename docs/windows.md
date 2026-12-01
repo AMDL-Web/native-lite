@@ -799,17 +799,69 @@ Regression test: `recovery/tests/thread_lifecycle_smoke.c` (built as
 detached/joined churn threads plus 64 deliberately unreaped joinable threads
 through the hook table and asserts `GetProcessHandleCount` does not grow; it
 also checks the attr round-trip, join return values, join-of-detached EINVAL
-and the TLS destructor firing once.  Cross-compiled with mingw-w64 the suite
-passes under Wine (handle counts are stubbed to 0 there, so the handle
-assertions need a real Windows run); on Windows the DLL and test sit beside
-each other in the runtime directory.
+and the TLS destructor firing once.
+
+### 7b. The second half: winpthread's detached path leaks one handle per thread (2026-12-01)
+
+Real-Windows verification of the first fix showed the handle leak persisted
+1:1 per thread — but *so did a bare winpthread control experiment*, no shim
+involved.  On MSYS2 UCRT64 (winpthreads 14, gcc 16.2), 100 detached
+`pthread_create`+exit cycles raise `GetProcessHandleCount` by exactly 100
+while the thread count returns to baseline; the same test with raw
+`_beginthreadex` whose handle is closed at creation is flat (68 → 68), as is
+the joinable+join path.  Since the guest's short-lived threads are
+overwhelmingly detached-in-intent, winpthread's detached path alone is enough
+to explain the per-request cost even with perfect shim attr translation.
+
+The shim therefore owns the whole pthread backend now:
+
+- guest threads are raw `_beginthreadex` threads whose HANDLE is closed the
+  moment creation succeeds (the measured handle-clean pattern);
+- join/detach/zombie POSIX semantics stay in the shim registry (a zombie is
+  only a malloc'd record, as on Linux);
+- pthread keys are shim-owned slots — a global key table plus a per-thread
+  TLS value array — so `getspecific`/`setspecific` and the SysV destructor
+  sweep no longer touch winpthread internals at all;
+- `pthread_attr` hooks implement a shim mini-layout (detachstate + stacksize)
+  instead of writing winpthread fields into the guest's 56-byte bionic blob.
+
+The host side had the same shape of bug: `run_guest_bounded` detached one
+`std::thread` per *served guest call* even on success — one handle per
+request by itself.  It now joins the finished worker; only the dying-process
+timeout path still detaches, and that process is exiting anyway.
+
+### 7c. Real-Windows verification (2026-12-01, z16 / Windows 11 26200)
+
+`thread-lifecycle-smoke.exe` on the rebuilt runtime:
+
+```text
+info  churn handles 92 -> 92        (was 92 -> 492 before the fix)
+info  zombie handles 92 -> 92       (was 492 -> 556)
+PASS (0 failures in 214 checks)
+```
+
+`auth-fake-sdk-tests.exe`: all 6 login/2FA scenarios pass unchanged — the new
+pthread backend does not perturb the Apple guest runtime.
+
+`handle-budget.ps1` against a live session, before → after:
+
+| phase | before (§7) | after this fix |
+| --- | --- | --- |
+| idle 90 s | +0 handles | +0 handles |
+| `/status` × 200 | +3 (0.015/req) | +3 (0.015/req) |
+| `/key` × 30 | **+222 (7.4/req)**, RSS never settles | **+17 (0.57/req, and ~14 of them are the one-time first-call FairPlay context)**, RSS 236 → 254 → **238 (settles)** |
+| `/m3u8` × 60 | **+481 (8.0/req)**, RSS +120 KB/req | **+0 (0.00/req)**, 60/60 success, settle flat |
+
+Per-request handle growth is gone (≤0.1/req amortized vs 7.4–8.0 before),
+and RSS now falls back when the process goes idle instead of ratcheting.
+The residual one-time first-`/key` cost (~14 handles) is the FairPlay licence
+setup, not per-request churn; whether it can be released with the key context
+is a separate question.
 
 What is deliberately **not** changed: CRT fd/pipe bookkeeping (already closed
 through `_sysv_close`), the synthetic socket table (already `closesocket`ed in
-`_net_close`), and the per-`std::thread` host wrapper threads (host CRT,
-no leak).  Re-run `handle-budget.ps1` on Windows to confirm the `/key` and
-`/m3u8` phases are now flat; the supervisor restart contract remains the
-correct answer for a wedged guest, independent of this fix.
+`_net_close`).  The supervisor restart contract remains the correct answer
+for a wedged guest, independent of this fix.
 
 ### 8. Status after this phase
 
