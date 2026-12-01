@@ -1,5 +1,9 @@
 # macOS native-lite research log
 
+The entries below describe historical builds. For current HTTP routes see the
+[native backend contract](native-backend.md). The sample-decryption HTTP route
+was retired in PR #4.
+
 Owner: macOS/Apple-silicon worker. Scope: `macos/` plus shared notes in `common/` when needed.
 
 ## Ground rules observed
@@ -800,7 +804,7 @@ works with no extra arguments; the contract is `--serve`, readiness is
 
 Residual risks (unchanged or newly measured):
 
-- arm64 `/key` is still unsupported; clients must use `/decrypt-sample`.
+- At this milestone, arm64 clients still used the former sample endpoint.
 - A very high license-acquisition rate (LRU=1 stress) makes Apple reject the
   guest with the upstream `SVError: Invalid CKC error` abort (exit 134, not
   124). Keep `NATIVE_KD_LRU` at least the number of concurrent lanes and let
