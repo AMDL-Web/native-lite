@@ -231,9 +231,17 @@ jobs:
           # Run host unit tests that require no Apple account or session.
           "$RT/auth-fake-sdk-tests.exe"
           "$RT/abort-recovery-tests.exe"
+          # Run the real-Windows guest pthread handle-budget & key-0 isolation smoke test.
+          (cd "$RT" && ./thread-lifecycle-smoke.exe)
 
           # Fetch and slim the 22 checksum-pinned Android x86_64 libraries + libdl.so stub.
           python3 windows/scripts/fetch-wrapper-lib64.py "$RT/rootfs/system/lib64"
+
+          # Run the real-Android-.so guest runtime smoke test (loads libCoreFP,
+          # libstoreservicescore, libandroidappmusic, libdispatch, libc.so and
+          # exercises real guest thread exit + TLS destructor sweeps with zero
+          # Apple credentials).
+          (cd "$RT" && ./guest-runtime-smoke.exe "$RT")
 
           NATIVE_PACKAGE_RUNTIME_ONLY=1 UCRT_BIN=/ucrt64/bin \
             bash windows/scripts/package-windows-amd64.sh "$WORK" "$RT" "$PKG"

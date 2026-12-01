@@ -168,6 +168,13 @@ g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" -I"$SRC_ROOT/native/x64" \
 gcc -O1 -static \
   "$SRC_ROOT/third_party/libhybris-win/recovery/tests/thread_lifecycle_smoke.c" \
   -o "$RUNTIME_ROOT/thread-lifecycle-smoke.exe"
+# Credentialless real-Android-.so smoke test: loads the full pinned Android
+# runtime stack via libdrm_client.dll and exercises real libdispatch + bionic
+# libc.so TLS destructor sweeps on exiting guest threads.
+gcc -O1 -static \
+  "$SRC_ROOT/third_party/libhybris-win/recovery/tests/guest_runtime_smoke.c" \
+  "${STACK_FLAGS[@]}" \
+  -o "$RUNTIME_ROOT/guest-runtime-smoke.exe"
 g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" \
   "$SRC_ROOT/decrypt_sample_harness.cpp" \
   -lws2_32 -lwinpthread "${STACK_FLAGS[@]}" \
