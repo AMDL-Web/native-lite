@@ -40,7 +40,7 @@ $sw = [Diagnostics.Stopwatch]::StartNew()
 for ($i=1; $i -le 200; $i++) { try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Uri "http://127.0.0.1:$Port/status" | Out-Null } catch { } }
 $sw.Stop(); Write-Output ("200 status requests in " + $sw.ElapsedMilliseconds + " ms")
 Snap 'afterStatus'
-Write-Output '--- phase 3: 30 x /key + 60 x /decrypt-sample (guest work) ---'
+Write-Output '--- phase 3: 30 x /key (guest work) ---'
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $uri = [uri]::EscapeDataString('skd://itunes.apple.com/p1494587610/c6')
 for ($i=1; $i -le 30; $i++) { try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri ("http://127.0.0.1:$Port/key?adamId=1720704575&uri=" + $uri) | Out-Null } catch { } }

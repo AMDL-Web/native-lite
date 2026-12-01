@@ -1,5 +1,9 @@
 # native-lite Linux x86_64 research log
 
+The entries below describe historical builds. For current HTTP routes see the
+[native backend contract](native-backend.md). The sample-decryption HTTP route
+was retired in PR #4.
+
 Scope: load the x86_64 Android libraries from `wrapper/rootfs/system/lib64` in a normal glibc process on `rog-ts` (Arch/Omarchy, x86_64, glibc 2.44), without chroot, user namespaces or proot. Remote work stays under `~/native-lite-test/` (0700). No system packages are installed.
 
 ## Starting point
@@ -536,7 +540,7 @@ cached 244-byte music token.
 ### `/decrypt-sample` — missing on Linux, now implemented and verified
 
 The Linux backend never had this endpoint (macOS and Windows did), although
-`docs/native-backend.md` requires it on every platform. Added:
+the contract at the time required it on every platform. That build added:
 
 - `drm_lib_decrypt_sample(adam_id, uri, sample, size)` in
   `third_party/adam-drm/native/drm_lib.c`: opens (or reuses) the key context for

@@ -1,10 +1,7 @@
 # Native backend API contract
 
-This document describes the HTTP interface that the native macOS arm64 and
-Linux x86_64 backends should expose, and the integration changes needed in
-`amcore-go/amhelper` and `amcore-go/wrapperhost`. It is written so the two
-platform workers converge on one contract rather than inventing backend-specific
-APIs.
+This contract covers the per-account native service on Linux x86_64, Windows
+x86_64, and macOS arm64.
 
 ## Process model
 
@@ -25,10 +22,10 @@ place.
 All successful responses use wrapper-lite's envelope:
 
 ```json
-{"code":0,"data":{...}}
+{"code":0,"msg":"SUCCESS","data":{}}
 ```
 
-Failures use `{"code":<nonzero>,"message":"..."}`. Secret values (tokens,
+Failures use `{"code":<nonzero>,"msg":"..."}`. Secret values (tokens,
 licenses, templates, signed URLs) are returned only over the loopback API and
 must never be logged.
 
@@ -42,8 +39,7 @@ These routes must keep the same query/body/response shape as wrapper-lite:
 - `GET /lyrics?adamId=<id>&language=<lang>&syllable=<bool>&script=<script>`
 - `GET /webplayback?adamId=<id>`
 - `POST /license`
-- `GET /key?adamId=<id>&uri=<skd uri>` when the platform can produce a Temari
-  template in the x86 layout
+- `GET /key?adamId=<id>&uri=<skd uri>`
 
 Storefront normalization is part of the contract. Android session state stores
 values such as `143465-2,31`; web API calls need the two-letter storefront
@@ -60,6 +56,7 @@ existing `regions` and `name` members:
 ```json
 {
   "code": 0,
+  "msg": "SUCCESS",
   "data": {
     "regions": ["cn"],
     "name": "",

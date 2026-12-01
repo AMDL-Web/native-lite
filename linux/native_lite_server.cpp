@@ -28,13 +28,13 @@
 #include "third_party/cJSON.h"
 #include "third_party/adam-drm/native/drm_lib.h"
 #include "native_apple_api.h"
-#include "logger.h"
+#include "../common/logger.h"
 #include "absolute_path.h"
 
 #ifndef CPPHTTPLIB_THREAD_POOL_COUNT
 #define CPPHTTPLIB_THREAD_POOL_COUNT 8
 #endif
-#include "httplib.h"
+#include "../common/httplib.h"
 
 typedef int (*backend_init_fn)(const char *, const char *, const char *);
 typedef int (*drm_init_fn)(const drm_lib_config_t *);
@@ -230,7 +230,7 @@ static bool guest_call_with_recovery_retry(const char *what, Fn fn, int timeout_
     return ran && ok;
 }
 
-#include "storefront_ids.inc"
+#include "../common/storefront_ids.inc"
 
 static std::string read_trimmed(const std::string &path) {
     std::ifstream f(path);

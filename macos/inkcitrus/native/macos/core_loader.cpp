@@ -245,6 +245,8 @@ linker::init();std::unordered_map<std::string,void*> libc={
  lastStage="account_tokens";native_auth_stage(lastStage);
  NativeTokens tokens;ok=native_account_tokens(core,base,{context.obj,context.control},tokens)&&save_native_tokens(argv[4],tokens);
  }
+ if(ok && std::string(argv[3])=="--authenticate" && !save_native_account_name(argv[4],username.data()))
+  std::fprintf(stderr,"[WARN] failed to save account name\n");
  clear_memory(password.data(),password.size());clear_memory(username.data(),username.size());
  native_auth_finish();native_auth_result(outcome,ok,lastStage,argv[4]);
  if((ok||outcome.accepted) && std::string(argv[3])=="--license-probe"){

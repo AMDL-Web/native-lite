@@ -1,6 +1,6 @@
 #include "native_apple_api.h"
 #include "cJSON.h"
-#include "logger.h"
+#include "../common/logger.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>

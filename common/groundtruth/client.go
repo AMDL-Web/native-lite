@@ -24,7 +24,7 @@ import (
 // Envelope is wrapper-lite's response shape.
 type Envelope struct {
 	Code int             `json:"code"`
-	Msg  string          `json:"message"`
+	Msg  string          `json:"msg"`
 	Data json.RawMessage `json:"data"`
 }
 

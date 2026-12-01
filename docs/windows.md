@@ -1,5 +1,9 @@
 # native-lite Windows x64 research log
 
+The entries below describe historical builds. For current HTTP routes see the
+[native backend contract](native-backend.md). The sample-decryption HTTP route
+was retired in PR #4.
+
 Scope: load the x86_64 Android libraries from `wrapper/rootfs/system/lib64` in a native Windows x64 process on `z16` (Windows 11/NT 10.0.26200, i7-11800H), without WSL/VM/QEMU. WSL is used only for SSH scripting and file transfer. Remote work stays under `C:\Users\LYJW\native-lite-test\` (private test area); no admin-only tooling, firewall, service, or system setting is touched.
 
 ## Starting point
@@ -35,7 +39,7 @@ Build status at this point: still iterating; no runtime milestone has been claim
 
 ## Linux/macOS constraints carried into the Windows work
 
-- Follow `docs/native-backend.md`: wrapper-lite-compatible endpoints plus `/decrypt-sample`; `/key` may only be exposed if the captured x86 template decrypts real samples byte-for-byte through Go Temari.
+- The initial milestone included the former sample endpoint; `/key` may only be exposed if the captured x86 template decrypts real samples byte-for-byte through Go Temari.
 - Device identity must be exactly `Music/5.0.2/Android/10/Pixel 8/7663314` plus the copied session's Android ID.
 - The copied session is secret, lives only under `C:\Users\LYJW\native-lite-test\session`, is never printed/logged/committed, and will be moved to the Recycle Bin at the end.
 - Linux shows that basic loading is not enough: object-layout mistakes become hangs in Android `URLRequest::run`/lease. Every FairPlay/network call needs serialization and eventually a watchdog.
