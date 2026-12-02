@@ -77,31 +77,62 @@ if [ -d "$RUNTIME_ROOT/rootfs/data" ]; then
   cp -a "$RUNTIME_ROOT/rootfs/data/." "$OUT_DIR/rootfs/data/" 2>/dev/null || true
 fi
 
+COMMIT=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)
+FULL_COMMIT=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
+
 # Notices.  Shipping third-party binaries without them is not acceptable, so a
-# package without the license files fails rather than silently dropping them.
+# package missing any required license file fails rather than silently dropping it.
 notices=0
-for f in "$SHARED_TP/LICENSE.Adam" \
-         "$SRC_ROOT/third_party/THIRD_PARTY.md" \
-         "$SHARED_TP/dobby/LICENSE" \
-         "$SHARED_TP/libhybris-win/LICENSE.Apache2" \
-         "$SHARED_TP/libhybris-win/LICENSE.BSD-2" \
-         "$SHARED_TP/libhybris-win/LICENSE.BSD-3" \
-         "$SHARED_TP/libhybris-win/LICENSE.BSD-4" \
-         "$SHARED_TP/libhybris-win/LICENSE.ISC" \
-         "$SHARED_TP/libhybris-win/LICENSE.LGPLv21" \
-         "$SHARED_TP/libhybris-win/LICENSE.MIT"; do
-  if [ -f "$f" ]; then
-    cp -f "$f" "$OUT_DIR/notices/$(basename "$f")"
-    notices=$((notices + 1))
-  fi
+copy_notice() {
+  local src="$1"
+  local dst_name="$2"
+  [ -f "$src" ] || { echo "missing required license/notice: $src" >&2; exit 2; }
+  cp -f "$src" "$OUT_DIR/notices/$dst_name"
+  notices=$((notices + 1))
+}
+
+copy_notice "$REPO_ROOT/LICENSE" "LICENSE"
+copy_notice "$SHARED_TP/THIRD_PARTY.md" "THIRD_PARTY.md"
+copy_notice "$SHARED_TP/LICENSE.Adam" "LICENSE.Adam"
+copy_notice "$SHARED_TP/LICENSE.cJSON" "LICENSE.cJSON"
+copy_notice "$SHARED_TP/LICENSE.cpp-httplib" "LICENSE.cpp-httplib"
+copy_notice "$SHARED_TP/dobby/LICENSE" "LICENSE.Dobby"
+for lic in \
+  LICENSE.Apache2 \
+  LICENSE.BSD-2 \
+  LICENSE.BSD-3 \
+  LICENSE.BSD-4 \
+  LICENSE.GPL3 \
+  LICENSE.ISC \
+  LICENSE.LGPLv21 \
+  LICENSE.MIT; do
+  copy_notice "$SHARED_TP/libhybris-win/$lic" "$lic"
 done
-[ "$notices" -ge 3 ] || { echo "expected at least three third-party notices, copied $notices" >&2; exit 2; }
 cp -f "$SHARED_TP/dobby/VERSION.native-lite" "$OUT_DIR/notices/Dobby.VERSION.native-lite" 2>/dev/null || true
+
+WRAPPER_PIN=$(sed -n 's/^DEFAULT_WRAPPER_REF = "\([^"]*\)"$/\1/p' "$SRC_ROOT/scripts/fetch-wrapper-lib64.py" | head -n1)
+cat > "$OUT_DIR/notices/PINS.txt" <<PINS
+Source repository: https://github.com/AMDL-Web/native-lite @ ${FULL_COMMIT}
+LGPL-2.1 compliance: libhybris-core.dll and hybris-linker/q.so are built as
+separate dynamically linked libraries from third_party/libhybris-win/ and may
+be rebuilt and replaced independently. Complete corresponding source code is
+available at the repository and commit above.
+
+MinGW-w64 / GCC runtime DLLs (libstdc++-6.dll, libgcc_s_seh-1.dll,
+libwinpthread-1.dll): redistributed from MSYS2 UCRT64 under GPL-3.0 with the
+GCC Runtime Library Exception 3.1 (libstdc++/libgcc) and MIT/BSD (winpthreads).
+
+Android x86_64 runtime pins: https://github.com/AMDL-Web/wrapper @ ${WRAPPER_PIN:-unknown}
+See windows/scripts/fetch-wrapper-lib64.py for the exact SHA-256 lock list.
+The Android Apple libraries are proprietary runtime dependencies and are not
+covered by the open-source AGPL-3.0/MIT/Apache-2.0/LGPL-2.1 notices.
+PINS
 
 # The server's own usage text and a supervisor-facing readme.
 cp -f "$SRC_ROOT/scripts/PACKAGE-README.md" "$OUT_DIR/README.md"
 printf '%s\n' \
   "native-lite Windows x64 package" \
+  "commit: $COMMIT" \
   "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   "source: windows/ (this repository)" > "$OUT_DIR/VERSION.txt"
 

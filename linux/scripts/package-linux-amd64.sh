@@ -163,44 +163,59 @@ for stub in libandroid.so libOpenSLES.so libdl.so; do
   install -m 755 "$BUILD_RUNTIME/rootfs/system/lib64/$stub" "$DEST/rootfs/system/lib64/$stub"
 done
 
+COMMIT=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)
+FULL_COMMIT=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
+
 notices=0
-for f in \
-  "$SHARED_TP/LICENSE.Adam" \
-  "$SRC_ROOT/third_party/THIRD_PARTY.md" \
-  "$SHARED_TP/dobby/LICENSE" \
-  "$SHARED_TP/libhybris-win/LICENSE.Apache2" \
-  "$SHARED_TP/libhybris-win/LICENSE.BSD-2" \
-  "$SHARED_TP/libhybris-win/LICENSE.BSD-3" \
-  "$SHARED_TP/libhybris-win/LICENSE.BSD-4" \
-  "$SHARED_TP/libhybris-win/LICENSE.GPL3" \
-  "$SHARED_TP/libhybris-win/LICENSE.ISC" \
-  "$SHARED_TP/libhybris-win/LICENSE.LGPLv21" \
-  "$SHARED_TP/libhybris-win/LICENSE.MIT"; do
-  if [ -f "$f" ]; then
-    cp -f "$f" "$DEST/notices/$(basename "$f")"
-    notices=$((notices + 1))
-  fi
+copy_notice() {
+  local src="$1"
+  local dst_name="$2"
+  [ -f "$src" ] || { echo "missing required license/notice: $src" >&2; exit 2; }
+  cp -f "$src" "$DEST/notices/$dst_name"
+  notices=$((notices + 1))
+}
+
+copy_notice "$REPO_ROOT/LICENSE" "LICENSE"
+copy_notice "$SHARED_TP/THIRD_PARTY.md" "THIRD_PARTY.md"
+copy_notice "$SHARED_TP/LICENSE.Adam" "LICENSE.Adam"
+copy_notice "$SHARED_TP/LICENSE.cJSON" "LICENSE.cJSON"
+copy_notice "$SHARED_TP/LICENSE.cpp-httplib" "LICENSE.cpp-httplib"
+copy_notice "$SHARED_TP/dobby/LICENSE" "LICENSE.Dobby"
+for lic in \
+  LICENSE.Apache2 \
+  LICENSE.BSD-2 \
+  LICENSE.BSD-3 \
+  LICENSE.BSD-4 \
+  LICENSE.GPL3 \
+  LICENSE.ISC \
+  LICENSE.LGPLv21 \
+  LICENSE.MIT; do
+  copy_notice "$SHARED_TP/libhybris-win/$lic" "$lic"
 done
-[ "$notices" -ge 3 ] || { echo "expected third-party notices, copied $notices" >&2; exit 2; }
 cp -f "$SHARED_TP/dobby/VERSION.native-lite" "$DEST/notices/Dobby.VERSION.native-lite" 2>/dev/null || true
 cp -f "$LOCK" "$DEST/notices/runtime-lock.json"
 
-python3 - "$LOCK" "$DEST/notices/PINS.txt" <<'PY'
+python3 - "$LOCK" "$DEST/notices/PINS.txt" "$FULL_COMMIT" <<'PY'
 import json, sys
 from pathlib import Path
 lock = json.loads(Path(sys.argv[1]).read_text())
 repo = lock.get("sourceRepo", "AMDL-Web/wrapper")
 commit = lock["sourceCommit"]
+native_commit = sys.argv[3]
 Path(sys.argv[2]).write_text(
+    f"Source repository: https://github.com/AMDL-Web/native-lite @ {native_commit}\n"
+    "LGPL-2.1 compliance: libhybris-core.so and hybris-linker/q.so are built as\n"
+    "separate dynamically linked libraries from third_party/libhybris-win/ and may\n"
+    "be rebuilt and replaced independently. Complete corresponding source code is\n"
+    "available at the repository and commit above.\n\n"
     f"Android x86_64 runtime pins: https://github.com/{repo} @ {commit}\n"
     f"Locked libraries ({len(lock['libraries'])}): see runtime-lock.json\n"
-    "Host stubs (libandroid.so, libOpenSLES.so, libdl.so): built from third_party/adam-drm/stubs/\n"
+    "Host stubs (libandroid.so, libOpenSLES.so, libdl.so): built from linux/third_party/adam-drm/stubs/\n"
     "The Android Apple libraries are proprietary runtime dependencies and are not\n"
-    "covered by the open-source MIT/Apache-2.0/LGPL-2.1 notices.\n"
+    "covered by the open-source AGPL-3.0/MIT/Apache-2.0/LGPL-2.1 notices.\n"
 )
 PY
 
-COMMIT=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)
 LIB_COUNT=$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["libraries"]))' "$LOCK")
 {
   echo "native-lite Linux x86_64"
