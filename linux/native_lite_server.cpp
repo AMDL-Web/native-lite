@@ -28,7 +28,7 @@
 #include <vector>
 #include <unistd.h>
 
-#include "third_party/cJSON.h"
+#include "cJSON.h"
 #include "third_party/adam-drm/native/drm_lib.h"
 #include "native_apple_api.h"
 #include "../common/cli_v2.hpp"

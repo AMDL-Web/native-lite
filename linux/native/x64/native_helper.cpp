@@ -1,5 +1,5 @@
-#include "../../third_party/cJSON.h"
-#include "../../third_party/drm_types.h"
+#include "../../../third_party/cJSON.h"
+#include "../../../third_party/drm_types.h"
 #include "../../third_party/adam-drm/native/mygo_diagnostics.h"
 #include <cstdio>
 #include <cstdlib>

@@ -13,6 +13,7 @@ on:
   pull_request:
     paths:
       - 'common/**'
+      - 'third_party/**'
       - 'linux/**'
       - 'macos/**'
       - 'windows/**'
@@ -64,7 +65,7 @@ jobs:
             exit 0
           fi
           if [ -n "$(git diff --name-only "$BEFORE_SHA..$COMMIT_SHA" -- \
-            common linux macos windows .github/workflows/release.yml)" ]; then
+            common third_party linux macos windows .github/workflows/release.yml)" ]; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           else
             echo "No runtime source changes in $BEFORE_SHA..$COMMIT_SHA; skipping build."

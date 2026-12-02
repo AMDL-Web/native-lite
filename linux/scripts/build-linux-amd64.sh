@@ -4,6 +4,8 @@
 set -euo pipefail
 
 SRC_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+REPO_ROOT="$(cd "$SRC_ROOT/.." && pwd)"
+SHARED_TP="$REPO_ROOT/third_party"
 WORK_ROOT="${1:-$SRC_ROOT/build/linux-amd64}"
 RUNTIME_ROOT="${2:-$SRC_ROOT/runtime/linux-amd64}"
 
@@ -27,17 +29,17 @@ echo "[build] runtime: $RUNTIME_ROOT"
 
 # The upstream build script is a Linux/Windows validation script with fixed
 # /tmp output paths.  Instantiate a copy with all outputs under WORK_ROOT.
-python3 - "$SRC_ROOT" "$HYBRIS_BUILD" "$LINKER_BUILD" "$WORK_ROOT" <<'PY'
+python3 - "$SHARED_TP" "$HYBRIS_BUILD" "$LINKER_BUILD" "$WORK_ROOT" <<'PY'
 from pathlib import Path
 import sys
-src_root = Path(sys.argv[1])
+shared_tp = Path(sys.argv[1])
 hybris_build = sys.argv[2]
 linker_build = sys.argv[3]
 work_root = sys.argv[4]
-source = src_root / 'third_party/libhybris-win/build-and-test-x86_64.sh'
+source = shared_tp / 'libhybris-win/build-and-test-x86_64.sh'
 text = source.read_text(encoding='utf-8')
 text = text.replace('ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"',
-                    f'ROOT="{src_root}/third_party/libhybris-win"')
+                    f'ROOT="{shared_tp}/libhybris-win"')
 text = text.replace('BUILD="/tmp/hybris-x86_64-build"', f'BUILD="{hybris_build}"')
 text = text.replace('/tmp/hybris-linker', linker_build)
 text = text.replace('g++ -shared -fPIC -o ', "g++ -shared -fPIC -Wl,-rpath,'$ORIGIN' -o ")
@@ -91,7 +93,7 @@ cp -f "$LINKER_BUILD/q.so" "$RUNTIME_ROOT/hybris-linker/q.so"
 # source is vendored under third_party/dobby; native CMake needs explicit
 # system/processor values because the project reads them before project().
 DOBBY_BUILD="$WORK_ROOT/dobby"
-cmake -S "$SRC_ROOT/third_party/dobby" -B "$DOBBY_BUILD" \
+cmake -S "$SHARED_TP/dobby" -B "$DOBBY_BUILD" \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
   -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
   -DDOBBY_GENERATE_SHARED=OFF -DDOBBY_DEBUG=OFF >/dev/null
@@ -145,7 +147,7 @@ ${CXX:-c++} -shared -Wl,-rpath,'$ORIGIN' -o "$RUNTIME_ROOT/libdrm_client.so" "${
 
 # Build the JSON-lines native helper used for probe/session/decrypt milestones.
 mkdir -p "$WORK_ROOT/helper"
-${CC:-cc} -O2 -c "$SRC_ROOT/third_party/cJSON.c" -o "$WORK_ROOT/helper/cjson.o"
+${CC:-cc} -O2 -c "$SHARED_TP/cJSON.c" -o "$WORK_ROOT/helper/cjson.o"
 ${CXX:-c++} -O2 -std=c++17 -Wl,-rpath,'$ORIGIN' \
   "$SRC_ROOT/native/x64/native_helper.cpp" "$WORK_ROOT/helper/cjson.o" \
   -ldl -lpthread -o "$RUNTIME_ROOT/native-helper"
@@ -155,7 +157,7 @@ ${CXX:-c++} -O2 -std=c++17 -I"$SRC_ROOT" -Wl,-rpath,'$ORIGIN' \
 ${CXX:-c++} -O2 -std=c++17 -Wl,-rpath,'$ORIGIN' \
   "$SRC_ROOT/m3u8_url_harness.cpp" -ldl -lpthread \
   -o "$RUNTIME_ROOT/m3u8-url-harness"
-${CXX:-c++} -O2 -std=c++17 -I"$SRC_ROOT" -I"$SRC_ROOT/third_party" -Wl,-rpath,'$ORIGIN' \
+${CXX:-c++} -O2 -std=c++17 -I"$SRC_ROOT" -I"$SHARED_TP" -Wl,-rpath,'$ORIGIN' \
   "$SRC_ROOT/native_lite_server.cpp" "$SRC_ROOT/native_apple_api.cpp" \
   "$WORK_ROOT/helper/cjson.o" -ldl -lpthread \
   -o "$RUNTIME_ROOT/native-lite-server"

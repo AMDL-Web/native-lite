@@ -1,5 +1,5 @@
 #include "native_apple_api.h"
-#include "arm-reference/cJSON.h"
+#include "cJSON.h"
 #include "logger.h"
 #include <cstdarg>
 #include <cstdio>

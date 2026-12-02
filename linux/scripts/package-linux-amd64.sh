@@ -31,6 +31,7 @@ fi
 
 SRC_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 REPO_ROOT="$(cd "$SRC_ROOT/.." && pwd)"
+SHARED_TP="$REPO_ROOT/third_party"
 LOCK="$SRC_ROOT/runtime-lock.json"
 BUILD_RUNTIME="$(cd "$1" && pwd)"
 ANDROID_ARG="$2"
@@ -164,24 +165,24 @@ done
 
 notices=0
 for f in \
-  "$SRC_ROOT/third_party/LICENSE.Adam" \
+  "$SHARED_TP/LICENSE.Adam" \
   "$SRC_ROOT/third_party/THIRD_PARTY.md" \
-  "$SRC_ROOT/third_party/dobby/LICENSE" \
-  "$SRC_ROOT/third_party/libhybris-win/LICENSE.Apache2" \
-  "$SRC_ROOT/third_party/libhybris-win/LICENSE.BSD-2" \
-  "$SRC_ROOT/third_party/libhybris-win/LICENSE.BSD-3" \
-  "$SRC_ROOT/third_party/libhybris-win/LICENSE.BSD-4" \
-  "$SRC_ROOT/third_party/libhybris-win/LICENSE.GPL3" \
-  "$SRC_ROOT/third_party/libhybris-win/LICENSE.ISC" \
-  "$SRC_ROOT/third_party/libhybris-win/LICENSE.LGPLv21" \
-  "$SRC_ROOT/third_party/libhybris-win/LICENSE.MIT"; do
+  "$SHARED_TP/dobby/LICENSE" \
+  "$SHARED_TP/libhybris-win/LICENSE.Apache2" \
+  "$SHARED_TP/libhybris-win/LICENSE.BSD-2" \
+  "$SHARED_TP/libhybris-win/LICENSE.BSD-3" \
+  "$SHARED_TP/libhybris-win/LICENSE.BSD-4" \
+  "$SHARED_TP/libhybris-win/LICENSE.GPL3" \
+  "$SHARED_TP/libhybris-win/LICENSE.ISC" \
+  "$SHARED_TP/libhybris-win/LICENSE.LGPLv21" \
+  "$SHARED_TP/libhybris-win/LICENSE.MIT"; do
   if [ -f "$f" ]; then
     cp -f "$f" "$DEST/notices/$(basename "$f")"
     notices=$((notices + 1))
   fi
 done
 [ "$notices" -ge 3 ] || { echo "expected third-party notices, copied $notices" >&2; exit 2; }
-cp -f "$SRC_ROOT/third_party/dobby/VERSION.native-lite" "$DEST/notices/Dobby.VERSION.native-lite" 2>/dev/null || true
+cp -f "$SHARED_TP/dobby/VERSION.native-lite" "$DEST/notices/Dobby.VERSION.native-lite" 2>/dev/null || true
 cp -f "$LOCK" "$DEST/notices/runtime-lock.json"
 
 python3 - "$LOCK" "$DEST/notices/PINS.txt" <<'PY'

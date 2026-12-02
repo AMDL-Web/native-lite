@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include "../../third_party/drm_types.h"
+#include "../../../third_party/drm_types.h"
 #include "../../third_party/adam-drm/native/mygo_diagnostics.h"
 #include <signal.h>
 #include <unistd.h>
