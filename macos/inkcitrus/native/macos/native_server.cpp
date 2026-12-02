@@ -10,7 +10,7 @@
 #include "../../../../common/process_stats.hpp"
 #include "../../../../common/token_refresh_scheduler.hpp"
 #include "../../../../common/httplib.h"
-#include "arm-reference/cJSON.h"
+#include "cJSON.h"
 #include <atomic>
 #include <cctype>
 #include <cerrno>

@@ -29,6 +29,7 @@ BUILD_DIR=$(cd "$1" && pwd)
 RUNTIME_ARG=$2
 OUT_ROOT=$3
 REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+SHARED_TP="$REPO_ROOT/third_party"
 INKCITRUS="$REPO_ROOT/macos/inkcitrus"
 LOCK="$INKCITRUS/native/macos/runtime-lock.json"
 PKG_NAME=native-lite-macos-arm64
@@ -126,16 +127,27 @@ done
 # Notices: project licence, third-party provenance, upstream pins and the
 # runtime checksum lock.  Apple's runtime libraries are proprietary and are
 # only placed here for a local, unredistributed test package.
-cp "$INKCITRUS/LICENSE" "$DEST/notices/LICENSE.native-lite"
-cp "$INKCITRUS/THIRD_PARTY.md" "$DEST/notices/THIRD_PARTY.md"
-for dep in android-linker mc-logger mc-epoll-shim; do
-  if [ -f "$INKCITRUS/native/$dep/LICENSE" ]; then
-    cp "$INKCITRUS/native/$dep/LICENSE" "$DEST/notices/LICENSE.$dep"
-  fi
+COMMIT=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)
+FULL_COMMIT=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
+
+cp "$REPO_ROOT/LICENSE" "$DEST/notices/LICENSE"
+cp "$INKCITRUS/LICENSE" "$DEST/notices/LICENSE.InkCitrus"
+cp "$SHARED_TP/THIRD_PARTY.md" "$DEST/notices/THIRD_PARTY.md"
+cp "$SHARED_TP/LICENSE.cJSON" "$DEST/notices/LICENSE.cJSON"
+cp "$SHARED_TP/LICENSE.cpp-httplib" "$DEST/notices/LICENSE.cpp-httplib"
+for dep in android-linker android-libc-shim mc-logger mc-epoll-shim mc-elf-header; do
+  for cand in LICENSE LICENSE.txt LICENSE.md COPYING; do
+    if [ -f "$INKCITRUS/native/$dep/$cand" ]; then
+      cp "$INKCITRUS/native/$dep/$cand" "$DEST/notices/LICENSE.$dep"
+      break
+    fi
+  done
 done
 cp "$INKCITRUS/native/macos/dependencies-lock.json" "$DEST/notices/dependencies-lock.json"
 cp "$LOCK" "$DEST/notices/runtime-lock.json"
 {
+  echo "Source repository: https://github.com/AMDL-Web/native-lite @ $FULL_COMMIT"
+  echo
   echo "Source pins (build-time checkouts, not shipped as sources):"
   python3 - "$INKCITRUS/native/macos/dependencies-lock.json" <<'PY'
 import json, sys
@@ -148,7 +160,6 @@ PY
   echo "redistribution by this project; this package is for local testing only."
 } > "$DEST/notices/PINS.txt"
 
-COMMIT=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)
 {
   echo "native-lite macOS arm64"
   echo "commit:  $COMMIT"

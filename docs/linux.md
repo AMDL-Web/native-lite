@@ -106,7 +106,7 @@ track-pre error: fresh requested
 - Ported wrapper-lite's refcounted `shared_ptr<HTTPMessage>` control-block layout. The original adam-drm code left libc++ refcounts zero, which explains the earlier `createMusicToken` core dumps when `URLRequest` copied/released the message.
 - Corrected host-side libc++ string encoding in `import.h`: short strings now use libc++ short-string mode and long strings encode a nonzero capacity. The old `cap=1` representation meant “long string with zero capacity”.
 - Added wrapper-manager compatibility to the native server: `--log-level` is accepted and playback/key calls are serialized at the HTTP boundary.
-- Added `linux/manager-native/`, a prototype copy of wrapper-manager with a new `-launcher native -native-runtime DIR` backend. It starts `DIR/native-lite-server` directly, keeps accounts in `data/instances`, passes host paths rather than `/data/instances/...` chroot paths, and skips payload/rootfs installation. `go test ./...` passes (`ok ... 11.985s`).
+- Added `linux/manager-native/`, a prototype copy of wrapper-manager with a new `-launcher native -native-runtime DIR` backend. It starts `DIR/native-lite-server` directly, keeps accounts in `data/instances`, passes host paths rather than `/data/instances/...` chroot paths, and skips payload/rootfs installation. `go test ./...` passes (`ok ... 11.985s`). *(Historical prototype; later removed once superseded by `amcore-go/wrapperhost`.)*
 
 ### Current blocking result
 

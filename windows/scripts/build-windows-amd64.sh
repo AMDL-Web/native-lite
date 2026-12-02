@@ -7,6 +7,8 @@
 set -euo pipefail
 
 SRC_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+REPO_ROOT="$(cd "$SRC_ROOT/.." && pwd)"
+SHARED_TP="$REPO_ROOT/third_party"
 WORK_ROOT="${1:-$SRC_ROOT/build/windows-amd64}"
 RUNTIME_ROOT="${2:-$SRC_ROOT/runtime/windows-amd64}"
 
@@ -30,15 +32,16 @@ printf '[build] source:  %s\n' "$SRC_ROOT"
 printf '[build] work:    %s\n' "$WORK_ROOT"
 printf '[build] runtime: %s\n' "$RUNTIME_ROOT"
 
-# Instantiate the upstream validation script beside the vendored source so its
-# ROOT resolution remains correct.  Redirect hard-coded /tmp outputs into the
+# Instantiate the upstream validation script inside WORK_ROOT so the vendored
+# source tree stays clean.  Redirect hard-coded /tmp outputs into the
 # caller-owned work directory and remove the optional Android-NDK fixture test
 # block: it is not needed for the real Apple-library runtime and the NDK is not
 # part of this user-level toolchain.
-HYBRIS_SRC="$SRC_ROOT/third_party/libhybris-win"
-INSTANTIATED="$HYBRIS_SRC/build-native-lite-instantiated.sh"
+HYBRIS_SRC="$SHARED_TP/libhybris-win"
+INSTANTIATED="$WORK_ROOT/build-native-lite-instantiated.sh"
 cp "$HYBRIS_SRC/build-and-test-x86_64.sh" "$INSTANTIATED"
 sed -i \
+  -e "s|^ROOT=.*|ROOT=\"$HYBRIS_SRC\"|" \
   -e "s|BUILD=\"/tmp/hybris-x86_64-build\"|BUILD=\"$HYBRIS_BUILD\"|" \
   -e "s|/tmp/hybris-linker|$LINKER_BUILD|g" \
   "$INSTANTIATED"
@@ -58,10 +61,7 @@ chmod +x "$INSTANTIATED"
 # Build q.so and libhybris-core (the output is a PE DLL despite the upstream
 # .so filename).  Do not set HYBRIS_ROOTFS here; runtime validation is done by
 # native-helper against the real pinned Android libraries.
-(
-  cd "$HYBRIS_SRC"
-  HYBRIS_LINKER_DIR="$LINKER_BUILD" bash "./$(basename "$INSTANTIATED")"
-)
+HYBRIS_LINKER_DIR="$LINKER_BUILD" bash "$INSTANTIATED"
 cp -f "$HYBRIS_BUILD/libhybris-core.so" "$RUNTIME_ROOT/libhybris-core.dll"
 cp -f "$LINKER_BUILD/q.so" "$RUNTIME_ROOT/hybris-linker/q.so"
 
@@ -69,7 +69,7 @@ cp -f "$LINKER_BUILD/q.so" "$RUNTIME_ROOT/hybris-linker/q.so"
 # reads system/processor before project(), so pass both explicitly.  Newer
 # CMake accepts this old project only with the compatibility floor below.
 DOBBY_BUILD="$WORK_ROOT/dobby"
-cmake -S "$SRC_ROOT/third_party/dobby" -B "$DOBBY_BUILD" \
+cmake -S "$SHARED_TP/dobby" -B "$DOBBY_BUILD" \
   -G "Unix Makefiles" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
@@ -104,7 +104,7 @@ COMMON_FLAGS=(
   -include sys/time.h
   -I"$SRC_ROOT/third_party/adam-drm"
   -I"$SRC_ROOT/third_party/adam-drm/native"
-  -I"$SRC_ROOT/third_party/dobby/include"
+  -I"$SHARED_TP/dobby/include"
   -I"$SRC_ROOT/native/x64"
 )
 objects=()
@@ -146,7 +146,7 @@ g++ -shared -o "$RUNTIME_ROOT/libdrm_client.dll" "${objects[@]}" \
 # frames do not emit Windows __chkstk guard probes.
 STACK_FLAGS=(-Xlinker --stack -Xlinker 16777216,8388608)
 mkdir -p "$WORK_ROOT/helper"
-gcc -O2 -c "$SRC_ROOT/third_party/cJSON.c" -o "$WORK_ROOT/helper/cjson.o"
+gcc -O2 -c "$SHARED_TP/cJSON.c" -o "$WORK_ROOT/helper/cjson.o"
 g++ -O2 -std=c++17 -static -pthread \
   "$SRC_ROOT/native/x64/native_helper.cpp" "$WORK_ROOT/helper/cjson.o" \
   -lws2_32 -lwinpthread "${STACK_FLAGS[@]}" \
@@ -174,13 +174,13 @@ g++ -O2 -std=c++17 -Wall -Wextra -Werror -static -pthread \
 # libhybris-core.dll and asserts detached/joined/unreaped-thread churn does
 # not grow the process handle count (docs/windows.md section 7 leak).
 gcc -O1 -static \
-  "$SRC_ROOT/third_party/libhybris-win/recovery/tests/thread_lifecycle_smoke.c" \
+  "$SHARED_TP/libhybris-win/recovery/tests/thread_lifecycle_smoke.c" \
   -o "$RUNTIME_ROOT/thread-lifecycle-smoke.exe"
 # Credentialless real-Android-.so smoke test: loads the full pinned Android
 # runtime stack via libdrm_client.dll and exercises real libdispatch + bionic
 # libc.so TLS destructor sweeps on exiting guest threads.
 gcc -O1 -static \
-  "$SRC_ROOT/third_party/libhybris-win/recovery/tests/guest_runtime_smoke.c" \
+  "$SHARED_TP/libhybris-win/recovery/tests/guest_runtime_smoke.c" \
   "${STACK_FLAGS[@]}" \
   -o "$RUNTIME_ROOT/guest-runtime-smoke.exe"
 g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" \
@@ -191,7 +191,7 @@ g++ -O2 -std=c++17 -static -pthread \
   "$SRC_ROOT/m3u8_url_harness.cpp" \
   -lws2_32 -lwinpthread "${STACK_FLAGS[@]}" \
   -o "$RUNTIME_ROOT/m3u8-url-harness.exe"
-g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" -I"$SRC_ROOT/third_party" \
+g++ -O2 -std=c++17 -static -pthread -I"$SRC_ROOT" -I"$SHARED_TP" \
   "$SRC_ROOT/native_lite_server.cpp" "$SRC_ROOT/native_apple_api.cpp" \
   "$WORK_ROOT/helper/cjson.o" \
   -lwinhttp -lws2_32 -lwinpthread "${STACK_FLAGS[@]}" \

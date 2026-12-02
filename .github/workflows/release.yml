@@ -13,6 +13,7 @@ on:
   pull_request:
     paths:
       - 'common/**'
+      - 'third_party/**'
       - 'linux/**'
       - 'macos/**'
       - 'windows/**'
@@ -64,7 +65,7 @@ jobs:
             exit 0
           fi
           if [ -n "$(git diff --name-only "$BEFORE_SHA..$COMMIT_SHA" -- \
-            common linux macos windows .github/workflows/release.yml)" ]; then
+            common third_party linux macos windows .github/workflows/release.yml)" ]; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           else
             echo "No runtime source changes in $BEFORE_SHA..$COMMIT_SHA; skipping build."
@@ -110,6 +111,16 @@ jobs:
             hybris-linker/q.so \
             rootfs/system/lib64/libCoreFP.so \
             rootfs/system/lib64/libdl.so \
+            notices/LICENSE \
+            notices/THIRD_PARTY.md \
+            notices/LICENSE.Adam \
+            notices/LICENSE.Dobby \
+            notices/LICENSE.cJSON \
+            notices/LICENSE.cpp-httplib \
+            notices/LICENSE.LGPLv21 \
+            notices/LICENSE.GPL3 \
+            notices/PINS.txt \
+            notices/runtime-lock.json \
             SHA256SUMS; do
             test -f "$STAGE/native-runtime/$rel" || { echo "missing $rel" >&2; exit 1; }
           done
@@ -169,6 +180,14 @@ jobs:
             native-lite-server \
             runtime/wrapper-main \
             runtime/libCoreFP.so \
+            notices/LICENSE \
+            notices/LICENSE.InkCitrus \
+            notices/THIRD_PARTY.md \
+            notices/LICENSE.cJSON \
+            notices/LICENSE.cpp-httplib \
+            notices/PINS.txt \
+            notices/dependencies-lock.json \
+            notices/runtime-lock.json \
             SHA256SUMS; do
             test -f "$STAGE/native-runtime/$rel" || { echo "missing $rel" >&2; exit 1; }
           done
@@ -264,6 +283,15 @@ jobs:
             libwinpthread-1.dll \
             rootfs/system/lib64/libCoreFP.so \
             rootfs/system/lib64/libdl.so \
+            notices/LICENSE \
+            notices/THIRD_PARTY.md \
+            notices/LICENSE.Adam \
+            notices/LICENSE.Dobby \
+            notices/LICENSE.cJSON \
+            notices/LICENSE.cpp-httplib \
+            notices/LICENSE.LGPLv21 \
+            notices/LICENSE.GPL3 \
+            notices/PINS.txt \
             SHA256SUMS; do
             test -f "$STAGE/native-runtime/$rel" || { echo "missing $rel" >&2; exit 1; }
           done
@@ -284,6 +312,67 @@ jobs:
           (cd "$OUT" && sha256sum native-runtime-windows-amd64.zip > native-runtime-windows-amd64.zip.sha256)
           (cd "$OUT" && sha256sum --check native-runtime-windows-amd64.zip.sha256)
           ls -lh "$OUT"
+
+      - name: Verify standalone Windows package under clean System32-only PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'win-stage\native-runtime'
+          $exe = Join-Path $stage 'native-lite-server.exe'
+          $cleanPath = Join-Path $env:SystemRoot 'System32'
+
+          # 1. Verify native-lite-server.exe starts cleanly with PATH stripped
+          #    to System32 only (no MSYS2 / MinGW / UCRT64 on PATH).
+          $psi = [System.Diagnostics.ProcessStartInfo]::new($exe, '--help')
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.Environment['PATH'] = $cleanPath
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          $outTask = $proc.StandardOutput.ReadToEndAsync()
+          $errTask = $proc.StandardError.ReadToEndAsync()
+          $proc.WaitForExit()
+          $stdout = $outTask.GetAwaiter().GetResult()
+          $stderr = $errTask.GetAwaiter().GetResult()
+          if ($proc.ExitCode -ne 0) {
+            throw "native-lite-server.exe --help failed under System32-only PATH (exit $($proc.ExitCode)): $stderr"
+          }
+          if ($stdout -notmatch '--runtime-dir' -or $stdout -notmatch '--authenticate') {
+            throw "unexpected --help output under System32-only PATH: $stdout"
+          }
+          Write-Host 'Verified native-lite-server.exe --help under System32-only PATH'
+
+          # 2. Verify all packaged host DLLs (including hybris-linker/q.so) load
+          #    with DLL search restricted strictly to the package directory and
+          #    System32, catching any missing MinGW/UCRT runtime DLL.
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class NativeDllProbe {
+            public const uint LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = 0x00000100;
+            public const uint LOAD_LIBRARY_SEARCH_USER_DIRS    = 0x00000400;
+            public const uint LOAD_LIBRARY_SEARCH_SYSTEM32     = 0x00000800;
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern IntPtr AddDllDirectory(string NewDirectory);
+          }
+          "@
+          $env:PATH = $cleanPath
+          $cookie = [NativeDllProbe]::AddDllDirectory($stage)
+          if ($cookie -eq [IntPtr]::Zero) {
+            throw "AddDllDirectory($stage) failed (Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+          }
+          $flags = [NativeDllProbe]::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR -bor [NativeDllProbe]::LOAD_LIBRARY_SEARCH_USER_DIRS -bor [NativeDllProbe]::LOAD_LIBRARY_SEARCH_SYSTEM32
+          foreach ($rel in @('libhybris-core.dll', 'libdrm_client.dll', 'hybris-linker\q.so')) {
+            $full = Join-Path $stage $rel
+            $h = [NativeDllProbe]::LoadLibraryExW($full, [IntPtr]::Zero, $flags)
+            if ($h -eq [IntPtr]::Zero) {
+              $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+              throw "Failed to load $rel under System32-only PATH (Win32 error $err)"
+            }
+            Write-Host "Loaded $rel cleanly under System32-only PATH"
+          }
 
       - uses: actions/upload-artifact@v4
         with:
