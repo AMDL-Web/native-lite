@@ -13,6 +13,7 @@
 
 #include <pthread.h>
 
+#include <atomic>
 #include <cerrno>
 #include <condition_variable>
 #include <cstdio>
@@ -22,14 +23,22 @@
 
 namespace {
 
+constexpr size_t kExpectedMinStackSize = 2u * 1024u * 1024u;
+
 struct Gate {
     std::mutex mutex;
     std::condition_variable cv;
     bool open = false;
+    std::atomic<size_t> minObservedStack{~size_t(0)};
 };
 
 void* worker(void* raw) {
     auto* gate = static_cast<Gate*>(raw);
+    size_t stackSize = pthread_get_stacksize_np(pthread_self());
+    size_t prev = gate->minObservedStack.load(std::memory_order_relaxed);
+    while (stackSize < prev &&
+           !gate->minObservedStack.compare_exchange_weak(prev, stackSize, std::memory_order_relaxed)) {
+    }
     std::unique_lock<std::mutex> lock(gate->mutex);
     gate->cv.wait(lock, [gate] { return gate->open; });
     return nullptr;
@@ -69,12 +78,14 @@ int main() {
 
     native_guest_thread_stats(&live, &peak, &total, &refusedCount);
     bool drained = live == 0;
-    bool pass = shapeOk && countersOk && drained;
+    size_t minStack = gate.minObservedStack.load(std::memory_order_relaxed);
+    bool stackOk = minStack >= kExpectedMinStackSize && minStack != ~size_t(0);
+    bool pass = shapeOk && countersOk && drained && stackOk;
 
     std::printf("{\"check\":\"guestThreadCap\",\"created\":%zu,\"refused\":%d,"
                 "\"otherErrors\":%d,\"live\":%u,\"peak\":%u,\"total\":%u,"
-                "\"refusedCounter\":%u,\"liveAfterJoin\":%u,\"pass\":%s}\n",
+                "\"refusedCounter\":%u,\"liveAfterJoin\":%u,\"minStackBytes\":%zu,\"pass\":%s}\n",
                 created.size(), refused, other, 8u, peak, total, refusedCount, live,
-                pass ? "true" : "false");
+                minStack, pass ? "true" : "false");
     return pass ? 0 : 1;
 }

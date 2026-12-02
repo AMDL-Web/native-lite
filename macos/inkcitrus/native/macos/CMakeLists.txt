@@ -30,3 +30,7 @@ add_executable(cli-v2-tests
 # light soak workload).
 add_executable(guest-threads-tests guest_threads_tests.cpp guest_threads.cpp)
 target_link_libraries(guest-threads-tests PRIVATE libc-shim)
+
+# Deterministic SIGABRT recovery barrier test (crash_probe_call_guarded).
+add_executable(crash-probe-guard-tests crash_probe_guard_tests.cpp crash_probe.cpp android_syscall_bridge.cpp arm64_capture.cpp)
+target_link_libraries(crash-probe-guard-tests PRIVATE linker)

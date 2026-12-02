@@ -26,6 +26,11 @@ std::atomic<long> peakThreads{0};
 std::atomic<long> totalThreads{0};
 std::atomic<long> refusedThreads{0};
 
+// macOS secondary pthreads default to a 512 KiB stack, whereas Android Bionic
+// gives guest threads at least 1 MiB.  Raise the floor to 2 MiB so deep guest
+// call chains (SQLite, FairPlay, libcurl) cannot overflow a host worker stack.
+constexpr size_t kMinGuestStackSize = 2u * 1024u * 1024u;
+
 unsigned guest_thread_limit() {
     const char* raw = std::getenv("NATIVE_GUEST_MAX_THREADS");
     long value = (raw && *raw) ? std::strtol(raw, nullptr, 10) : 256;
@@ -57,8 +62,17 @@ extern "C" int native_guest_pthread_create(void* thread, const void* attr,
     }
     entry->fn = fn;
     entry->arg = arg;
+    shim::pthread_attr_t effectiveAttr{};
+    if (attr) {
+        effectiveAttr = *static_cast<const shim::pthread_attr_t*>(attr);
+    } else {
+        shim::pthread_attr_init(&effectiveAttr);
+    }
+    if (effectiveAttr.stack_size < kMinGuestStackSize) {
+        effectiveAttr.stack_size = kMinGuestStackSize;
+    }
     int rc = shim::pthread_create(static_cast<pthread_t*>(thread),
-                                  static_cast<const shim::pthread_attr_t*>(attr),
+                                  &effectiveAttr,
                                   threadEntry, entry);
     if (rc != 0) {
         std::free(entry);

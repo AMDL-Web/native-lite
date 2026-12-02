@@ -1,4 +1,5 @@
 #include "native_server.h"
+#include "crash_probe.h"
 #include "native_apple_api.h"
 #include "native_tokens.h"
 #include "key_context.h"
@@ -138,6 +139,8 @@ void startStatsLogger() {
 std::mutex webTokenMutex;
 std::string cachedWebDevToken;
 std::chrono::steady_clock::time_point lastWebDevAttempt;
+std::mutex appleIdMutex;
+std::string cachedAppleId;
 int shutdownPipe[2] = {-1, -1};
 
 void shutdownSignalHandler(int /*sig*/) {
@@ -223,6 +226,10 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
 
     const int64_t initialRefreshedAt = cachedMusicTokenMtime(sessionDir);
     initAccountTokenCache(sessionDir);
+    {
+        std::lock_guard<std::mutex> lock(appleIdMutex);
+        cachedAppleId = readFile(sessionDir + "/APPLE_ID");
+    }
 
     native_lite::TokenRefreshConfig refreshCfg;
     refreshCfg.interval_sec = native_lite::token_refresh_interval_from_env(1800);
@@ -247,7 +254,20 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
                     "token-refresh", timeout,
                     [library, base, context]() -> TokenRefreshCall {
                         TokenRefreshCall out;
-                        out.ok = native_account_tokens(library, base, context, out.tokens);
+                        struct GuardedTokensArgs {
+                            void* library;
+                            uintptr_t base;
+                            NativeShared context;
+                            NativeTokens* tokens;
+                            bool ok;
+                        } args{library, base, context, &out.tokens, false};
+                        bool guardedOk = crash_probe_call_guarded(
+                            [](void* raw) {
+                                auto* a = static_cast<GuardedTokensArgs*>(raw);
+                                a->ok = native_account_tokens(a->library, a->base, a->context, *a->tokens);
+                            },
+                            &args);
+                        out.ok = guardedOk && args.ok;
                         return out;
                     },
                     &call);
@@ -306,7 +326,15 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
         }
         if (!storefront.empty()) cJSON_AddItemToArray(regions, cJSON_CreateString(storefront.c_str()));
         cJSON_AddItemToObject(data, "regions", regions);
-        cJSON_AddStringToObject(data, "name", readFile(sessionDir + "/APPLE_ID").c_str());
+        std::string appleId;
+        {
+            std::lock_guard<std::mutex> lock(appleIdMutex);
+            if (cachedAppleId.empty()) {
+                cachedAppleId = readFile(sessionDir + "/APPLE_ID");
+            }
+            appleId = cachedAppleId;
+        }
+        cJSON_AddStringToObject(data, "name", appleId.c_str());
         cJSON* capabilities = cJSON_CreateObject();
         /* /key serves an arm64 template that amcore-go decrypts with a lifted
          * chain. MACOS_KEY_ARM64=0 turns /key off for experiments. */
@@ -354,13 +382,26 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
         char* m3u8 = nullptr;
         const int timeout = native_lite::guest_timeout_ms("NATIVE_GUEST_M3U8_TIMEOUT_MS", 30000);
         bool finished = native_lite::run_guest_bounded<char*>("m3u8", timeout, [&]() -> char* {
-            char* value = play(reinterpret_cast<void*>(base + 0x22d40), adam);
-            if (!value) {
-                void* object = *reinterpret_cast<void**>(base + 0x22d30);
-                void* control = *reinterpret_cast<void**>(base + 0x22d38);
-                if (object) value = download(object, control, adam);
-            }
-            return value;
+            struct GuardedM3u8Args {
+                char* (*play)(void*, unsigned long);
+                char* (*download)(void*, void*, unsigned long);
+                uintptr_t base;
+                unsigned long adam;
+                char* value;
+            } args{play, download, base, adam, nullptr};
+            bool guardedOk = crash_probe_call_guarded(
+                [](void* raw) {
+                    auto* a = static_cast<GuardedM3u8Args*>(raw);
+                    char* value = a->play(reinterpret_cast<void*>(a->base + 0x22d40), a->adam);
+                    if (!value) {
+                        void* object = *reinterpret_cast<void**>(a->base + 0x22d30);
+                        void* control = *reinterpret_cast<void**>(a->base + 0x22d38);
+                        if (object) value = a->download(object, control, a->adam);
+                    }
+                    a->value = value;
+                },
+                &args);
+            return guardedOk ? args.value : nullptr;
         }, &m3u8);
         if (!finished) { res.status = 503; res.set_content(jsonError(503, "guest m3u8 timed out"), "application/json"); return; }
         if (!m3u8) { res.set_content(jsonError(404, "failed to get m3u8"), "application/json"); return; }

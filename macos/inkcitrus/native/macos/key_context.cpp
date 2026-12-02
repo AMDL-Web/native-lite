@@ -1,6 +1,8 @@
 #include "key_context.h"
+#include "crash_probe.h"
 #include "../../../../common/key_lane_cache.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
@@ -96,7 +98,7 @@ bool initialized = false;
 // dedicated slot instead, mirroring wrapper-lite's global prefetch owner.
 std::unique_ptr<native_lite::LaneCache<Entry>> lanes;
 Entry prefetch;
-unsigned long long leaseEpoch = 1;
+std::atomic<unsigned long long> leaseEpoch{1};
 constexpr size_t defaultLruLimit = 16;
 constexpr const char* prefetchAdam = native_lite::kPrefetchAdam;
 constexpr const char* prefetchUri = native_lite::kPrefetchUri;
@@ -157,8 +159,19 @@ void releasePrefetchKeyLocked() {
 void resetLocked(bool requestLeaseFirst, bool rebuildPrefetch) {
     if (requestLeaseFirst && symbols.request_lease) {
         unsigned char automatic = 1;
-        symbols.request_lease(leaseManager(), &automatic);
-        leaseEpoch++;
+        struct RequestLeaseCall {
+            RequestLease fn;
+            void* mgr;
+            unsigned char* automatic;
+        } call{symbols.request_lease, leaseManager(), &automatic};
+        if (crash_probe_call_guarded(
+                [](void* raw) {
+                    auto* c = static_cast<RequestLeaseCall*>(raw);
+                    c->fn(c->mgr, c->automatic);
+                },
+                &call)) {
+            leaseEpoch.fetch_add(1, std::memory_order_release);
+        }
     }
     releasePrefetchLocked();
     for (Entry& entry : lanes->entries()) releasePContext(&entry.owner);
@@ -186,13 +199,45 @@ bool acquireLocked(const char* adam, const char* uri, Entry* out, bool keepKey =
     StdString protocolType = androidString("simplified");
     StdString fpsCert = androidString(reinterpret_cast<const char*>(wrapperBase + 0x5ab4));
 
-    symbols.get_persistent_key(&out->key, fhInstance(), &adamString, &adamString,
-                               &keyUri, &keyFormat, &keyFormatVer, &serverUri,
-                               &protocolType, &fpsCert);
-    if (!out->key.obj) return false;
+    struct GetPersistentKeyCall {
+        GetPersistentKey fn;
+        SharedPtr* outKey;
+        void* fh;
+        StdString* adam;
+        StdString* keyUri;
+        StdString* keyFormat;
+        StdString* keyFormatVer;
+        StdString* serverUri;
+        StdString* protocolType;
+        StdString* fpsCert;
+    } keyCall{symbols.get_persistent_key, &out->key, fhInstance(), &adamString,
+              &keyUri, &keyFormat, &keyFormatVer, &serverUri, &protocolType, &fpsCert};
+    bool keyGuardedOk = crash_probe_call_guarded(
+        [](void* raw) {
+            auto* c = static_cast<GetPersistentKeyCall*>(raw);
+            c->fn(c->outKey, c->fh, c->adam, c->adam, c->keyUri, c->keyFormat,
+                  c->keyFormatVer, c->serverUri, c->protocolType, c->fpsCert);
+        },
+        &keyCall);
+    if (!keyGuardedOk || !out->key.obj) {
+        if (!keyGuardedOk) out->key = {};
+        return false;
+    }
 
-    symbols.decrypt_context(&out->owner, fhInstance(), out->key.obj);
-    if (!out->owner.obj) {
+    struct DecryptContextCall {
+        DecryptContext fn;
+        SharedPtr* outOwner;
+        void* fh;
+        void* keyObj;
+    } ctxCall{symbols.decrypt_context, &out->owner, fhInstance(), out->key.obj};
+    bool ctxGuardedOk = crash_probe_call_guarded(
+        [](void* raw) {
+            auto* c = static_cast<DecryptContextCall*>(raw);
+            c->fn(c->outOwner, c->fh, c->keyObj);
+        },
+        &ctxCall);
+    if (!ctxGuardedOk || !out->owner.obj) {
+        if (!ctxGuardedOk) out->owner = {};
         releasePersistentKey(&out->key);
         return false;
     }
@@ -332,7 +377,20 @@ int native_key_context_decrypt(const char* adam, const char* uri,
     if (!kd) return -1;
     void* nfcContext = *reinterpret_cast<void**>(kd);
     if (!nfcContext) return -1;
-    symbols.nfc(nfcContext, 5, data, data, size);
+    struct NfcCall {
+        NfcDecrypt fn;
+        void* nfcContext;
+        unsigned char* data;
+        size_t size;
+    } nfcCall{symbols.nfc, nfcContext, data, size};
+    if (!crash_probe_call_guarded(
+            [](void* raw) {
+                auto* c = static_cast<NfcCall*>(raw);
+                c->fn(c->nfcContext, 5, c->data, c->data, c->size);
+            },
+            &nfcCall)) {
+        return -1;
+    }
     return 0;
 }
 
@@ -352,8 +410,7 @@ unsigned long long native_key_contexts_epoch() {
 }
 
 unsigned long long native_key_contexts_lease_epoch() {
-    std::lock_guard<std::mutex> lock(fpMutex);
-    return leaseEpoch;
+    return leaseEpoch.load(std::memory_order_acquire);
 }
 
 int native_key_contexts_count() {

@@ -1,6 +1,7 @@
 #include "template_capture.h"
 
 #include "arm64_capture.h"
+#include "crash_probe.h"
 #include "key_context.h"
 
 #include <dlfcn.h>
@@ -72,7 +73,23 @@ bool native_capture_arm64_template(void* library, uintptr_t wrapper_main_base,
             std::memcpy(s->out->verify_sample, sample_block, sizeof(sample_block));
             unsigned char block[dummyBlocks * 16];
             std::memcpy(block, sample_block, sizeof(sample_block));
-            s->nfc(nfcCtx, 5, block, block, sizeof(block));
+            struct CaptureNfcCall {
+                void (*nfc)(void*, uint32_t, void*, void*, size_t);
+                void* nfcCtx;
+                unsigned char* block;
+                size_t size;
+            } nfcCall{s->nfc, nfcCtx, block, sizeof(block)};
+            bool nfcOk = crash_probe_call_guarded(
+                [](void* raw) {
+                    auto* c = static_cast<CaptureNfcCall*>(raw);
+                    c->nfc(c->nfcCtx, 5, c->block, c->block, c->size);
+                },
+                &nfcCall);
+            if (!nfcOk) {
+                arm64_capture_uninstall();
+                s->failure = "decrypt raised guest exception";
+                return;
+            }
             // `block` now holds the runtime's plaintext for the same context;
             // keep both sides so a served template can be verified end to end.
             std::memcpy(s->out->verify_plain, block, sizeof(block));
