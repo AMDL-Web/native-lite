@@ -33,6 +33,7 @@ Each archive unpacks into a single `native-runtime/` directory containing `nativ
 
 ## Documentation
 
+- [Benchmarks & architecture comparison vs wrapper-lite](docs/benchmarks.md)
 - [Native backend API & CLI v2 contract](docs/native-backend.md)
 - [macOS arm64 notes](docs/macos.md)
 - [Linux x86_64 notes](docs/linux.md)
