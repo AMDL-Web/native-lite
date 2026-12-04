@@ -15,7 +15,8 @@ Both backends run the exact same upstream Apple Music Android shared libraries a
 | **Execution model** | **Linux**: user-namespace `chroot` (`wrapper-lite-rootless`) or Docker container.<br>**Windows / macOS**: `qemu-system-x86_64` guest VM (WHPX on Windows, TCG software emulation on Apple Silicon) booting a minimal Linux kernel + initramfs + ext4 image. | **Single host process** per signed-in account loading Apple's Android `.so` binaries directly in-process via `libhybris-win` (Linux / Windows x64) or InkCitrus `core-loader` (macOS arm64). |
 | **Privileges / Dependencies** | Requires unprivileged user namespaces / `chroot` / Docker on Linux, or QEMU installation + VM image on Windows/macOS. | **Zero VM, zero QEMU, zero Docker, zero root/userns.** Self-contained ~30 MB archive (`native-runtime/`). |
 | **CLI contract** | Platform-specific launcher / QEMU `fw_cfg` args. | Unified **CLI protocol v2** (`--runtime-dir`, `--base-dir`, `--host`, `--port`, `--authenticate`) across Linux, Windows, and macOS. |
-| **Key delivery & decryption** | `/key` returns a FairPlay key template decrypted offline in Go (`amcore-go/fairplay`). | Identical `/key` template contract (Dobby hook on x86_64; Mach/SIGTRAP `brk` capture + lifted arm64 chain on macOS) — byte-exact plaintext parity. |
+| **Key delivery & decryption** | `/key` returns a ~56 KB FairPlay x86 white-box template decrypted offline in Go (`SyngUp/Temari` or `amcore-go/fairplay`). | Backward-compatible `/key` templates **plus** opt-in compact `GET /key?format=aes128cbc` (advertised via `capabilities.keyFormats`), server-side 4-block cryptographic self-verification (`119 B` envelope: **469.5×** smaller on x86_64, **~1,840×** smaller on macOS arm64) and transparent fallback to full templates. |
+| **TLS & CA handling** | Linux rootfs bundles Mozilla `cacert.pem` with TLS 1.3 preference. | All 3 platforms ship `certs/cacert.pem` (MPL-2.0) with default TLS peer verification (`NATIVE_LITE_CA_BUNDLE` override) and TLS 1.3-first + `CURLE_SSL_CONNECT_ERROR` fallback (host API on all 3 OSes + guest Android `libcurl.so` on Linux/Windows). |
 | **Multi-platform scope** | Runs anywhere Linux containers or QEMU run (including Intel Mac, Linux arm64, Windows arm64 via emulation). | Native packages for **macOS arm64**, **Linux x86_64**, and **Windows x64**. Non-native architectures fall back to remote `wrapper-lite`. |
 
 ---
@@ -64,9 +65,11 @@ All runs were executed **serially** against the same Apple Music account region 
 
 > Note: Remote Apple endpoints (`/m3u8`, `/key:track`, `/lyrics`, `/license`) reflect upstream network RTT at test time. Local cached endpoints (`/status`, `/token`, `/key:prefetch`) show sub-millisecond to ~2 ms latency on `native-lite` across all three OSes. On macOS, a 100-request burst against `GET /token` measured `+80 KB` RSS and `+0` FDs (verifying PR #6 periodic refresh cache).
 
-### 4.2 Offline ALAC Decryption Parity (`amcore-go/fairplay`)
+### 4.2 Offline ALAC Decryption Parity & Hardware AES Fast Path (`amcore-go/fairplay`)
 
-All 6 runs decrypted the same 161-sample ALAC payload offline using `/key` templates and produced the **exact same plaintext SHA-256**:
+#### Historical White-Box Evaluator Baseline (`bench-lite`, `amcore-go@v0.1.3`)
+
+All 6 runs decrypted the same 161-sample ALAC payload offline using legacy `/key` white-box templates and produced the **exact same plaintext SHA-256**:
 
 | Backend | Platform | Single-Core Throughput | Plausible Samples | Plaintext SHA-256 (prefix) | Widevine `/license` |
 | --- | --- | ---: | ---: | --- | --- |
@@ -76,6 +79,22 @@ All 6 runs decrypted the same 161-sample ALAC payload offline using `/key` templ
 | `native-lite` (`cc04e5d`) | `windows/amd64` | 59.49 MB/s | 161/161 | `d59c8385a4bd688d` | PASS (717 B) |
 | `wrapper-lite` (QEMU TCG) | `darwin/arm64` | 108.32 MB/s | 161/161 | `d59c8385a4bd688d` | PASS (717 B) |
 | `native-lite` v2 (`3320bd6`) | `darwin/arm64` | 81.15 MB/s | 161/161 | `d59c8385a4bd688d` | PASS (717 B) |
+
+#### Compact `/key?format=aes128cbc` & Hardware AES-128-CBC Fast Path (`be692a9` + `amcore-go` `f05fef7`)
+
+Measured on the same 24-core Linux x86_64 workstation (`AMD Ryzen 9 9900X`, Go `1.27.4`) against golden track `1720704575` ciphertext (bit-for-bit identical plaintext):
+
+| Benchmark / Metric | Baseline (`WhiteBoxX86` / legacy `/key`) | New Hardware AES / Compact `/key` | Ratio |
+| --- | ---: | ---: | ---: |
+| Live Linux `/key` HTTP response size | 55,870 B (`x86` template) | **119 B** (`85 B` `data`, `format=aes128cbc`) | **469.5× smaller** |
+| macOS arm64 `/key` HTTP response size | ~220,000 B (`arm64` template) | **119 B** (`85 B` `data`, `format=aes128cbc`) | **~1,840× smaller** |
+| `fairplay` 64 KiB AES-128-CBC (`AESNI` 8-way) | 122.32 MB/s (`WhiteBoxX86`) | **14,363.57 MB/s** (`0 B/op`, `0 allocs/op`) | **117.4×** |
+| `fairplay` 64 KiB AES-128-CBC (`VAES256` 16-way) | 122.32 MB/s (`WhiteBoxX86`) | **25,350.22 MB/s** (`0 B/op`, `0 allocs/op`) | **207.2×** |
+| `fairplay` 64 KiB AES-128-CBC (`VAES512` 32-way) | 122.32 MB/s (`WhiteBoxX86`) | **41,665.74 MB/s** (`0 B/op`, `0 allocs/op`) | **340.6×** |
+| `mp4` 4.47 MiB ALAC `DecryptStream` (`Passthrough_1w`) | ~120 MB/s (white-box bound) | **21,092.58 MB/s** | **~175×** |
+| `mp4` 4.47 MiB ALAC `DecryptStream` (`Refragment_default`) | ~120 MB/s (white-box bound) | **19,333.49 MB/s** | **~160×** |
+
+> Fairness note: `amcore-go/fairplay` extracts and self-verifies the identical AES-128-CBC key client-side when talking to legacy `wrapper-lite` servers as well, so both backends can benefit from hardware AES decryption under `amcore-go`. `native-lite`'s compact `/key?format=aes128cbc` negotiation additionally removes the 55–220 KB per-track wire transfer and template cache footprint.
 
 ---
 
@@ -104,7 +123,8 @@ Continuous multi-endpoint loop for 5 minutes with periodic `/key` + offline samp
 | Backend | Platform | Rounds | Samples Verified / Mismatch | Crashes | RSS Start → End → Peak (MB) | FD / Handles Start → End | 5-Min Total CPU (s) |
 | --- | --- | ---: | ---: | ---: | --- | --- | ---: |
 | `wrapper-lite` (rootless) | `linux/amd64` | 107 | 321 / 0 | 0 | 40.3 → 50.2 → 50.6 | 150 → 149 | 2.27 |
-| `native-lite` (`PR #4`) | `linux/amd64` | 114 | 342 / 0 | 0 | 46.6 → 70.1 → 70.6 | 86 → 85 | 2.27 |
+| `native-lite` (`PR #4`, pre-leakfix) | `linux/amd64` | 114 | 342 / 0 | 0 | 46.6 → 70.1 → 70.6 | 86 → 85 | 2.27 |
+| **`native-lite` (`fix/tls-verify-m3u8-leaks`)** | `linux/amd64` | **92** | **276 / 0** | **0** | **46.5 → 66.8 → 67.0** | **86 → 85** | **1.90** |
 | `wrapper-lite` (QEMU WHPX) | `windows/amd64` | 80 | 240 / 0 | 0 | 246.8 → 253.5 → 253.5 | 925 → 860 | 315.99 |
 | **`native-lite`** (`cc04e5d`) | `windows/amd64` | 90 | 267 / 0 | 0 | 210.3 → 212.6 → 244.4 | 4592 → 4775 (flat) | **18.61** |
 | `wrapper-lite` (QEMU TCG) | `darwin/arm64` | 107 | 321 / 0 | 0 | 289.7 → 395.6 → 395.6 | 42 → 30 | 53.35 |
@@ -113,7 +133,7 @@ Continuous multi-endpoint loop for 5 minutes with periodic `/key` + offline samp
 **Key stability observations**:
 - **Windows**: PR #1 + #3 + #4 eliminated the handle leak (`budget` guest-phase handle delta dropped from `+437` to `+14`; soak handles stayed flat at `4750–4797`), while saving **17.0×** CPU over QEMU WHPX (`18.6 s` vs `316.0 s`).
 - **macOS**: Zero memory or FD leak (`budget` guest-phase RSS delta `+5.52 MB` vs QEMU TCG `+73.55 MB`; soak FDs flat at `31–34`; macOS memory compressor safely compacts idle guest pages down to `36.3 MB`), saving **10.6×** CPU over QEMU TCG (`5.03 s` vs `53.35 s`).
-- **Linux**: Zero FD leak (`86 → 85`) and identical CPU (`2.27 s`), with a minor residual guest RSS slope (`~+750 KB/min` under continuous load) compared to `wrapper-lite-rootless`'s flat `50.2 MB` plateau.
+- **Linux**: Zero FD leak (`86 → 85`) and lower CPU (`1.90 s` vs `2.27 s`). Fixing the `PurchaseRequest` + `items`/`assets` `shared_ptr` vector leak cut the steady-state (`t >= 60s`) RSS slope by **5.7×** — from `+638.1 KB/min` (`67.43 → 70.08 MB`, `+2,712 KB`) in PR #4 down to **`+111.7 KB/min`** (`66.27 → 66.80 MB`, `+544 KB` over 4 minutes), flatter than `wrapper-lite-rootless` (`+494.2 KB/min`, `48.12 → 50.24 MB`, `+2,176 KB`).
 
 ---
 

@@ -111,12 +111,14 @@ jobs:
             hybris-linker/q.so \
             rootfs/system/lib64/libCoreFP.so \
             rootfs/system/lib64/libdl.so \
+            certs/cacert.pem \
             notices/LICENSE \
             notices/THIRD_PARTY.md \
             notices/LICENSE.Adam \
             notices/LICENSE.Dobby \
             notices/LICENSE.cJSON \
             notices/LICENSE.cpp-httplib \
+            notices/LICENSE.MPL-2.0 \
             notices/LICENSE.LGPLv21 \
             notices/LICENSE.GPL3 \
             notices/PINS.txt \
@@ -180,11 +182,13 @@ jobs:
             native-lite-server \
             runtime/wrapper-main \
             runtime/libCoreFP.so \
+            certs/cacert.pem \
             notices/LICENSE \
             notices/LICENSE.InkCitrus \
             notices/THIRD_PARTY.md \
             notices/LICENSE.cJSON \
             notices/LICENSE.cpp-httplib \
+            notices/LICENSE.MPL-2.0 \
             notices/PINS.txt \
             notices/dependencies-lock.json \
             notices/runtime-lock.json \
@@ -255,6 +259,7 @@ jobs:
           "$RT/token-refresh-scheduler-tests.exe"
           "$RT/cli-v2-tests.exe"
           "$RT/fairplay-aes-extract-tests.exe"
+          "$RT/tls-and-vector-tests.exe"
           # Run the real-Windows guest pthread handle-budget & key-0 isolation smoke test.
           (cd "$RT" && ./thread-lifecycle-smoke.exe)
 
@@ -284,12 +289,14 @@ jobs:
             libwinpthread-1.dll \
             rootfs/system/lib64/libCoreFP.so \
             rootfs/system/lib64/libdl.so \
+            certs/cacert.pem \
             notices/LICENSE \
             notices/THIRD_PARTY.md \
             notices/LICENSE.Adam \
             notices/LICENSE.Dobby \
             notices/LICENSE.cJSON \
             notices/LICENSE.cpp-httplib \
+            notices/LICENSE.MPL-2.0 \
             notices/LICENSE.LGPLv21 \
             notices/LICENSE.GPL3 \
             notices/PINS.txt \

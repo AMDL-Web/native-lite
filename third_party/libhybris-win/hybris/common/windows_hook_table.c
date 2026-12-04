@@ -1433,6 +1433,18 @@ static void _probe_const(void)
     if (rwc) { fprintf(stderr, "[probe] runWithTimeout@%p (+0x%llx) code: ", rwc, (unsigned long long)(rwc - base)); for (int i = 0; i < 40; i++) fprintf(stderr, "%02x", rwc[i]); fprintf(stderr, "\n"); }
     fprintf(stderr, "[probe] bytes around: "); for (int i = 0x7f058; i < 0x7f078; i++) fprintf(stderr, "%02x%s", base[i], (i & 7) == 7 ? " " : ""); fprintf(stderr, "\n"); fflush(stderr);
 }
+static int _w_tls_mode(void)
+{
+    static int mode = -1;
+    if (mode >= 0) return mode;
+    const char *v = getenv("NATIVE_LITE_TLS_MODE");
+    if (!v || !*v || !_stricmp(v, "auto")) mode = 0;
+    else if (!_stricmp(v, "1.3") || !strcmp(v, "13") || !_stricmp(v, "tls1.3") || !_stricmp(v, "tlsv1.3")) mode = 1;
+    else if (!_stricmp(v, "default") || !_stricmp(v, "off")) mode = 2;
+    else mode = 0;
+    return mode;
+}
+
 static long long __attribute__((sysv_abi)) _w_curl_easy_setopt(void *h, long long opt, long long arg)
 {
     _probe_const();
@@ -1443,6 +1455,16 @@ static long long __attribute__((sysv_abi)) _w_curl_easy_setopt(void *h, long lon
         CTRACE("[curl] tid=%lu setopt h=%p CURLOPT_SHARE arg=0x%llx\n", GetCurrentThreadId(), h, (unsigned long long)arg);
     else if (opt < 10000)
         CTRACE("[curl] tid=%lu setopt h=%p opt=%lld val=%lld\n", GetCurrentThreadId(), h, opt, arg);
+    /* Prefer TLS 1.3 for Apple library transfers to avoid middlebox resets on
+     * legacy TLS 1.2 handshakes; _w_curl_easy_perform falls back to the library
+     * default once on CURLE_SSL_CONNECT_ERROR (35). */
+    if (_w_tls_mode() != 2 && real) {
+        if (opt == 10002 /*CURLOPT_URL*/) {
+            real(h, 32 /*CURLOPT_SSLVERSION*/, 7 /*CURL_SSLVERSION_TLSv1_3*/);
+        } else if (opt == 32 /*CURLOPT_SSLVERSION*/) {
+            arg = 7 /*CURL_SSLVERSION_TLSv1_3*/;
+        }
+    }
     /* libmediaplatform converts a duration<double> with cvttsd2si; an unbounded timeout comes out as LONG_MIN, which
      * libcurl rejects (CURLE_BAD_FUNCTION_ARGUMENT). Clamp to the largest value libcurl accepts: INT_MAX/1000 seconds. */
     if (opt == 13 /*CURLOPT_TIMEOUT*/ && (arg < 0 || arg > 2147483)) {
@@ -1489,10 +1511,16 @@ static void *__attribute__((sysv_abi)) _w_curl_share_init(void)
 static long long __attribute__((sysv_abi)) _w_curl_easy_perform(void *h)
 {
     static _curl_f1 real; if (!real) real = (_curl_f1)_curl_real("curl_easy_perform");
+    static _curl_f3 setopt_real; if (!setopt_real) setopt_real = (_curl_f3)_curl_real("curl_easy_setopt");
     static _curl_fstr serr; if (!serr) serr = (_curl_fstr)_curl_real("curl_easy_strerror");
     CTRACE("[curl] tid=%lu perform ENTER h=%p\n", GetCurrentThreadId(), h);
     SEQ("h=%p perform start", h);
     long long r = real ? real(h) : 2;
+    if (r == 35 /*CURLE_SSL_CONNECT_ERROR*/ && _w_tls_mode() == 0 && setopt_real && real) {
+        CTRACE("[curl] tid=%lu TLS 1.3 handshake failed (rc=35), retrying with default TLS\n", GetCurrentThreadId());
+        setopt_real(h, 32 /*CURLOPT_SSLVERSION*/, 0 /*CURL_SSLVERSION_DEFAULT*/);
+        r = real(h);
+    }
     CTRACE("[curl] tid=%lu perform EXIT h=%p rc=%lld (%s)\n", GetCurrentThreadId(), h, r, serr ? serr(r) : "?");
     SEQ("h=%p perform done rc=%lld (%s)", h, r, serr ? serr(r) : "?");
     return r;
@@ -1540,11 +1568,12 @@ void *hybris_get_hooked_symbol(const char *sym, const char *requester)
             return win32_shim_hooks[i].fn;
     if (getenv("ADAM_MP_DEBUG") && !strcmp(sym, "_ZN13mediaplatform26DebugLogEnabledForPriorityENS_11LogPriorityE"))
         return (void *)_w_debuglog_enabled;
-    if (requester && strstr(requester, "libmediaplatform") && !strcmp(sym, "curl_easy_setopt"))
-        return (void *)_w_curl_easy_setopt;
+    if (requester && strstr(requester, "libmediaplatform")) {
+        if (!strcmp(sym, "curl_easy_setopt"))  return (void *)_w_curl_easy_setopt;
+        if (!strcmp(sym, "curl_easy_perform")) return (void *)_w_curl_easy_perform;
+    }
     if ((_wtrace_on() || _cap_on()) && requester && strstr(requester, "libmediaplatform")) {
         if (!strcmp(sym, "curl_share_init"))   return (void *)_w_curl_share_init;
-        if (!strcmp(sym, "curl_easy_perform")) return (void *)_w_curl_easy_perform;
         if (!strcmp(sym, "curl_easy_getinfo")) return (void *)_w_curl_easy_getinfo;
     }
     void *r = NULL;

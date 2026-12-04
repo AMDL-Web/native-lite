@@ -812,6 +812,19 @@ void *guest_operator_new(size_t n) {
     return fn ? fn(n) : malloc(n);
 }
 
+void guest_operator_delete(void *p) {
+    static void (__attribute__((sysv_abi)) *fn)(void *) = NULL;
+    static int resolved = 0;
+    if (!p) return;
+    if (!resolved) {
+        resolved = 1;
+        if (have_export("_ZdlPv"))
+            fn = sym("_ZdlPv");
+    }
+    if (fn) fn(p);
+    else free(p);
+}
+
 void _ZN17storeservicescore10URLRequestD2Ev(void *req) {
     static void (__attribute__((sysv_abi)) *fn)(void *) = NULL;
     static int resolved = 0;
@@ -820,6 +833,18 @@ void _ZN17storeservicescore10URLRequestD2Ev(void *req) {
         resolved = 1;
         if (have_export("_ZN17storeservicescore10URLRequestD2Ev"))
             fn = sym("_ZN17storeservicescore10URLRequestD2Ev");
+    }
+    if (fn) fn(req);
+}
+
+void _ZN17storeservicescore15PurchaseRequestD2Ev(void *req) {
+    static void (__attribute__((sysv_abi)) *fn)(void *) = NULL;
+    static int resolved = 0;
+    if (!req) return;
+    if (!resolved) {
+        resolved = 1;
+        if (have_export("_ZN17storeservicescore15PurchaseRequestD2Ev"))
+            fn = sym("_ZN17storeservicescore15PurchaseRequestD2Ev");
     }
     if (fn) fn(req);
 }

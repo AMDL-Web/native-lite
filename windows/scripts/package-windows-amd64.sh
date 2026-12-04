@@ -25,6 +25,8 @@ case "$OUT_DIR" in
   *..*) echo "output path must not contain .." >&2; exit 2;;
 esac
 for required in \
+  "$SHARED_TP/certs/cacert.pem" \
+  "$SHARED_TP/LICENSE.MPL-2.0" \
   "$RUNTIME_ROOT/native-lite-server.exe" \
   "$RUNTIME_ROOT/libdrm_client.dll" \
   "$RUNTIME_ROOT/libhybris-core.dll" \
@@ -38,7 +40,8 @@ if [ ! -d "$RUNTIME_ROOT/rootfs/system/lib64" ]; then
 fi
 
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR/hybris-linker" "$OUT_DIR/rootfs/system/lib64" "$OUT_DIR/notices"
+mkdir -p "$OUT_DIR/hybris-linker" "$OUT_DIR/rootfs/system/lib64" "$OUT_DIR/certs" "$OUT_DIR/notices"
+cp -f "$SHARED_TP/certs/cacert.pem" "$OUT_DIR/certs/cacert.pem"
 
 # Host executables and the two host DLLs. With NATIVE_PACKAGE_RUNTIME_ONLY=1,
 # ship only native-lite-server.exe so consumer downloads stay slim.
@@ -96,6 +99,7 @@ copy_notice "$SHARED_TP/THIRD_PARTY.md" "THIRD_PARTY.md"
 copy_notice "$SHARED_TP/LICENSE.Adam" "LICENSE.Adam"
 copy_notice "$SHARED_TP/LICENSE.cJSON" "LICENSE.cJSON"
 copy_notice "$SHARED_TP/LICENSE.cpp-httplib" "LICENSE.cpp-httplib"
+copy_notice "$SHARED_TP/LICENSE.MPL-2.0" "LICENSE.MPL-2.0"
 copy_notice "$SHARED_TP/dobby/LICENSE" "LICENSE.Dobby"
 for lic in \
   LICENSE.Apache2 \

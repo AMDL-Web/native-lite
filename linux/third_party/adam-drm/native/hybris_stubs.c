@@ -11,8 +11,10 @@
 #include <stdarg.h>
 #include <string.h>
 #include <stdint.h>
+#include <strings.h>
 #include "hybris_types.h"
 #include "mygo_diagnostics.h"
+#include "dobby.h"
 
 extern int drm_lib_debug_enabled(void); /* drm_lib.c: ADAM_DRM_DEBUG */
 
@@ -318,6 +320,97 @@ static void setup_bionic_fs_base(void) {
 }
 #endif /* _WIN32 */
 
+#ifndef _WIN32
+/* Prefer TLS 1.3 for Apple's Android libcurl transfers to avoid middlebox
+ * resets on legacy TLS 1.2 handshakes, falling back once to libcurl's default
+ * TLS version when the handshake fails with CURLE_SSL_CONNECT_ERROR (35).
+ * Certificate verification is never weakened by these hooks. */
+static int (*orig_guest_curl_easy_setopt)(void *curl, int32_t option, ...) = NULL;
+static int (*orig_guest_curl_easy_perform)(void *curl) = NULL;
+static int g_guest_tls_mode = 0; /* 0=auto, 1=1.3, 2=default */
+
+static int parse_guest_tls_mode(void) {
+    const char *v = getenv("NATIVE_LITE_TLS_MODE");
+    if (!v || !*v || strcasecmp(v, "auto") == 0) return 0;
+    if (strcasecmp(v, "1.3") == 0 || strcmp(v, "13") == 0 ||
+        strcasecmp(v, "tls1.3") == 0 || strcasecmp(v, "tlsv1.3") == 0) return 1;
+    if (strcasecmp(v, "default") == 0 || strcasecmp(v, "off") == 0) return 2;
+    return 0;
+}
+
+static int guest_curl_easy_setopt_hook(void *curl, int32_t option, ...) {
+    va_list args;
+    va_start(args, option);
+    void *param = va_arg(args, void *);
+    va_end(args);
+
+    if (g_guest_tls_mode != 2) {
+        if (option == 10002 /*CURLOPT_URL*/) {
+            orig_guest_curl_easy_setopt(curl, 32 /*CURLOPT_SSLVERSION*/, 7L /*CURL_SSLVERSION_TLSv1_3*/);
+        } else if (option == 32 /*CURLOPT_SSLVERSION*/) {
+            return orig_guest_curl_easy_setopt(curl, 32 /*CURLOPT_SSLVERSION*/, 7L /*CURL_SSLVERSION_TLSv1_3*/);
+        }
+    }
+    return orig_guest_curl_easy_setopt(curl, option, param);
+}
+
+static int guest_curl_easy_perform_hook(void *curl) {
+    int rc = orig_guest_curl_easy_perform(curl);
+    if (rc == 35 /*CURLE_SSL_CONNECT_ERROR*/ && g_guest_tls_mode == 0 && orig_guest_curl_easy_setopt) {
+        if (drm_lib_debug_enabled()) {
+            fprintf(stderr, "[hybris] guest libcurl TLS 1.3 handshake failed (rc=35); retrying default TLS\n");
+        }
+        orig_guest_curl_easy_setopt(curl, 32 /*CURLOPT_SSLVERSION*/, 0L /*CURL_SSLVERSION_DEFAULT*/);
+        rc = orig_guest_curl_easy_perform(curl);
+    }
+    return rc;
+}
+
+static void hybris_install_curl_tls_hooks(const char *lib64) {
+    static int installed = 0;
+    if (installed) return;
+    installed = 1;
+
+    g_guest_tls_mode = parse_guest_tls_mode();
+    if (g_guest_tls_mode == 2) return;
+
+    void *h_curl = NULL;
+    if (lib64 && lib64[0]) {
+        char curl_path[512];
+        snprintf(curl_path, sizeof(curl_path), "%s/libcurl.so", lib64);
+        h_curl = android_dlopen(curl_path, RTLD_NOW_GLOBAL);
+    }
+    if (!h_curl) h_curl = android_dlopen("libcurl.so", RTLD_NOW_GLOBAL);
+
+    void *fn_setopt = h_curl ? android_dlsym(h_curl, "curl_easy_setopt") : NULL;
+    if (!fn_setopt && h_ssc) fn_setopt = android_dlsym(h_ssc, "curl_easy_setopt");
+    void *fn_perform = h_curl ? android_dlsym(h_curl, "curl_easy_perform") : NULL;
+    if (!fn_perform && h_ssc) fn_perform = android_dlsym(h_ssc, "curl_easy_perform");
+
+    if (!fn_setopt || !fn_perform) {
+        if (drm_lib_debug_enabled()) {
+            fprintf(stderr, "[hybris] guest libcurl symbols not found; skipping TLS 1.3 hook\n");
+        }
+        return;
+    }
+    if (DobbyHook(fn_setopt, (void *)guest_curl_easy_setopt_hook,
+                  (void **)&orig_guest_curl_easy_setopt) != 0 ||
+        !orig_guest_curl_easy_setopt) {
+        fprintf(stderr, "[hybris] warning: failed to hook guest curl_easy_setopt\n");
+        return;
+    }
+    if (DobbyHook(fn_perform, (void *)guest_curl_easy_perform_hook,
+                  (void **)&orig_guest_curl_easy_perform) != 0 ||
+        !orig_guest_curl_easy_perform) {
+        fprintf(stderr, "[hybris] warning: failed to hook guest curl_easy_perform\n");
+        return;
+    }
+    if (drm_lib_debug_enabled()) {
+        fprintf(stderr, "[hybris] installed guest libcurl TLS 1.3 hooks (mode=%d)\n", g_guest_tls_mode);
+    }
+}
+#endif
+
 /* ── init: load Android libs, patch vtables ─────────────────────────────── */
 /* Returns 0 on success, -1 if an Android lib cannot be loaded. It must not
  * exit: in library mode (libdrm-native.so inside the Go engine) that would
@@ -386,6 +479,10 @@ patch_vtables:
            "_ZTVNSt6__ndk120__shared_ptr_emplaceIN17storeservicescore20RequestContextConfigENS_9allocatorIS2_EEEE");
     PATCHV(_ZTVNSt6__ndk120__shared_ptr_emplaceIN13mediaplatform11HTTPMessageENS_9allocatorIS2_EEEE,
            "_ZTVNSt6__ndk120__shared_ptr_emplaceIN13mediaplatform11HTTPMessageENS_9allocatorIS2_EEEE");
+
+#ifndef _WIN32
+    hybris_install_curl_tls_hooks(lib64);
+#endif
 
     if (drm_lib_debug_enabled()) fprintf(stderr, "[hybris] libs loaded\n");
     return 0;
@@ -801,6 +898,19 @@ void *guest_operator_new(size_t n) {
     return fn ? fn(n) : malloc(n);
 }
 
+void guest_operator_delete(void *p) {
+    static void (__attribute__((sysv_abi)) *fn)(void *) = NULL;
+    static int resolved = 0;
+    if (!p) return;
+    if (!resolved) {
+        resolved = 1;
+        if (have_export("_ZdlPv"))
+            fn = sym("_ZdlPv");
+    }
+    if (fn) fn(p);
+    else free(p);
+}
+
 void _ZN17storeservicescore10URLRequestD2Ev(void *req) {
     static void (__attribute__((sysv_abi)) *fn)(void *) = NULL;
     static int resolved = 0;
@@ -809,6 +919,18 @@ void _ZN17storeservicescore10URLRequestD2Ev(void *req) {
         resolved = 1;
         if (have_export("_ZN17storeservicescore10URLRequestD2Ev"))
             fn = sym("_ZN17storeservicescore10URLRequestD2Ev");
+    }
+    if (fn) fn(req);
+}
+
+void _ZN17storeservicescore15PurchaseRequestD2Ev(void *req) {
+    static void (__attribute__((sysv_abi)) *fn)(void *) = NULL;
+    static int resolved = 0;
+    if (!req) return;
+    if (!resolved) {
+        resolved = 1;
+        if (have_export("_ZN17storeservicescore15PurchaseRequestD2Ev"))
+            fn = sym("_ZN17storeservicescore15PurchaseRequestD2Ev");
     }
     if (fn) fn(req);
 }

@@ -30,6 +30,7 @@
 #include "native_tokens.h"
 #include "../../../../common/cli_v2.hpp"
 #include "../../../../common/guest_watchdog.hpp"
+#include "../../../../common/tls_config.hpp"
 #include <libc_shim.h>
 #include "z_symbols.inc"
 #include "../android-libc-shim/src/file_misc.h"
@@ -288,6 +289,7 @@ int main(int argc, char** argv) {
     if (runtimeRoot.empty()) {
         return failEarly(cli_v2::kExitUsageError, "failed to resolve runtime directory");
     }
+    native_lite::tls::set_runtime_dir(runtimeRoot);
     const std::string androidRuntimeDir = resolve_android_runtime_dir(runtimeRoot);
     if (androidRuntimeDir.empty()) {
         return failEarly(cli_v2::kExitRuntimeError,
