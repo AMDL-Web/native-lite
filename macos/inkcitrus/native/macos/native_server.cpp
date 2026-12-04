@@ -341,6 +341,11 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
         const char* keyEnv = std::getenv("MACOS_KEY_ARM64");
         const bool arm64Key = keyEnv == nullptr || std::string(keyEnv) != "0";
         cJSON_AddBoolToObject(capabilities, "key", arm64Key);
+        cJSON* keyFormats = cJSON_CreateArray();
+        if (arm64Key) {
+            cJSON_AddItemToArray(keyFormats, cJSON_CreateString("arm64"));
+        }
+        cJSON_AddItemToObject(capabilities, "keyFormats", keyFormats);
         cJSON_AddItemToObject(data, "capabilities", capabilities);
         /* A lease refresh invalidates every key template, the arm64 ones included:
          * clients cache a template only while this epoch stays the same. */

@@ -123,6 +123,9 @@ typedef struct {
     uint8_t ctx[0x8000];
     uint8_t state[0x2100];
     uint64_t rcx, rax, rdx, r9, rbp;
+    int has_verify_plain;
+    uint8_t verify_sample[64];
+    uint8_t verify_plain[64];
 } drm_key_capture_t;
 
 int drm_lib_get_key_capture(const char *adam_id, const char *uri,

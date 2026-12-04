@@ -183,6 +183,11 @@ ${CXX:-c++} -O2 -std=c++17 -Wall -Wextra -Werror \
   -lpthread -o "$WORK_ROOT/cli-v2-tests"
 "$WORK_ROOT/cli-v2-tests"
 
+${CXX:-c++} -O2 -std=c++17 -Wall -Wextra -Werror \
+  "$SRC_ROOT/../common/fairplay_aes_extract_tests.cpp" \
+  -o "$WORK_ROOT/fairplay-aes-extract-tests"
+"$WORK_ROOT/fairplay-aes-extract-tests"
+
 echo "[build] complete"
 ls -l "$RUNTIME_ROOT/libhybris-core.so" \
       "$RUNTIME_ROOT/hybris-linker/q.so" \

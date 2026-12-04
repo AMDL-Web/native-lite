@@ -1088,6 +1088,8 @@ extern int native_capture_content_template_with_key(const char *adam, const char
                                                     uint8_t *ctx_out, uint8_t *state_out,
                                                     uint64_t *rcx, uint64_t *rax, uint64_t *rdx,
                                                     uint64_t *r9, uint64_t *rbp,
+                                                    uint8_t *verify_sample_out,
+                                                    uint8_t *verify_plain_out,
                                                     const struct shared_ptr *known,
                                                     int with_refresh);
 
@@ -1115,17 +1117,20 @@ int drm_lib_get_key_capture(const char *adam_id, const char *uri,
     int rc = native_capture_content_template_with_key(adam_id, uri, out->ctx, out->state,
                                                       &out->rcx, &out->rax, &out->rdx,
                                                       &out->r9, &out->rbp,
+                                                      out->verify_sample, out->verify_plain,
                                                       &persistK, 0);
     if (rc != 0) {
         fprintf(stderr, "[drm_lib] capture without refresh failed, retry with refresh\n");
         rc = native_capture_content_template_with_key(adam_id, uri, out->ctx, out->state,
                                                       &out->rcx, &out->rax, &out->rdx,
                                                       &out->r9, &out->rbp,
+                                                      out->verify_sample, out->verify_plain,
                                                       NULL, 1);
     }
     native_release_persistent_key(&persistK);
     fp_call_unlock();
     out->has_template = (rc == 0);
+    out->has_verify_plain = (rc == 0);
     return 0;
 }
 
@@ -1135,6 +1140,9 @@ void drm_lib_key_capture_free(drm_key_capture_t *capture)
     free(capture->content_key);
     capture->content_key = NULL;
     capture->has_template = 0;
+    capture->has_verify_plain = 0;
+    memset(capture->verify_sample, 0, sizeof(capture->verify_sample));
+    memset(capture->verify_plain, 0, sizeof(capture->verify_plain));
 }
 
 /* ── drm_lib_decrypt_itun ───────────────────────────────────────────────────*/

@@ -34,9 +34,10 @@ cmake -S "$INKCITRUS/native/macos" -B "$BUILD_DIR" \
   -DCMAKE_OSX_ARCHITECTURES=arm64 \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
   -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-cmake --build "$BUILD_DIR" --target core-loader token-refresh-scheduler-tests cli-v2-tests native-auth-fake-sdk-tests guest-threads-tests crash-probe-guard-tests -j "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+cmake --build "$BUILD_DIR" --target core-loader token-refresh-scheduler-tests cli-v2-tests fairplay-aes-extract-tests native-auth-fake-sdk-tests guest-threads-tests crash-probe-guard-tests -j "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 "$BUILD_DIR/token-refresh-scheduler-tests"
 "$BUILD_DIR/cli-v2-tests"
+"$BUILD_DIR/fairplay-aes-extract-tests"
 "$BUILD_DIR/native-auth-fake-sdk-tests"
 "$BUILD_DIR/guest-threads-tests"
 "$BUILD_DIR/crash-probe-guard-tests"

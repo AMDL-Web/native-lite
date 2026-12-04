@@ -60,7 +60,10 @@ existing `regions` and `name` members:
   "data": {
     "regions": ["cn"],
     "name": "",
-    "capabilities": { "key": true },
+    "capabilities": {
+      "key": true,
+      "keyFormats": ["aes128cbc", "x86"]
+    },
     "keyEpoch": 1
   }
 }
@@ -69,15 +72,32 @@ existing `regions` and `name` members:
 - `key`: the backend serves `/key` templates decrypted byte-exactly by
   `amcore-go/fairplay` (x86_64 Temari on Linux/Windows; lifted arm64 template on
   macOS arm64).
+- `keyFormats`: optional additive list advertising supported `/key?format=...`
+  payload shapes:
+  - Linux x86_64 & Windows x64: `["aes128cbc", "x86"]`
+  - macOS arm64: `["arm64"]` (empty when `MACOS_KEY_ARM64=0`; `amcore-go/fairplay`
+    still extracts and caches compact `aes128cbc` client-side from arm64 templates)
+- `GET /key?adamId=<id>&uri=<skd uri>&format=aes128cbc`: when the server
+  advertises `"aes128cbc"` in `capabilities.keyFormats` and cryptographically
+  self-verifies the extracted AES-128-CBC `(key, iv)` against 4 blocks (64 B) of
+  live white-box plaintext (`common/fairplay_aes_extract.hpp`), it returns a
+  canonical compact payload:
+  `{"arch":"aes128cbc","key":"<base64 16B>","iv":"<base64 16B>"}` (~85 B, vs
+  ~56 KB legacy x86 JSON). If extraction or self-verification ever fails, the
+  server transparently falls back to the full legacy white-box template.
+- Omitting `format` preserves 100% backward compatibility with older clients by
+  returning the full legacy template, while additively including `"aesKey"` and
+  `"aesIv"` when self-verification succeeded so newer `amcore-go` clients can
+  skip base64-decoding the 40 KB `ctx`/`state` buffers.
 - `POST /decrypt-sample` has been removed across all three platforms now that
   all platforms serve verified `/key` templates and align directly with
   `wrapper-lite`'s HTTP contract.
 
 Current values by platform:
 
-- macOS arm64: `key: true` (lifted arm64 white-box template verified with `amcore-go/fairplay`).
-- Windows x64: `key: true` (x86_64 Dobby capture verified with Go Temari).
-- Linux x86_64: `key: true` (x86_64 Dobby capture verified with Go Temari).
+- macOS arm64: `key: true`, `keyFormats: ["arm64"]` (lifted arm64 white-box template verified with `amcore-go/fairplay`).
+- Windows x64: `key: true`, `keyFormats: ["aes128cbc", "x86"]` (x86_64 Dobby capture + verified AES-128-CBC extraction).
+- Linux x86_64: `key: true`, `keyFormats: ["aes128cbc", "x86"]` (x86_64 Dobby capture + verified AES-128-CBC extraction).
 
 All clients use the standard `wrapper-lite` `/key` + pure-Go `amcore-go/fairplay`
 decryption path across all three platforms.
