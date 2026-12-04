@@ -254,6 +254,7 @@ jobs:
           "$RT/abort-recovery-tests.exe"
           "$RT/token-refresh-scheduler-tests.exe"
           "$RT/cli-v2-tests.exe"
+          "$RT/fairplay-aes-extract-tests.exe"
           # Run the real-Windows guest pthread handle-budget & key-0 isolation smoke test.
           (cd "$RT" && ./thread-lifecycle-smoke.exe)
 

@@ -33,6 +33,7 @@
 #include "third_party/adam-drm/native/drm_lib.h"
 #include "native_apple_api.h"
 #include "../common/cli_v2.hpp"
+#include "../common/fairplay_aes_extract.hpp"
 #include "../common/logger.h"
 #include "../common/token_refresh_scheduler.hpp"
 #include "platform_dl.h"
@@ -556,6 +557,10 @@ struct CachedPrefetchKey {
     bool valid = false;
     unsigned lease_epoch = 0;
     std::chrono::steady_clock::time_point captured_at{};
+    bool has_aes = false;
+    native_lite::fairplay::Aes128CbcKey aes_key{};
+    std::string compact_response;
+    std::string legacy_response;
     std::string content_key;
     uint8_t ctx[0x8000]{};
     uint8_t state[0x2100]{};
@@ -580,20 +585,45 @@ static void add_key_template_fields(cJSON *data, const uint8_t *ctx_buf, size_t 
     snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)rbp); cJSON_AddStringToObject(data, "rbp", tmp);
 }
 
-static void reply_key_capture(httplib::Response &res, const std::string &adamId,
-                              const std::string &uri, const char *content_key,
-                              bool has_template, const uint8_t *ctx_buf,
-                              const uint8_t *state_buf, uint64_t rcx, uint64_t rax,
-                              uint64_t rdx, uint64_t r9, uint64_t rbp) {
+static std::string format_key_capture(const std::string &adamId,
+                                      const std::string &uri, const char *content_key,
+                                      bool has_template, const uint8_t *ctx_buf,
+                                      const uint8_t *state_buf, uint64_t rcx, uint64_t rax,
+                                      uint64_t rdx, uint64_t r9, uint64_t rbp,
+                                      const native_lite::fairplay::Aes128CbcKey *aes_key,
+                                      bool want_compact) {
+    if (want_compact && aes_key) {
+        return native_lite::fairplay::format_compact_key_envelope(*aes_key);
+    }
     cJSON *data = cJSON_CreateObject();
     cJSON_AddStringToObject(data, "adamId", adamId.c_str());
     cJSON_AddStringToObject(data, "keyUri", uri.c_str());
     cJSON_AddStringToObject(data, "contentKey", content_key);
+    if (aes_key) {
+        std::string aes_key_b64 = native_lite::fairplay::base64_encode_key_or_iv(aes_key->key);
+        std::string aes_iv_b64 = native_lite::fairplay::base64_encode_key_or_iv(aes_key->iv);
+        cJSON_AddStringToObject(data, "aesKey", aes_key_b64.c_str());
+        cJSON_AddStringToObject(data, "aesIv", aes_iv_b64.c_str());
+    }
     if (has_template) {
         add_key_template_fields(data, ctx_buf, 0x8000, state_buf, 0x2100,
                                 rcx, rax, rdx, r9, rbp);
     }
-    res.set_content(json_success(data), "application/json");
+    return json_success(data);
+}
+
+static bool extract_verified_aes_key(const drm_key_capture_t &cap,
+                                     native_lite::fairplay::Aes128CbcKey *out) {
+    if (!cap.has_template || !cap.has_verify_plain) return false;
+    bool ok = native_lite::fairplay::extract_and_verify_x86_aes128_cbc(
+        cap.ctx, sizeof(cap.ctx), cap.state, sizeof(cap.state),
+        cap.rcx, cap.rax, cap.verify_sample, cap.verify_plain,
+        sizeof(cap.verify_plain), out);
+    if (!ok) {
+        fprintf(stderr, "[WARN] fairplay aes128cbc self-verification failed; falling back to x86 template\n");
+        fflush(stderr);
+    }
+    return ok;
 }
 
 static bool run_key_capture(httplib::Response &res, const std::string &adamId,
@@ -632,6 +662,8 @@ static bool run_key_capture(httplib::Response &res, const std::string &adamId,
 static void handle_key(const httplib::Request &req, httplib::Response &res) {
     std::string adamId = req.get_param_value("adamId");
     std::string uri = req.get_param_value("uri");
+    const bool want_compact = native_lite::fairplay::is_compact_aes128cbc_format(
+        req.get_param_value("format"));
     if (adamId.empty()) { res.set_content(json_error(400, "missing adamId"), "application/json"); return; }
     if (uri.empty()) { res.set_content(json_error(400, "missing uri"), "application/json"); return; }
     static const char *kPrefetchUri = "skd://itunes.apple.com/P000000000/s1/e1";
@@ -651,14 +683,31 @@ static void handle_key(const httplib::Request &req, httplib::Response &res) {
         if (g_prefetch_key_cache.valid &&
             g_prefetch_key_cache.lease_epoch == cur_epoch &&
             (now - g_prefetch_key_cache.captured_at) < kPrefetchTemplateTTL) {
-            reply_key_capture(res, adamId, uri, g_prefetch_key_cache.content_key.c_str(),
-                              true, g_prefetch_key_cache.ctx, g_prefetch_key_cache.state,
-                              g_prefetch_key_cache.rcx, g_prefetch_key_cache.rax,
-                              g_prefetch_key_cache.rdx, g_prefetch_key_cache.r9,
-                              g_prefetch_key_cache.rbp);
+            if (want_compact && g_prefetch_key_cache.has_aes &&
+                !g_prefetch_key_cache.compact_response.empty()) {
+                res.set_content(g_prefetch_key_cache.compact_response, "application/json");
+                return;
+            }
+            if (g_prefetch_key_cache.legacy_response.empty()) {
+                g_prefetch_key_cache.legacy_response = format_key_capture(
+                    adamId, uri, g_prefetch_key_cache.content_key.c_str(),
+                    true, g_prefetch_key_cache.ctx, g_prefetch_key_cache.state,
+                    g_prefetch_key_cache.rcx, g_prefetch_key_cache.rax,
+                    g_prefetch_key_cache.rdx, g_prefetch_key_cache.r9,
+                    g_prefetch_key_cache.rbp,
+                    g_prefetch_key_cache.has_aes ? &g_prefetch_key_cache.aes_key : nullptr,
+                    false);
+            }
+            res.set_content(g_prefetch_key_cache.legacy_response, "application/json");
             return;
         }
         if (!run_key_capture(res, adamId, uri, timeout, &cap)) return;
+        native_lite::fairplay::Aes128CbcKey aes_key{};
+        const bool has_aes = extract_verified_aes_key(cap, &aes_key);
+        std::string body = format_key_capture(
+            adamId, uri, cap.content_key, cap.has_template != 0,
+            cap.ctx, cap.state, cap.rcx, cap.rax, cap.rdx, cap.r9, cap.rbp,
+            has_aes ? &aes_key : nullptr, want_compact);
         if (cap.has_template) {
             g_prefetch_key_cache.content_key = cap.content_key;
             memcpy(g_prefetch_key_cache.ctx, cap.ctx, sizeof(g_prefetch_key_cache.ctx));
@@ -668,19 +717,29 @@ static void handle_key(const httplib::Request &req, httplib::Response &res) {
             g_prefetch_key_cache.rdx = cap.rdx;
             g_prefetch_key_cache.r9 = cap.r9;
             g_prefetch_key_cache.rbp = cap.rbp;
+            g_prefetch_key_cache.has_aes = has_aes;
+            g_prefetch_key_cache.aes_key = aes_key;
+            g_prefetch_key_cache.compact_response = has_aes
+                ? native_lite::fairplay::format_compact_key_envelope(aes_key)
+                : std::string();
+            g_prefetch_key_cache.legacy_response = (want_compact && has_aes) ? std::string() : body;
             g_prefetch_key_cache.lease_epoch = current_lease_epoch();
             g_prefetch_key_cache.captured_at = std::chrono::steady_clock::now();
             g_prefetch_key_cache.valid = true;
         }
-        reply_key_capture(res, adamId, uri, cap.content_key, cap.has_template != 0,
-                          cap.ctx, cap.state, cap.rcx, cap.rax, cap.rdx, cap.r9, cap.rbp);
+        res.set_content(body, "application/json");
         p_key_capture_free(&cap);
         return;
     }
 
     if (!run_key_capture(res, adamId, uri, timeout, &cap)) return;
-    reply_key_capture(res, adamId, uri, cap.content_key, cap.has_template != 0,
-                      cap.ctx, cap.state, cap.rcx, cap.rax, cap.rdx, cap.r9, cap.rbp);
+    native_lite::fairplay::Aes128CbcKey aes_key{};
+    const bool has_aes = extract_verified_aes_key(cap, &aes_key);
+    res.set_content(format_key_capture(
+                        adamId, uri, cap.content_key, cap.has_template != 0,
+                        cap.ctx, cap.state, cap.rcx, cap.rax, cap.rdx, cap.r9, cap.rbp,
+                        has_aes ? &aes_key : nullptr, want_compact),
+                    "application/json");
     p_key_capture_free(&cap);
 }
 
@@ -1132,6 +1191,10 @@ int main(int argc, char **argv) {
         cJSON_AddStringToObject(data, "name", g_apple_id.c_str());
         cJSON *capabilities = cJSON_CreateObject();
         cJSON_AddBoolToObject(capabilities, "key", true);
+        cJSON *key_formats = cJSON_CreateArray();
+        cJSON_AddItemToArray(key_formats, cJSON_CreateString("aes128cbc"));
+        cJSON_AddItemToArray(key_formats, cJSON_CreateString("x86"));
+        cJSON_AddItemToObject(capabilities, "keyFormats", key_formats);
         cJSON_AddItemToObject(data, "capabilities", capabilities);
         /* A lease refresh invalidates every key template; clients cache a
          * template only while this epoch stays unchanged. */

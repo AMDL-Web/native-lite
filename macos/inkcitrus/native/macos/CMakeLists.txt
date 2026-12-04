@@ -27,6 +27,10 @@ add_executable(token-refresh-scheduler-tests
 add_executable(cli-v2-tests
   ${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/cli_v2_tests.cpp)
 
+# Shared FairPlay AES-128-CBC extractor unit test (common/fairplay_aes_extract.hpp).
+add_executable(fairplay-aes-extract-tests
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/fairplay_aes_extract_tests.cpp)
+
 # Deterministic guest thread cap test (refusal path cannot be reached by the
 # light soak workload).
 add_executable(guest-threads-tests guest_threads_tests.cpp guest_threads.cpp)

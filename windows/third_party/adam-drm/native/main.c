@@ -1621,10 +1621,22 @@ static int capture_content_template(const char *adam, const char *uri,
                                     uint8_t *ctx_out, uint8_t *state_out,
                                     uint64_t *rcx, uint64_t *rax, uint64_t *rdx,
                                     uint64_t *r9, uint64_t *rbp,
+                                    uint8_t *verify_sample_out,
+                                    uint8_t *verify_plain_out,
                                     const struct shared_ptr *known,
                                     int with_refresh) {
     /* 会话刷新是安全网: 首次尝试不刷新, 失败后带 refresh 重试.  Caller must
      * hold g_fp_call_mutex; the locked refresh variant avoids self-deadlock. */
+    static const uint8_t k_verify_input[64] = {
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+        0x20, 0x31, 0x42, 0x53, 0x64, 0x75, 0x86, 0x97,
+        0xa8, 0xb9, 0xca, 0xdb, 0xec, 0xfd, 0x0e, 0x1f,
+        0x3a, 0x4b, 0x5c, 0x6d, 0x7e, 0x8f, 0x90, 0xa1,
+        0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18, 0x29,
+    };
     int rc = -1;
     struct shared_ptr owner = {.obj = NULL, .ctrl_blk = NULL};
     struct shared_ptr fetched = {.obj = NULL, .ctrl_blk = NULL};
@@ -1641,8 +1653,9 @@ static int capture_content_template(const char *adam, const char *uri,
     g_cap_target = kd;
     g_cap_armed = 1;
     g_cap_done = 0;
-    uint8_t dummy[64] = {0};
-    NfcRKVnxuKZy04KWbdFu71Ou(kd, 5, dummy, dummy, 64);  /* 触发 R1 hook */
+    uint8_t dummy[64];
+    memcpy(dummy, k_verify_input, sizeof(dummy));
+    NfcRKVnxuKZy04KWbdFu71Ou(kd, 5, dummy, dummy, 64);  /* 触发 R1 hook + 生成 4-block 自验真值 */
     g_cap_armed = 0;
     if (!g_cap_done) {
         fprintf(stderr, "[!] R1 capture not triggered\n");
@@ -1652,6 +1665,8 @@ static int capture_content_template(const char *adam, const char *uri,
     memcpy(state_out, g_cap_state, 0x2100);
     *rcx = g_cap_rcx; *rax = g_cap_rax; *rdx = g_cap_rdx;
     *r9 = g_cap_r9; *rbp = g_cap_rbp;
+    if (verify_sample_out) memcpy(verify_sample_out, k_verify_input, sizeof(k_verify_input));
+    if (verify_plain_out) memcpy(verify_plain_out, dummy, sizeof(dummy));
     rc = 0;
 
 out:
@@ -1682,10 +1697,14 @@ int native_capture_content_template_with_key(const char *adam, const char *uri,
                                              uint8_t *ctx_out, uint8_t *state_out,
                                              uint64_t *rcx, uint64_t *rax, uint64_t *rdx,
                                              uint64_t *r9, uint64_t *rbp,
+                                             uint8_t *verify_sample_out,
+                                             uint8_t *verify_plain_out,
                                              const struct shared_ptr *known,
                                              int with_refresh) {
     return capture_content_template(adam, uri, ctx_out, state_out,
-                                    rcx, rax, rdx, r9, rbp, known, with_refresh);
+                                    rcx, rax, rdx, r9, rbp,
+                                    verify_sample_out, verify_plain_out,
+                                    known, with_refresh);
 }
 
 int native_capture_content_template(const char *adam, const char *uri,
@@ -1693,7 +1712,8 @@ int native_capture_content_template(const char *adam, const char *uri,
                                     uint64_t *rcx, uint64_t *rax, uint64_t *rdx,
                                     uint64_t *r9, uint64_t *rbp, int with_refresh) {
     return capture_content_template(adam, uri, ctx_out, state_out,
-                                    rcx, rax, rdx, r9, rbp, NULL, with_refresh);
+                                    rcx, rax, rdx, r9, rbp,
+                                    NULL, NULL, NULL, with_refresh);
 }
 
 /* Owned-context bridge used by the library-mode bounded LRU.  The caller must
@@ -1819,13 +1839,13 @@ void handle_key_request(const int connfd) {
         uint64_t rcx = 0, rax = 0, rdx = 0, r9 = 0, rbp = 0;
         int cap_ok = capture_content_template(adamId, uri, cap_ctx, cap_state,
                                               &rcx, &rax, &rdx, &r9, &rbp,
-                                              &persistK, 0);
+                                              NULL, NULL, &persistK, 0);
         if (cap_ok != 0) {
             /* 首次失败: 带会话刷新重试; the refresh path fetches a fresh key. */
             fprintf(stderr, "[.] capture without refresh failed, retry with refresh\n");
             cap_ok = capture_content_template(adamId, uri, cap_ctx, cap_state,
                                               &rcx, &rax, &rdx, &r9, &rbp,
-                                              NULL, 1);
+                                              NULL, NULL, NULL, 1);
         }
         if (cap_ok == 0) {
             char ctx_b64[0x8000 * 4 / 3 + 8];

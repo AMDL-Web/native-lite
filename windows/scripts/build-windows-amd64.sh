@@ -170,6 +170,9 @@ g++ -O2 -std=c++17 -Wall -Wextra -Werror -static -pthread \
   "$SRC_ROOT/../common/cli_v2_tests.cpp" \
   -lwinpthread \
   -o "$RUNTIME_ROOT/cli-v2-tests.exe"
+g++ -O2 -std=c++17 -Wall -Wextra -Werror -static \
+  "$SRC_ROOT/../common/fairplay_aes_extract_tests.cpp" \
+  -o "$RUNTIME_ROOT/fairplay-aes-extract-tests.exe"
 # Guest pthread lifecycle regression test: resolves the shim hooks from
 # libhybris-core.dll and asserts detached/joined/unreaped-thread churn does
 # not grow the process handle count (docs/windows.md section 7 leak).
