@@ -5,6 +5,7 @@
 // captured x86_64 FairPlay template and 9344-byte ALAC sample.
 
 #include "fairplay_aes_extract.hpp"
+#include "../macos/inkcitrus/native/macos/arm64_r1_extract.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -255,6 +256,155 @@ void test_synthetic_x86_extraction_and_rejection(uint8_t cin_value) {
                                               rcx, rax, kVerifyInput, verify_pt, kVerifyBytes, &out_nl));
 }
 
+void write_le64(uint8_t* p, uint64_t v) {
+    for (int i = 0; i < 8; ++i) p[i] = static_cast<uint8_t>(v >> (i * 8));
+}
+
+void test_synthetic_arm64_extraction_and_rejection() {
+    // Non-trivial GF(2)-linear bijection L(x) = x ^ rotl(x,1) ^ rotl(x,2).
+    uint8_t L[256], Linv[256];
+    for (int x = 0; x < 256; ++x) {
+        const uint8_t b = static_cast<uint8_t>(x);
+        const uint8_t rot1 = static_cast<uint8_t>((b << 1) | (b >> 7));
+        const uint8_t rot2 = static_cast<uint8_t>((b << 2) | (b >> 6));
+        L[x] = static_cast<uint8_t>(b ^ rot1 ^ rot2);
+    }
+    for (int x = 0; x < 256; ++x) Linv[L[x]] = static_cast<uint8_t>(x);
+
+    const uint8_t want_key[16] = {
+        0x13, 0x37, 0x42, 0x99, 0xa5, 0xb6, 0xc7, 0xd8,
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+    };
+    const uint8_t want_iv[16] = {
+        0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+        0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78,
+    };
+    uint8_t rk[11][16];
+    detail::expand_aes128_round_keys(want_key, rk);
+    const uint8_t* k10 = rk[10];
+
+    constexpr uint64_t sp_base = 0x16f000000ULL;
+    std::vector<uint8_t> frame(0x20000, 0);
+
+    const size_t t_in_off = 0x4000;
+    const size_t t_out_off = 0x4200;
+    const uint8_t c_in = 0x6b;
+    const uint8_t c_out = 0x94;
+    for (int i = 0; i < 256; ++i) {
+        frame[t_in_off + i] = static_cast<uint8_t>(L[i] ^ c_in);
+        frame[t_out_off + i] = static_cast<uint8_t>(Linv[i] ^ c_out);
+    }
+    write_le64(frame.data() + 0x2418, sp_base + t_in_off);
+    write_le64(frame.data() + 0x2410, sp_base + t_out_off);
+
+    static constexpr uint32_t kTdSlots[4] = {0x26f0, 0x2730, 0x26f8, 0x2710};
+    static constexpr uint8_t kCins[4] = {0xe5, 0x2a, 0x7f, 0xc1};
+    for (int t = 0; t < 4; ++t) {
+        const size_t td_off = 0x5000 + static_cast<size_t>(t) * 0x400;
+        write_le64(frame.data() + kTdSlots[t], sp_base + td_off);
+        for (int x = 0; x < 256; ++x) {
+            const uint8_t tbl_idx = static_cast<uint8_t>(L[x] ^ kCins[t]);
+            const uint8_t b0 = static_cast<uint8_t>(
+                L[detail::gf_mul(detail::kAesInvSbox[x], 0x0e)] ^ (0x11 + t * 0x22));
+            const uint32_t word = static_cast<uint32_t>(b0) << ((t * 8) & 24);
+            const size_t pos = td_off + static_cast<size_t>(tbl_idx) * 4;
+            frame[pos + 0] = static_cast<uint8_t>(word);
+            frame[pos + 1] = static_cast<uint8_t>(word >> 8);
+            frame[pos + 2] = static_cast<uint8_t>(word >> 16);
+            frame[pos + 3] = static_cast<uint8_t>(word >> 24);
+        }
+    }
+
+    uint8_t r1_idx[16];
+    for (int i = 0; i < 16; ++i) {
+        r1_idx[i] = static_cast<uint8_t>(L[k10[i]] ^ kCins[i & 3]);
+    }
+
+    // Use non-zero random-looking 4-block verify_sample (matching macOS arc4random_buf).
+    const uint8_t verify_ct[kVerifyBytes] = {
+        0x91, 0x82, 0x73, 0x64, 0x55, 0x46, 0x37, 0x28,
+        0x19, 0x0a, 0xfb, 0xec, 0xdd, 0xce, 0xbf, 0xa0,
+        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+        0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
+        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02,
+        0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
+        0x5c, 0x6d, 0x7e, 0x8f, 0x90, 0xa1, 0xb2, 0xc3,
+        0xd4, 0xe5, 0xf6, 0x07, 0x18, 0x29, 0x3a, 0x4b,
+    };
+    uint8_t verify_pt[kVerifyBytes];
+    assert(aes128_cbc_decrypt(want_key, want_iv, verify_ct, verify_pt, kVerifyBytes));
+
+    Aes128CbcKey got{};
+    assert(extract_and_verify_arm64_aes128_cbc(frame.data(), frame.size(), sp_base,
+                                               r1_idx, verify_ct, verify_pt, kVerifyBytes, &got));
+    assert(std::memcmp(got.key, want_key, 16) == 0);
+    assert(std::memcmp(got.iv, want_iv, 16) == 0);
+
+    // Tamper verify_pt in blocks 1..3 (block 0 alone defines IV, so blocks 1..3
+    // independently catch any key or chaining mismatch).
+    for (size_t bad_pos : {size_t(16), size_t(32), size_t(48), size_t(63)}) {
+        uint8_t bad_pt[kVerifyBytes];
+        std::memcpy(bad_pt, verify_pt, kVerifyBytes);
+        bad_pt[bad_pos] ^= 0x01;
+        Aes128CbcKey out_bad{};
+        std::memset(out_bad.key, 0xaa, sizeof(out_bad.key));
+        std::memset(out_bad.iv, 0xaa, sizeof(out_bad.iv));
+        assert(!extract_and_verify_arm64_aes128_cbc(frame.data(), frame.size(), sp_base,
+                                                    r1_idx, verify_ct, bad_pt, kVerifyBytes, &out_bad));
+        uint8_t zeros[16]{};
+        assert(std::memcmp(out_bad.key, zeros, 16) == 0);
+        assert(std::memcmp(out_bad.iv, zeros, 16) == 0);
+    }
+
+    // Pointer underflow (ptr < sp_base) and out-of-bounds overflow must reject cleanly.
+    {
+        std::vector<uint8_t> f_under = frame;
+        write_le64(f_under.data() + 0x2418, sp_base - 16);
+        Aes128CbcKey out_u{};
+        assert(!extract_and_verify_arm64_aes128_cbc(f_under.data(), f_under.size(), sp_base,
+                                                    r1_idx, verify_ct, verify_pt, kVerifyBytes, &out_u));
+    }
+    {
+        std::vector<uint8_t> f_over = frame;
+        write_le64(f_over.data() + 0x26f0, sp_base + frame.size() - 512);
+        Aes128CbcKey out_o{};
+        assert(!extract_and_verify_arm64_aes128_cbc(f_over.data(), f_over.size(), sp_base,
+                                                    r1_idx, verify_ct, verify_pt, kVerifyBytes, &out_o));
+    }
+    // Misaligned Td pointer (off % 4 != 0) must reject cleanly.
+    {
+        std::vector<uint8_t> f_mis = frame;
+        write_le64(f_mis.data() + 0x26f0, sp_base + 0x5002);
+        Aes128CbcKey out_m{};
+        assert(!extract_and_verify_arm64_aes128_cbc(f_mis.data(), f_mis.size(), sp_base,
+                                                    r1_idx, verify_ct, verify_pt, kVerifyBytes, &out_m));
+    }
+    // Broken GF(2) linearity must reject cleanly.
+    {
+        std::vector<uint8_t> f_nl = frame;
+        f_nl[t_in_off + 1] ^= 0x01;
+        Aes128CbcKey out_nl{};
+        assert(!extract_and_verify_arm64_aes128_cbc(f_nl.data(), f_nl.size(), sp_base,
+                                                    r1_idx, verify_ct, verify_pt, kVerifyBytes, &out_nl));
+    }
+    // Too-short verify_len (< 48 B) must reject cleanly.
+    {
+        Aes128CbcKey out_short{};
+        assert(!extract_and_verify_arm64_aes128_cbc(frame.data(), frame.size(), sp_base,
+                                                    r1_idx, verify_ct, verify_pt, 32, &out_short));
+    }
+    // Verify capture_arm64_r1_indices bounds safety and non-mutation on arbitrary frame.
+    {
+        std::vector<uint8_t> copy_before = frame;
+        uint64_t wild_regs[31]{};
+        for (int i = 0; i < 31; ++i) wild_regs[i] = 0xdeadbeef00000000ULL + static_cast<uint64_t>(i);
+        uint8_t out_r1[16]{};
+        assert(capture_arm64_r1_indices(frame.data(), frame.size(), wild_regs, sp_base, 0x16f900000ULL, out_r1));
+        assert(frame == copy_before);
+        assert(!capture_arm64_r1_indices(nullptr, 0, wild_regs, sp_base, 0, out_r1));
+    }
+}
+
 std::vector<uint8_t> b64_decode(const std::string& s) {
     auto val = [](char c) -> int {
         if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -335,6 +485,7 @@ int main() {
     test_key_schedule_roundtrip();
     test_synthetic_x86_extraction_and_rejection(0xe5);
     test_synthetic_x86_extraction_and_rejection(0x3c);
+    test_synthetic_arm64_extraction_and_rejection();
     assert(is_compact_aes128cbc_format("aes128cbc"));
     assert(!is_compact_aes128cbc_format(""));
     assert(!is_compact_aes128cbc_format("x86"));

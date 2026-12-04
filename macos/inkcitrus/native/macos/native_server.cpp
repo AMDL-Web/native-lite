@@ -4,7 +4,9 @@
 #include "native_tokens.h"
 #include "key_context.h"
 #include "template_capture.h"
+#include "arm64_r1_extract.hpp"
 #include "guest_threads.h"
+#include "../../../../common/fairplay_aes_extract.hpp"
 #include "../../../../common/guest_watchdog.hpp"
 #include "../../../../common/key_lane_cache.hpp"
 #include "../../../../common/process_stats.hpp"
@@ -41,6 +43,10 @@ struct PrefetchTemplateCache {
     unsigned long long leaseEpoch = 0;
     std::chrono::steady_clock::time_point capturedAt{};
     NativeArm64Template tmpl;
+    bool hasAes = false;
+    native_lite::fairplay::Aes128CbcKey aesKey{};
+    std::string compactResponse;
+    std::string legacyResponse;
 };
 PrefetchTemplateCache prefetchTemplateCache;
 constexpr auto prefetchTemplateTTL = std::chrono::hours(6);
@@ -88,6 +94,70 @@ std::string b64encode(const unsigned char* data, size_t len) {
         out += (i + 2 < len) ? tbl[n & 63] : '=';
     }
     return out;
+}
+
+bool extractVerifiedArm64AesKey(const NativeArm64Template& tmpl,
+                                native_lite::fairplay::Aes128CbcKey* out) {
+    if (!out || tmpl.frame.empty()) return false;
+    uint8_t r1_idx[16]{};
+    const auto* frame_bytes = reinterpret_cast<const uint8_t*>(tmpl.frame.data());
+    if (!native_lite::fairplay::capture_arm64_r1_indices(
+            frame_bytes, tmpl.frame.size(), tmpl.registers,
+            tmpl.sp_base, tmpl.blk_base, r1_idx)) {
+        return false;
+    }
+    const bool ok = native_lite::fairplay::extract_and_verify_arm64_aes128_cbc(
+        frame_bytes, tmpl.frame.size(), tmpl.sp_base, r1_idx,
+        reinterpret_cast<const uint8_t*>(tmpl.verify_sample),
+        reinterpret_cast<const uint8_t*>(tmpl.verify_plain),
+        sizeof(tmpl.verify_plain), out);
+    if (!ok) {
+        std::fprintf(stderr, "[WARN] fairplay arm64 aes128cbc self-verification failed; falling back to arm64 template\n");
+        std::fflush(stderr);
+    }
+    return ok;
+}
+
+std::string formatArm64KeyResponse(const std::string& adamId, const std::string& keyUri,
+                                   const NativeArm64Template& tmpl,
+                                   const native_lite::fairplay::Aes128CbcKey* aesKey,
+                                   bool wantCompact) {
+    if (wantCompact && aesKey) {
+        return native_lite::fairplay::format_compact_key_envelope(*aesKey);
+    }
+    cJSON* data = cJSON_CreateObject();
+    cJSON_AddStringToObject(data, "arch", "arm64");
+    cJSON_AddStringToObject(data, "adamId", adamId.c_str());
+    cJSON_AddStringToObject(data, "keyUri", keyUri.c_str());
+    if (aesKey) {
+        const std::string aesKeyB64 = native_lite::fairplay::base64_encode_key_or_iv(aesKey->key);
+        const std::string aesIvB64 = native_lite::fairplay::base64_encode_key_or_iv(aesKey->iv);
+        cJSON_AddStringToObject(data, "aesKey", aesKeyB64.c_str());
+        cJSON_AddStringToObject(data, "aesIv", aesIvB64.c_str());
+    }
+    cJSON_AddStringToObject(data, "ctx", b64encode(tmpl.ctx.data(), tmpl.ctx.size()).c_str());
+    cJSON_AddStringToObject(data, "frame", b64encode(tmpl.frame.data(), tmpl.frame.size()).c_str());
+    cJSON* regs = cJSON_CreateArray();
+    for (int i = 0; i < 31; i++) {
+        char text[32];
+        std::snprintf(text, sizeof(text), "0x%llx", (unsigned long long)tmpl.registers[i]);
+        cJSON_AddItemToArray(regs, cJSON_CreateString(text));
+    }
+    cJSON_AddItemToObject(data, "x", regs);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long)tmpl.sp_base);
+    cJSON_AddStringToObject(data, "spBase", buf);
+    std::snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long)tmpl.ctx_base);
+    cJSON_AddStringToObject(data, "ctxBase", buf);
+    std::snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long)tmpl.blk_base);
+    cJSON_AddStringToObject(data, "blkBase", buf);
+    if (std::getenv("NATIVE_KEY_VERIFY")) {
+        cJSON* verify = cJSON_CreateObject();
+        cJSON_AddStringToObject(verify, "sample", b64encode(tmpl.verify_sample, sizeof(tmpl.verify_sample)).c_str());
+        cJSON_AddStringToObject(verify, "plain", b64encode(tmpl.verify_plain, sizeof(tmpl.verify_plain)).c_str());
+        cJSON_AddItemToObject(data, "verify", verify);
+    }
+    return jsonSuccess(data);
 }
 
 #include "../../../../common/storefront_ids.inc"
@@ -343,6 +413,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
         cJSON_AddBoolToObject(capabilities, "key", arm64Key);
         cJSON* keyFormats = cJSON_CreateArray();
         if (arm64Key) {
+            cJSON_AddItemToArray(keyFormats, cJSON_CreateString("aes128cbc"));
             cJSON_AddItemToArray(keyFormats, cJSON_CreateString("arm64"));
         }
         cJSON_AddItemToObject(capabilities, "keyFormats", keyFormats);
@@ -460,6 +531,8 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
     server.Get("/key", [sessionDir, library, base, runtime_dir](const httplib::Request& req, httplib::Response& res) {
         std::string adamId = req.has_param("adamId") ? req.get_param_value("adamId") : std::string();
         std::string keyUri = req.has_param("uri") ? req.get_param_value("uri") : std::string();
+        const bool wantCompact = native_lite::fairplay::is_compact_aes128cbc_format(
+            req.has_param("format") ? req.get_param_value("format") : std::string());
         if (adamId.empty() || keyUri.rfind("skd://", 0) != 0) {
             res.set_content(jsonError(400, "missing adamId or uri"), "application/json");
             return;
@@ -478,28 +551,56 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
             if (prefetchTemplateCache.valid &&
                 prefetchTemplateCache.leaseEpoch == curLease &&
                 (now - prefetchTemplateCache.capturedAt) < prefetchTemplateTTL) {
-                tmpl = prefetchTemplateCache.tmpl;
-                ok = true;
-            } else {
-                finished = native_lite::run_guest_bounded<int>("key", timeout,
-                    [&]() { ok = native_capture_arm64_template(library, base, runtime_dir.c_str(),
-                                                              adamId.c_str(), keyUri.c_str(), &tmpl, &failure);
-                            return 0; },
-                    nullptr);
-                if (finished && ok) {
-                    prefetchTemplateCache.tmpl = tmpl;
-                    prefetchTemplateCache.leaseEpoch = native_key_contexts_lease_epoch();
-                    prefetchTemplateCache.capturedAt = std::chrono::steady_clock::now();
-                    prefetchTemplateCache.valid = true;
+                if (wantCompact && prefetchTemplateCache.hasAes &&
+                    !prefetchTemplateCache.compactResponse.empty()) {
+                    res.set_content(prefetchTemplateCache.compactResponse, "application/json");
+                    return;
                 }
+                if (prefetchTemplateCache.legacyResponse.empty()) {
+                    prefetchTemplateCache.legacyResponse = formatArm64KeyResponse(
+                        adamId, keyUri, prefetchTemplateCache.tmpl,
+                        prefetchTemplateCache.hasAes ? &prefetchTemplateCache.aesKey : nullptr,
+                        false);
+                }
+                res.set_content(prefetchTemplateCache.legacyResponse, "application/json");
+                return;
             }
-        } else {
             finished = native_lite::run_guest_bounded<int>("key", timeout,
                 [&]() { ok = native_capture_arm64_template(library, base, runtime_dir.c_str(),
                                                           adamId.c_str(), keyUri.c_str(), &tmpl, &failure);
                         return 0; },
                 nullptr);
+            if (!finished) {
+                res.status = 503;
+                res.set_content(jsonError(503, "guest key capture timed out"), "application/json");
+                return;
+            }
+            if (!ok) {
+                res.set_content(jsonError(500, failure.c_str()), "application/json");
+                return;
+            }
+            native_lite::fairplay::Aes128CbcKey aesKey{};
+            const bool hasAes = extractVerifiedArm64AesKey(tmpl, &aesKey);
+            std::string body = formatArm64KeyResponse(
+                adamId, keyUri, tmpl, hasAes ? &aesKey : nullptr, wantCompact);
+            prefetchTemplateCache.tmpl = std::move(tmpl);
+            prefetchTemplateCache.hasAes = hasAes;
+            prefetchTemplateCache.aesKey = aesKey;
+            prefetchTemplateCache.compactResponse = hasAes
+                ? native_lite::fairplay::format_compact_key_envelope(aesKey)
+                : std::string();
+            prefetchTemplateCache.legacyResponse = (wantCompact && hasAes) ? std::string() : body;
+            prefetchTemplateCache.leaseEpoch = native_key_contexts_lease_epoch();
+            prefetchTemplateCache.capturedAt = std::chrono::steady_clock::now();
+            prefetchTemplateCache.valid = true;
+            res.set_content(body, "application/json");
+            return;
         }
+        finished = native_lite::run_guest_bounded<int>("key", timeout,
+            [&]() { ok = native_capture_arm64_template(library, base, runtime_dir.c_str(),
+                                                      adamId.c_str(), keyUri.c_str(), &tmpl, &failure);
+                    return 0; },
+            nullptr);
         if (!finished) {
             res.status = 503;
             res.set_content(jsonError(503, "guest key capture timed out"), "application/json");
@@ -509,33 +610,11 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
             res.set_content(jsonError(500, failure.c_str()), "application/json");
             return;
         }
-        cJSON* data = cJSON_CreateObject();
-        cJSON_AddStringToObject(data, "arch", "arm64");
-        cJSON_AddStringToObject(data, "adamId", adamId.c_str());
-        cJSON_AddStringToObject(data, "keyUri", keyUri.c_str());
-        cJSON_AddStringToObject(data, "ctx", b64encode(tmpl.ctx.data(), tmpl.ctx.size()).c_str());
-        cJSON_AddStringToObject(data, "frame", b64encode(tmpl.frame.data(), tmpl.frame.size()).c_str());
-        cJSON* regs = cJSON_CreateArray();
-        for (int i = 0; i < 31; i++) {
-            char text[32];
-            std::snprintf(text, sizeof(text), "0x%llx", (unsigned long long)tmpl.registers[i]);
-            cJSON_AddItemToArray(regs, cJSON_CreateString(text));
-        }
-        cJSON_AddItemToObject(data, "x", regs);
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long)tmpl.sp_base);
-        cJSON_AddStringToObject(data, "spBase", buf);
-        std::snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long)tmpl.ctx_base);
-        cJSON_AddStringToObject(data, "ctxBase", buf);
-        std::snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long)tmpl.blk_base);
-        cJSON_AddStringToObject(data, "blkBase", buf);
-        if (std::getenv("NATIVE_KEY_VERIFY")) {
-            cJSON* verify = cJSON_CreateObject();
-            cJSON_AddStringToObject(verify, "sample", b64encode(tmpl.verify_sample, sizeof(tmpl.verify_sample)).c_str());
-            cJSON_AddStringToObject(verify, "plain", b64encode(tmpl.verify_plain, sizeof(tmpl.verify_plain)).c_str());
-            cJSON_AddItemToObject(data, "verify", verify);
-        }
-        res.set_content(jsonSuccess(data), "application/json");
+        native_lite::fairplay::Aes128CbcKey aesKey{};
+        const bool hasAes = extractVerifiedArm64AesKey(tmpl, &aesKey);
+        res.set_content(formatArm64KeyResponse(adamId, keyUri, tmpl,
+                                               hasAes ? &aesKey : nullptr, wantCompact),
+                        "application/json");
     });
 
     server.set_error_handler([](const httplib::Request&, httplib::Response& res) {

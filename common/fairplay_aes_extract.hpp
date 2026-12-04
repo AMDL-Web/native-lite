@@ -116,6 +116,11 @@ inline uint32_t read_le32(const uint8_t* p) {
            (static_cast<uint32_t>(p[3]) << 24);
 }
 
+inline uint64_t read_le64(const uint8_t* p) {
+    return static_cast<uint64_t>(read_le32(p)) |
+           (static_cast<uint64_t>(read_le32(p + 4)) << 32);
+}
+
 inline bool is_gf2_linear(const uint8_t tbl[256]) {
     if (tbl[0] != 0) return false;
     for (int i = 1; i < 256; ++i) {
@@ -399,6 +404,87 @@ inline bool extract_and_verify_x86_aes128_cbc(const uint8_t* ctx, size_t ctx_len
     if (!extract_x86_aes128_cbc_unverified(ctx, ctx_len, state, state_len, rcx, rax, &cand)) {
         return false;
     }
+    uint8_t decrypted[1024];
+    if (!aes128_cbc_decrypt(cand.key, cand.iv, verify_ct, decrypted, verify_len)) {
+        return false;
+    }
+    if (std::memcmp(decrypted, verify_pt, verify_len) != 0) {
+        return false;
+    }
+    *out = cand;
+    return true;
+}
+
+// Extracts and cryptographically self-verifies the AES-128-CBC (key, iv) from
+// an arm64 FairPlay white-box frame image, given the 16 Round-1 Td lookup
+// indices captured at ct == 0 (see macos/inkcitrus/native/macos/arm64_r1_extract.hpp)
+// and at least 3 blocks (48 bytes; 4 blocks / 64 bytes by default) of live
+// white-box (verify_ct, verify_pt). Zeroes *out and returns false on any check
+// failure so callers can fall back transparently to the full arm64 template.
+inline bool extract_and_verify_arm64_aes128_cbc(const uint8_t* frame, size_t frame_len,
+                                                uint64_t sp_base,
+                                                const uint8_t r1_idx[16],
+                                                const uint8_t* verify_ct,
+                                                const uint8_t* verify_pt,
+                                                size_t verify_len,
+                                                Aes128CbcKey* out) {
+    if (!out) return false;
+    *out = Aes128CbcKey{};
+    if (!frame || !r1_idx || !verify_ct || !verify_pt ||
+        verify_len < 48 || verify_len > 1024 || (verify_len % 16) != 0) {
+        return false;
+    }
+
+    auto ptr_off = [frame, frame_len, sp_base](uint32_t slot, uint64_t need, size_t* off_out) -> bool {
+        if (static_cast<uint64_t>(slot) + 8 > frame_len) return false;
+        const uint64_t ptr = detail::read_le64(frame + slot);
+        if (ptr < sp_base) return false;
+        const uint64_t off = ptr - sp_base;
+        if (off > frame_len || frame_len - off < need) return false;
+        *off_out = static_cast<size_t>(off);
+        return true;
+    };
+
+    size_t t_in_off = 0, t_out_off = 0;
+    if (!ptr_off(0x2418, 256, &t_in_off) || !ptr_off(0x2410, 256, &t_out_off)) {
+        return false;
+    }
+    uint8_t L[256];
+    uint8_t Linv[256];
+    if (!detail::build_linear_maps(frame + t_in_off, frame + t_out_off, L, Linv)) {
+        return false;
+    }
+
+    static constexpr uint32_t kTdSlots[4] = {0x26f0, 0x2730, 0x26f8, 0x2710};
+    uint8_t cins[4]{};
+    for (int t = 0; t < 4; ++t) {
+        size_t td_off = 0;
+        if (!ptr_off(kTdSlots[t], 1024, &td_off) || (td_off % 4) != 0) {
+            return false;
+        }
+        if (!detail::find_td_cin(frame + td_off, L, Linv, &cins[t])) {
+            return false;
+        }
+    }
+
+    uint8_t k10[16];
+    for (int i = 0; i < 16; ++i) {
+        k10[i] = Linv[static_cast<uint8_t>(r1_idx[i] ^ cins[i & 3])];
+    }
+    Aes128CbcKey cand{};
+    detail::invert_aes128_key_schedule(k10, cand.key);
+
+    // Recover IV from block 0: IV = AES_Dec(key, ct0) ^ pt0.
+    uint8_t rk[11][16];
+    detail::expand_aes128_round_keys(cand.key, rk);
+    uint8_t dec0[16];
+    detail::aes128_decrypt_block(rk, verify_ct, dec0);
+    for (int i = 0; i < 16; ++i) {
+        cand.iv[i] = static_cast<uint8_t>(dec0[i] ^ verify_pt[i]);
+    }
+
+    // Self-verify all blocks (blocks 1..N-1 independently validate key + CBC
+    // chaining without reusing block 0's IV derivation).
     uint8_t decrypted[1024];
     if (!aes128_cbc_decrypt(cand.key, cand.iv, verify_ct, decrypted, verify_len)) {
         return false;
