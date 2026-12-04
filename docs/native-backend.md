@@ -172,6 +172,11 @@ One integration change is needed for full native support:
   experiment ends; originals are read-only inputs.
 - Native endpoints bind to loopback. wrapper-manager remains responsible for
   API-key enforcement on any externally visible port.
+- **TLS verification & TLS 1.3 defaults**:
+  - Host Apple API requests (`/lyrics`, `/webplayback`, `/license`, web dev-token fetch) verify TLS certificates by default (`CURLOPT_SSL_VERIFYPEER=1`, `CURLOPT_SSL_VERIFYHOST=2` on Linux/macOS host `libcurl`; WinHTTP OS root store on Windows) using the bundled Mozilla CA root bundle shipped at `<runtime-dir>/certs/cacert.pem` (MPL-2.0) with host CA fallback.
+  - `NATIVE_LITE_CA_BUNDLE` overrides the CA bundle path (fail-closed if unreadable).
+  - `NATIVE_LITE_INSECURE_TLS=1` is an explicit debug-only escape hatch to disable peer verification.
+  - `NATIVE_LITE_TLS_MODE` selects TLS handshake preference (`auto` default: prefer TLS 1.3 and retry once with default TLS on `CURLE_SSL_CONNECT_ERROR` before any application bytes are written; `1.3` forces TLS 1.3; `default` leaves libcurl/OS choice untouched). On Linux (Dobby guest `libcurl.so` hook) and Windows (`libhybris-win` PLT/GOT hook for `libmediaplatform`), the same TLS 1.3 preference + handshake fallback also covers Apple's guest Android `libcurl.so` transfers; on macOS arm64, it applies to host `libcurl.dylib` API requests while guest `libcurl.so` uses its native handshake path (macOS does not link Dobby and Apple arm64 variadic ABI differs from Android AAPCS64).
 - FairPlay/key-context calls must be serialized per process unless the Apple
   runtime is proven thread-safe for concurrent use.
 

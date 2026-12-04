@@ -257,7 +257,9 @@ extern void _ZNSt6__ndk119__shared_weak_count16__release_sharedEv(void *);
 extern void _ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev(void *);
 extern void *_ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm(void *, const char *, size_t);
 extern void *guest_operator_new(size_t);
+extern void guest_operator_delete(void *);
 extern void _ZN17storeservicescore10URLRequestD2Ev(void *);
+extern void _ZN17storeservicescore15PurchaseRequestD2Ev(void *);
 extern void **_ZNK18SVFootHillPContext9kdContextEv(void *);
 extern long NfcRKVnxuKZy04KWbdFu71Ou(void *, uint32_t, void *, void *, size_t);
 

@@ -46,6 +46,8 @@ DEST="$OUT_ROOT/$PKG_NAME"
 
 for required in \
   "$LOCK" \
+  "$SHARED_TP/certs/cacert.pem" \
+  "$SHARED_TP/LICENSE.MPL-2.0" \
   "$BUILD_RUNTIME/native-lite-server" \
   "$BUILD_RUNTIME/libdrm_client.so" \
   "$BUILD_RUNTIME/libhybris-core.so" \
@@ -141,12 +143,13 @@ for bin in \
 done
 
 rm -rf "$DEST"
-mkdir -p "$DEST/hybris-linker" "$DEST/rootfs/system/lib64" "$DEST/notices"
+mkdir -p "$DEST/hybris-linker" "$DEST/rootfs/system/lib64" "$DEST/certs" "$DEST/notices"
 
 install -m 755 "$BUILD_RUNTIME/native-lite-server" "$DEST/native-lite-server"
 install -m 755 "$BUILD_RUNTIME/libdrm_client.so" "$DEST/libdrm_client.so"
 install -m 755 "$BUILD_RUNTIME/libhybris-core.so" "$DEST/libhybris-core.so"
 install -m 755 "$BUILD_RUNTIME/hybris-linker/q.so" "$DEST/hybris-linker/q.so"
+install -m 644 "$SHARED_TP/certs/cacert.pem" "$DEST/certs/cacert.pem"
 
 # Copy the 22 verified Android x86_64 libraries from ANDROID_LIB64 and the 3
 # empty host stubs built by build-linux-amd64.sh.
@@ -180,6 +183,7 @@ copy_notice "$SHARED_TP/THIRD_PARTY.md" "THIRD_PARTY.md"
 copy_notice "$SHARED_TP/LICENSE.Adam" "LICENSE.Adam"
 copy_notice "$SHARED_TP/LICENSE.cJSON" "LICENSE.cJSON"
 copy_notice "$SHARED_TP/LICENSE.cpp-httplib" "LICENSE.cpp-httplib"
+copy_notice "$SHARED_TP/LICENSE.MPL-2.0" "LICENSE.MPL-2.0"
 copy_notice "$SHARED_TP/dobby/LICENSE" "LICENSE.Dobby"
 for lic in \
   LICENSE.Apache2 \

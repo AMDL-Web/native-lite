@@ -13,7 +13,8 @@ case "$WORK_ROOT/$RUNTIME_ROOT" in
   *..*) echo "work/runtime paths must not contain .." >&2; exit 2;;
 esac
 
-mkdir -p "$WORK_ROOT" "$RUNTIME_ROOT/hybris-linker" "$RUNTIME_ROOT/rootfs/system/lib64"
+mkdir -p "$WORK_ROOT" "$RUNTIME_ROOT/hybris-linker" "$RUNTIME_ROOT/rootfs/system/lib64" "$RUNTIME_ROOT/certs"
+cp -f "$SHARED_TP/certs/cacert.pem" "$RUNTIME_ROOT/certs/cacert.pem"
 WORK_ROOT="$(cd "$WORK_ROOT" && pwd)"
 RUNTIME_ROOT="$(cd "$RUNTIME_ROOT" && pwd)"
 HYBRIS_BUILD="$WORK_ROOT/hybris"
@@ -187,6 +188,17 @@ ${CXX:-c++} -O2 -std=c++17 -Wall -Wextra -Werror \
   "$SRC_ROOT/../common/fairplay_aes_extract_tests.cpp" \
   -o "$WORK_ROOT/fairplay-aes-extract-tests"
 "$WORK_ROOT/fairplay-aes-extract-tests"
+
+${CXX:-c++} -O2 -std=c++17 -Wall -Wextra -Werror \
+  "$SRC_ROOT/../common/tls_and_vector_tests.cpp" \
+  -o "$WORK_ROOT/tls-and-vector-tests"
+"$WORK_ROOT/tls-and-vector-tests"
+
+${CXX:-c++} -O2 -std=c++17 -I"$SRC_ROOT" -I"$SHARED_TP" \
+  "$SRC_ROOT/tls_curl_probe.cpp" "$SRC_ROOT/native_apple_api.cpp" \
+  "$WORK_ROOT/helper/cjson.o" -ldl -lpthread \
+  -o "$WORK_ROOT/tls-curl-probe"
+python3 "$SRC_ROOT/tls_curl_live_test.py" "$WORK_ROOT/tls-curl-probe" "$SHARED_TP/certs/cacert.pem"
 
 echo "[build] complete"
 ls -l "$RUNTIME_ROOT/libhybris-core.so" \

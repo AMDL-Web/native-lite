@@ -1,6 +1,8 @@
 #include "native_apple_api.h"
 #include "cJSON.h"
 #include "logger.h"
+#include "../../../../common/tls_config.hpp"
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -49,13 +51,17 @@ CurlEasy::~CurlEasy() {
     }
 }
 
-bool CurlEasy::setOptInt(int opt, long val) {
+bool CurlEasy::setOptLong(int opt, long val) {
     if (!handle) return false;
     void* lib = getCurl();
     if (!lib) return false;
     typedef int (*curl_easy_setopt_t)(void*, int, ...);
     curl_easy_setopt_t setopt = (curl_easy_setopt_t)dlsym(lib, "curl_easy_setopt");
     return setopt && setopt(handle, opt, val) == 0;
+}
+
+bool CurlEasy::setOptInt(int opt, long val) {
+    return setOptLong(opt, val);
 }
 
 bool CurlEasy::setOptStr(int opt, const char* str) {
@@ -76,24 +82,60 @@ bool CurlEasy::setOptPtr(int opt, void* ptr) {
     return setopt && setopt(handle, opt, ptr) == 0;
 }
 
-bool CurlEasy::perform() {
-    if (!handle) return false;
+void CurlEasy::applyDefaultTls() {
+    const auto policy = native_lite::tls::current_policy();
+    if (!policy.verify_peer) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            LOG_WARN("TLS certificate verification disabled via NATIVE_LITE_INSECURE_TLS");
+        }
+        setOptLong(CURLOPT_SSL_VERIFYPEER, 0);
+        setOptLong(CURLOPT_SSL_VERIFYHOST, 0);
+        return;
+    }
+    setOptLong(CURLOPT_SSL_VERIFYPEER, 1);
+    setOptLong(CURLOPT_SSL_VERIFYHOST, 2);
+    if (!policy.ca_bundle.empty()) {
+        setOptStr(CURLOPT_CAINFO, policy.ca_bundle.c_str());
+    }
+}
+
+int CurlEasy::performCode() {
+    if (!handle) return -1;
     void* lib = getCurl();
-    if (!lib) return false;
+    if (!lib) return -1;
     typedef int (*curl_easy_perform_t)(void*);
     curl_easy_perform_t perf = (curl_easy_perform_t)dlsym(lib, "curl_easy_perform");
-    return perf && perf(handle) == 0;
+    return perf ? perf(handle) : -1;
+}
+
+bool CurlEasy::perform() {
+    return performCode() == 0;
+}
+
+bool CurlEasy::performWithTlsFallback() {
+    const auto mode = native_lite::tls::current_tls_mode();
+    if (mode != native_lite::tls::TlsMode::Default) {
+        setOptLong(CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_3);
+    }
+    int rc = performCode();
+    if (rc == CURLE_SSL_CONNECT_ERROR && mode == native_lite::tls::TlsMode::Auto) {
+        LOG_DEBUG("tls: TLS 1.3 handshake failed (rc=%d), retrying with default TLS", rc);
+        setOptLong(CURLOPT_SSLVERSION, CURL_SSLVERSION_DEFAULT);
+        rc = performCode();
+    }
+    return rc == 0;
 }
 
 long CurlEasy::getResponseCode() {
     if (!handle) return -1;
     void* lib = getCurl();
     if (!lib) return -1;
-    typedef int (*curl_easy_getinfo_t)(void*, int, long*);
+    typedef int (*curl_easy_getinfo_t)(void*, int, ...);
     curl_easy_getinfo_t gi = (curl_easy_getinfo_t)dlsym(lib, "curl_easy_getinfo");
     if (!gi) return -1;
     long code = 0;
-    gi(handle, CURLINFO_RESPONSE_CODE, &code);
+    if (gi(handle, CURLINFO_RESPONSE_CODE, &code) != 0) return -1;
     return code;
 }
 
@@ -203,13 +245,17 @@ std::string AppleApi::getDevToken() {
     curl.setOptStr(CURLOPT_URL, "https://music.apple.com");
     curl.setOptPtr(CURLOPT_WRITEFUNCTION, (void*)&writeCallback);
     curl.setOptPtr(CURLOPT_WRITEDATA, &html);
-    curl.setOptInt(CURLOPT_SSL_VERIFYPEER, 0);
-    curl.setOptInt(CURLOPT_SSL_VERIFYHOST, 0);
+    curl.applyDefaultTls();
     curl.setOptInt(CURLOPT_FOLLOWLOCATION, 1);
     curl.setOptInt(CURLOPT_TIMEOUT_MS, 15000);
     curl.setOptStr(CURLOPT_USERAGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
     curl.setOptStr(CURLOPT_ACCEPT_ENCODING, "");
-    if (!curl.perform()) { LOG_WARN("devtoken: fetch music.apple.com failed"); return ""; }
+    if (!curl.performWithTlsFallback()) { LOG_WARN("devtoken: fetch music.apple.com failed"); return ""; }
+    long hstatus = curl.getResponseCode();
+    if (hstatus != 200 && hstatus != 0) {
+        LOG_WARN("devtoken: music.apple.com http status=%ld", hstatus);
+        return "";
+    }
     LOG_DEBUG("devtoken: html size=%zu", html.size());
 
     std::regex jsRe("/assets/index~[^/]+\\.js");
@@ -224,12 +270,16 @@ std::string AppleApi::getDevToken() {
     jsCurl.setOptStr(CURLOPT_URL, ("https://music.apple.com" + jsPath).c_str());
     jsCurl.setOptPtr(CURLOPT_WRITEFUNCTION, (void*)&writeCallback);
     jsCurl.setOptPtr(CURLOPT_WRITEDATA, &js);
-    jsCurl.setOptInt(CURLOPT_SSL_VERIFYPEER, 0);
-    jsCurl.setOptInt(CURLOPT_SSL_VERIFYHOST, 0);
+    jsCurl.applyDefaultTls();
     jsCurl.setOptInt(CURLOPT_FOLLOWLOCATION, 1);
     jsCurl.setOptInt(CURLOPT_TIMEOUT_MS, 15000);
     jsCurl.setOptStr(CURLOPT_ACCEPT_ENCODING, "");
-    if (!jsCurl.perform()) { LOG_WARN("devtoken: fetch js failed"); return ""; }
+    if (!jsCurl.performWithTlsFallback()) { LOG_WARN("devtoken: fetch js failed"); return ""; }
+    long jstatus = jsCurl.getResponseCode();
+    if (jstatus != 200 && jstatus != 0) {
+        LOG_WARN("devtoken: js http status=%ld", jstatus);
+        return "";
+    }
     LOG_DEBUG("devtoken: js size=%zu", js.size());
 
     std::regex tokenRe("eyJ[A-Za-z0-9-_=]+\\.[A-Za-z0-9-_=]+\\.[A-Za-z0-9-_=]+");
@@ -325,8 +375,7 @@ std::string AppleApi::getLyrics(const std::string& adamId,
     curl.setOptStr(CURLOPT_URL, url.c_str());
     curl.setOptPtr(CURLOPT_WRITEFUNCTION, (void*)&writeCallback);
     curl.setOptPtr(CURLOPT_WRITEDATA, &resp);
-    curl.setOptInt(CURLOPT_SSL_VERIFYPEER, 0);
-    curl.setOptInt(CURLOPT_SSL_VERIFYHOST, 0);
+    curl.applyDefaultTls();
     curl.setOptInt(CURLOPT_TIMEOUT_MS, 15000);
     curl.setOptStr(CURLOPT_USERAGENT, "Music/5.7 Android/10 model/Pixel6GR1YH build/1234 (dt:66)");
 
@@ -336,7 +385,7 @@ std::string AppleApi::getLyrics(const std::string& adamId,
     headers.append("Origin: https://music.apple.com");
     curl.setOptPtr(CURLOPT_HTTPHEADER, headers.list);
 
-    if (!curl.perform()) { LOG_WARN("lyrics curl perform failed"); return ""; }
+    if (!curl.performWithTlsFallback()) { LOG_WARN("lyrics curl perform failed"); return ""; }
     long lstatus = curl.getResponseCode();
     if (lstatus != 200 && lstatus != 0) {
         LOG_WARN("lyrics http status=%ld body=%.300s", lstatus, resp.c_str());
@@ -394,8 +443,7 @@ std::string AppleApi::getWebPlayback(const std::string& adamId,
     curl.setOptStr(CURLOPT_URL, "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback");
     curl.setOptPtr(CURLOPT_WRITEFUNCTION, (void*)&writeCallback);
     curl.setOptPtr(CURLOPT_WRITEDATA, &resp);
-    curl.setOptInt(CURLOPT_SSL_VERIFYPEER, 0);
-    curl.setOptInt(CURLOPT_SSL_VERIFYHOST, 0);
+    curl.applyDefaultTls();
     curl.setOptInt(CURLOPT_TIMEOUT_MS, 15000);
     curl.setOptStr(CURLOPT_POSTFIELDS, postBody.c_str());
     curl.setOptInt(CURLOPT_POST, 1);
@@ -411,7 +459,7 @@ std::string AppleApi::getWebPlayback(const std::string& adamId,
     headers.append("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36");
     curl.setOptPtr(CURLOPT_HTTPHEADER, headers.list);
 
-    if (!curl.perform()) { LOG_WARN("webplayback curl perform failed"); return ""; }
+    if (!curl.performWithTlsFallback()) { LOG_WARN("webplayback curl perform failed"); return ""; }
     long wstatus = curl.getResponseCode();
     if (wstatus != 200 && wstatus != 0) {
         LOG_WARN("webplayback http status=%ld body=%.300s", wstatus, resp.c_str());
@@ -495,12 +543,11 @@ bool AppleApi::getLicense(const std::string& adamId,
     curl.setOptStr(CURLOPT_URL, "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense");
     curl.setOptPtr(CURLOPT_WRITEFUNCTION, (void*)&writeCallback);
     curl.setOptPtr(CURLOPT_WRITEDATA, &resp);
-    curl.setOptInt(CURLOPT_SSL_VERIFYPEER, 0);
-    curl.setOptInt(CURLOPT_SSL_VERIFYHOST, 0);
+    curl.applyDefaultTls();
     curl.setOptInt(CURLOPT_TIMEOUT_MS, 15000);
     curl.setOptStr(CURLOPT_POSTFIELDS, postBody.c_str());
     curl.setOptInt(CURLOPT_POST, 1);
-    curl.setOptInt(CURLOPT_POSTFIELDSIZE, (long)postBody.size());
+    curl.setOptLong(CURLOPT_POSTFIELDSIZE, static_cast<long>(postBody.size()));
 
     CurlSlist headers;
     headers.append(strfmt("Authorization: Bearer %s", devToken.c_str()).c_str());
@@ -508,13 +555,12 @@ bool AppleApi::getLicense(const std::string& adamId,
     headers.append("Content-Type: application/json");
     curl.setOptPtr(CURLOPT_HTTPHEADER, headers.list);
 
-    if (!curl.perform()) { LOG_WARN("license curl perform failed"); return false; }
+    if (!curl.performWithTlsFallback()) { LOG_WARN("license curl perform failed"); return false; }
     long lcode = curl.getResponseCode();
     LOG_DEBUG("license: dev_len=%zu music_len=%zu uri=%.60s",
               devToken.size(), musicToken.size(), uri.c_str());
-    /* The dlopen'd libcurl reports 0 instead of 200 here (same as lyrics and
-       webplayback, which both tolerate 0); a strict `!= 200` check wrongly
-       rejects a successful license. */
+    /* A 0 means curl_easy_getinfo could not report the status at all; treat
+       it as unknown rather than as a failure. */
     if (lcode != 200 && lcode != 0) {
         LOG_WARN("license http status=%ld body=%.300s", lcode, resp.c_str());
         return false;

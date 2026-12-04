@@ -34,6 +34,7 @@
 #include "../common/cli_v2.hpp"
 #include "../common/fairplay_aes_extract.hpp"
 #include "../common/logger.h"
+#include "../common/tls_config.hpp"
 #include "../common/token_refresh_scheduler.hpp"
 #include "absolute_path.h"
 
@@ -885,6 +886,7 @@ int main(int argc, char **argv) {
     /* Absolute paths only: see absolute_dir(). */
     g_runtime_dir = absolute_dir(g_runtime_dir);
     g_session_dir = absolute_dir(g_session_dir);
+    native_lite::tls::set_runtime_dir(g_runtime_dir);
     if (access(g_session_dir.c_str(), W_OK) != 0) {
         if (login_mode) {
             (void)mkdir(g_session_dir.c_str(), 0700);

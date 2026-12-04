@@ -112,7 +112,9 @@ if otool -L "$BUILD_DIR/core-loader" | grep -Eq '/(opt/homebrew|usr/local)/'; th
 fi
 
 rm -rf "$DEST"
-mkdir -p "$DEST/runtime" "$DEST/notices"
+mkdir -p "$DEST/runtime" "$DEST/certs" "$DEST/notices"
+
+cp "$SHARED_TP/certs/cacert.pem" "$DEST/certs/cacert.pem"
 
 cp "$BUILD_DIR/core-loader" "$DEST/native-lite-server"
 chmod 755 "$DEST/native-lite-server"
@@ -135,6 +137,7 @@ cp "$INKCITRUS/LICENSE" "$DEST/notices/LICENSE.InkCitrus"
 cp "$SHARED_TP/THIRD_PARTY.md" "$DEST/notices/THIRD_PARTY.md"
 cp "$SHARED_TP/LICENSE.cJSON" "$DEST/notices/LICENSE.cJSON"
 cp "$SHARED_TP/LICENSE.cpp-httplib" "$DEST/notices/LICENSE.cpp-httplib"
+cp "$SHARED_TP/LICENSE.MPL-2.0" "$DEST/notices/LICENSE.MPL-2.0"
 for dep in android-linker android-libc-shim mc-logger mc-epoll-shim mc-elf-header; do
   for cand in LICENSE LICENSE.txt LICENSE.md COPYING; do
     if [ -f "$INKCITRUS/native/$dep/$cand" ]; then

@@ -83,6 +83,7 @@ static inline int hybris_windows_setenv(const char *name, const char *value,
 #include "cJSON.h"
 #include "music_token_request.h"
 #include "subscription_status.h"
+#include "../../../../common/purchase_vector_guard.h"
 #include "dobby.h"
 
 struct shared_ptr apInf;
@@ -1073,51 +1074,75 @@ static void free_guest_std_string(union std_string *s) {
     free(s);
 }
 
+static void release_guest_shared_vector(struct std_vector *v) {
+    if (!v) return;
+    drm_release_shared_vector(&v->begin, &v->end, &v->end_capacity,
+                              _ZNSt6__ndk119__shared_weak_count16__release_sharedEv,
+                              guest_operator_delete);
+}
+
 /* out_key: if non-NULL, receives a strdup'd downloadKey string (caller must free).
  * Set to NULL on failure or if the asset carries no downloadKey. */
 const char* get_m3u8_method_download(struct shared_ptr reqCtx, unsigned long adam, char **out_key) {
     if (out_key) *out_key = NULL;
-    void *purchase_request = malloc(1024);
+    void *purchase_request = calloc(1, 1024);
+    if (!purchase_request) return NULL;
+
+    struct std_vector items = {0};
+    struct std_vector assets = {0};
+    char *result = NULL;
+
     _ZN17storeservicescore15PurchaseRequestC2ERKNSt6__ndk110shared_ptrINS_14RequestContextEEE(purchase_request, &reqCtx);
     _ZN17storeservicescore15PurchaseRequest23setProcessDialogActionsEb(purchase_request, 1);
     union std_string urlBagKey = new_std_string("subDownload");
     _ZN17storeservicescore15PurchaseRequest12setURLBagKeyERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE(purchase_request, &urlBagKey);
-    char *buyParametersStr = malloc(128);
-    sprintf(buyParametersStr, "salableAdamId=%lu&price=0&pricingParameters=SUBS&productType=S", adam);
+    char buyParametersStr[128];
+    snprintf(buyParametersStr, sizeof(buyParametersStr),
+             "salableAdamId=%lu&price=0&pricingParameters=SUBS&productType=S", adam);
     union std_string buyParameters = new_std_string(buyParametersStr);
     _ZN17storeservicescore15PurchaseRequest16setBuyParametersERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE(purchase_request, &buyParameters);
-    free(buyParametersStr);
     _ZN17storeservicescore15PurchaseRequest3runEv(purchase_request);
+
     struct shared_ptr *response = _ZNK17storeservicescore15PurchaseRequest8responseEv(purchase_request);
-    struct shared_ptr *error = _ZN17storeservicescore16PurchaseResponse5errorEv(response->obj);;
-    if (error->obj == NULL) {
-        struct std_vector items = _ZNK17storeservicescore16PurchaseResponse5itemsEv(response->obj);
-        struct shared_ptr *firstItem = items.begin;
-        struct std_vector assets = _ZNK17storeservicescore12PurchaseItem6assetsEv(firstItem->obj);
-        struct shared_ptr *lastAsset = (struct shared_ptr *)assets.end - 1;
-        union std_string *url_str = malloc(sizeof(union std_string));
-        _ZNK17storeservicescore13PurchaseAsset3URLEv(url_str, lastAsset->obj);
-        const char *url = std_string_data(url_str);
-        if (url) {
-            char *result = strdup(url);
-            free_guest_std_string(url_str);
-            if (out_key) {
-                union std_string *key_str = malloc(sizeof(union std_string));
-                _ZNK17storeservicescore13PurchaseAsset11downloadKeyEv(key_str, lastAsset->obj);
-                const char *key = std_string_data(key_str);
-                if (key && *key) {
-                    *out_key = strdup(key);
-                    DRM_DEBUG("[.] downloadKey for %lu: %.16s...\n", adam, *out_key);
-                } else {
-                    DRM_DEBUG("[.] downloadKey for %lu: empty\n", adam);
+    if (response && response->obj) {
+        struct shared_ptr *error = _ZN17storeservicescore16PurchaseResponse5errorEv(response->obj);
+        if (!error || error->obj == NULL) {
+            items = _ZNK17storeservicescore16PurchaseResponse5itemsEv(response->obj);
+            const drm_shared_ptr_layout_t *firstItem = drm_shared_vector_first(items.begin, items.end);
+            if (firstItem && firstItem->obj) {
+                assets = _ZNK17storeservicescore12PurchaseItem6assetsEv(firstItem->obj);
+                const drm_shared_ptr_layout_t *lastAsset = drm_shared_vector_last(assets.begin, assets.end);
+                if (lastAsset && lastAsset->obj) {
+                    union std_string url_str = {0};
+                    _ZNK17storeservicescore13PurchaseAsset3URLEv(&url_str, lastAsset->obj);
+                    const char *url = std_string_data(&url_str);
+                    if (url && *url) {
+                        result = strdup(url);
+                    }
+                    _ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev(&url_str);
+
+                    if (result && out_key) {
+                        union std_string key_str = {0};
+                        _ZNK17storeservicescore13PurchaseAsset11downloadKeyEv(&key_str, lastAsset->obj);
+                        const char *key = std_string_data(&key_str);
+                        if (key && *key) {
+                            *out_key = strdup(key);
+                            DRM_DEBUG("[.] downloadKey for %lu: %.16s...\n", adam, *out_key);
+                        } else {
+                            DRM_DEBUG("[.] downloadKey for %lu: empty\n", adam);
+                        }
+                        _ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev(&key_str);
+                    }
                 }
-                free_guest_std_string(key_str);
             }
-            return result;
         }
-        free_guest_std_string(url_str);
     }
-    return NULL;
+
+    release_guest_shared_vector(&assets);
+    release_guest_shared_vector(&items);
+    _ZN17storeservicescore15PurchaseRequestD2Ev(purchase_request);
+    free(purchase_request);
+    return result;
 }
 
 
@@ -1125,6 +1150,7 @@ const char* get_m3u8_method_download(struct shared_ptr reqCtx, unsigned long ada
  * (caller must free). NULL on failure or if the asset carries no downloadKey. */
 const char* get_m3u8_method_play(uint8_t leaseMgr[16], unsigned long adam, char **out_key) {
     if (out_key) *out_key = NULL;
+    /* Note: new_std_vector(&HLS) borrows stack storage (&HLS); never free HLSParam.begin. */
     union std_string HLS = new_std_string_short_mode("HLS");
     struct std_vector HLSParam = new_std_vector(&HLS);
     static uint8_t z0 = 0;
@@ -1144,7 +1170,7 @@ const char* get_m3u8_method_play(uint8_t leaseMgr[16], unsigned long adam, char 
         if (playbackAsset != NULL && playbackAsset->obj != NULL) {
             void *playbackObj = playbackAsset->obj;
 
-            union std_string *m3u8 = malloc(sizeof(union std_string));
+            union std_string *m3u8 = calloc(1, sizeof(union std_string));
             if (m3u8 != NULL) {
                 _ZNK17storeservicescore13PlaybackAsset9URLStringEv(m3u8, playbackObj);
                 const char *m3u8_str = std_string_data(m3u8);
@@ -1155,7 +1181,7 @@ const char* get_m3u8_method_play(uint8_t leaseMgr[16], unsigned long adam, char 
             }
 
             if (result && out_key) {
-                union std_string *key_str = malloc(sizeof(union std_string));
+                union std_string *key_str = calloc(1, sizeof(union std_string));
                 if (key_str) {
                     _ZNK17storeservicescore13PlaybackAsset11downloadKeyEv(key_str, playbackObj);
                     const char *key = std_string_data(key_str);
@@ -2408,20 +2434,19 @@ void write_music_token(void) {
 }
 
 int offline_available() {
-    struct shared_ptr *fairplay = malloc(16);
-    if (!fairplay) return 0;
-    memset(fairplay, 0, 16);
-    _ZN17storeservicescore14RequestContext8fairPlayEv(fairplay, reqCtx.obj);
-    if (!fairplay->obj) {
+    struct shared_ptr fairplay = {.obj = NULL, .ctrl_blk = NULL};
+    _ZN17storeservicescore14RequestContext8fairPlayEv(&fairplay, reqCtx.obj);
+    if (!fairplay.obj) {
         /* Account may lack a FairPlay subscription object — treat as offline-unavailable. */
         fprintf(stderr, "[drm] offline_available: FairPlay obj is null\n"); fflush(stderr);
-        free(fairplay);
+        release_persistent_key(&fairplay);
         return 0;
     }
-    struct std_vector fairplay_status = _ZN17storeservicescore8FairPlay21getSubscriptionStatusEv(fairplay->obj);
+    struct std_vector fairplay_status = _ZN17storeservicescore8FairPlay21getSubscriptionStatusEv(fairplay.obj);
+    release_persistent_key(&fairplay);
     /* Empty or partial status is common before sign-in; never read past the vector (PR #1). */
     const int available = drm_subscription_offline_available(fairplay_status.begin, fairplay_status.end);
-    free(fairplay);
+    guest_operator_delete(fairplay_status.begin);
     if (available) { // kFPSubscriptionCanPlayContent, kFPSubscriptionCanStreamAndPlayContent
         return 1;
     }
