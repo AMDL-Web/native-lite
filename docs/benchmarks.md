@@ -137,16 +137,56 @@ Continuous multi-endpoint loop for 5 minutes with periodic `/key` + offline samp
 
 ---
 
-## 7. Deployment Recommendation & Known Boundaries
+## 7. 1-Hour End-to-End 3-OS Soak (`NativeHub` + `amcore-go v0.2.0`)
+
+To validate multi-hour stability beyond 5-minute runs — specifically Linux RSS attribution, 30-minute periodic `token_refresh_scheduler` cycles, `NativeHub` crash recovery, and full `amcore-go v0.2.0` decryption parity — we ran a **60-minute side-by-side evaluation** on all three platforms (`2026-12-05`) using the same JP account (`143462-1,31`) and frozen 161-sample ALAC payload (`1720704575`, SHA-256 prefix `7d72326b81953a4e`):
+
+- **Control A (Legacy stack)**: `wrapper-lite-rootless` (`lite-8885e67ac96b`) on Linux, `QEMU WHPX` on Windows, `QEMU TCG` on macOS, paired with `amcore-go v0.1.3` (white-box decryption).
+- **Treatment C (New stack)**: `native-lite` v2 (`runtime-02fec7928808`) supervised by `amcore-go/wrapperhost v0.3.0` (`NativeHub`), paired with `amcore-go v0.2.0` (verified hardware AES-128-CBC fast path + `DirStore` 81 B compact cache).
+- **Workload**: 3 cold starts → 60-minute concurrent soak (15 s OS process-tree sampling = 240–241 samples/OS; 60 alternating probe rounds covering `/status`, `/token`, `/key:prefetch`, `/key:track` + offline 25× ~40 MiB ALAC decrypt parity, and rotating `/m3u8`, `/lyrics?syllable=1`, `/webplayback`) → post-soak Poison URI injection (`×3`), 30 s 4-worker concurrency, and `SIGKILL` recovery of the `native-lite-server` child.
+
+### 7.1 Cold Start, Soak Footprint, CPU & Lifecycle
+
+| Platform | Stack | Cold Start P50 / P95 (Hub) | 60-Min Soak Memory (RSS / WS) | Steady Slope (10m–60m) | FD / Handles | 60-Min CPU | 30-Min Token Refreshes | Steady Restarts |
+| --- | --- | ---: | --- | ---: | --- | ---: | --- | ---: |
+| `linux/amd64` | Legacy `wrapper-lite` | 1,502.6 / 3,534.0 ms | 37.2 → 57.3 MB (Peak 58.1) | Child PrivDirty **+6.42 MB/hr** | 26 → 26 | 1.85 s | 2/2 (1801 s) | 0 |
+| `linux/amd64` | **`NativeHub` + `native-lite`** | **1,509.7 / 1,729.4 ms** | Tree 55.7 → 84.4 MB<br/>Child PrivDirty **37.0 → 52.9 MB** | Child PrivDirty **+6.41 MB/hr**<br/>Tree +7.86 MB/hr | **37 → 37** | 3.27 s | **2/2 (1801 s)** | **0** |
+| `windows/amd64` | Legacy QEMU WHPX | 9,397.6 / 11,618.9 ms | 247.3 → 241.7 MB (Peak 257.0) | WS +7.84 / Priv -0.25 MB/hr | 930 → 859 | 265.27 s | 2/2 (1804 s) | 0 |
+| `windows/amd64` | **`NativeHub` + `native-lite`** | **3,984.3 / 4,922.2 ms** (2.36×) | **229.0 → 147.5 MB** (Min 125.7)<br/>PrivBytes 588.9 → 559.3 MB | Child Priv **+4.52 MB/hr** | **4,892 → 5,080** (flat) | **28.97 s** (9.16×) | **2/2 (1802 s)** | **0** |
+| `darwin/arm64` | Legacy QEMU TCG | 9,995.2 / 10,110.7 ms | P50 222.1 / Peak 520.7 MB | +0.79 MB/hr | 26 (P50) | 180.07 s | 2/2 (1803 s) | 0 |
+| `darwin/arm64` | **`NativeHub` + `native-lite`** | **2,011.0 / 2,132.7 ms** (4.97×) | **P50 50.0 / Peak 109.3 MB**<br/>Child **P50 32.4 / End 32.8 MB** | Child **+1.84 MB/hr**<br/>Tree +2.33 MB/hr | **40 (P50, flat)** | **7.35 s** (24.5×) | **2/2 (1801 s)** | **0**\* |
+
+\* On macOS arm64, `NativeHub` automatically recovered 1 pre-ready XNU `x18` `SIGSEGV` (`signal 11` in `libmediaplatform.so` during initial `account_tokens`) before the soak started; once ready, the child PID stayed constant for the full 60.0 minutes (`0` restarts) while intercepting 1 guest `SIGABRT` in-place.
+
+### 7.2 End-to-End Decryption, Concurrency, Fault Injection & Kill-Recovery
+
+| Platform | Stack | `/key:prefetch` P50 | 40 MiB ALAC Decrypt (1C) | `FastPath` / `DirStore` | Byte-Exact SHA-256 | 30s 4-Worker Concurrency (`/status` P95) | Poison URI (`×3`) | `NativeHub` `SIGKILL` Recovery |
+| --- | --- | ---: | ---: | --- | --- | --- | --- | --- |
+| `linux/amd64` | Legacy + `v0.1.3` | 498.20 ms | 330.69 ms (118.5 MB/s) | 0/60 / 55,752 B | 60/60 (`0` mismatch) | 154 reqs / 0 err (0.73 ms) | Alive / 451.8 ms | — |
+| `linux/amd64` | **New + `v0.2.0`** | **0.35 ms (1,423×)** | **1.20 ms (32,644 MB/s, 275×)** | **60/60 / 81 B (688×)** | **60/60 (`0` mismatch)** | **318 reqs / 0 err (2.06×, 0.71 ms)** | **Alive / 430.8 ms** | **2.54 s** (`epoch 2→3`, cb=1, decrypt PASS) |
+| `windows/amd64` | Legacy + `v0.1.3` | 930.98 ms | 517.34 ms (75.7 MB/s) | 0/60 / 55,752 B | 60/60 (`0` mismatch) | 143 reqs / 0 err (28.37 ms) | Alive / 594.6 ms | — |
+| `windows/amd64` | **New + `v0.2.0`** | **15.05 ms (61.9×)** | **3.17 ms (12,359 MB/s, 163×)** | **60/60 / 81 B (688×)** | **60/60 (`0` mismatch)** | **470 reqs / 0 err (3.29×, 26.65 ms)** | **Alive / 973.4 ms** | **5.72 s** (`epoch 2→3`, cb=1, decrypt PASS) |
+| `darwin/arm64` | Legacy + `v0.1.3` | 643.81 ms | 347.16 ms (112.9 MB/s) | 0/59 / ~56 KB | 58/58 (`0` mismatch) | 123 reqs / 1 err (5.67 ms) | Alive / 6.83 ms | — |
+| `darwin/arm64` | **New + `v0.2.0`** | **2.14 ms (301×)** | **2.46 ms (15,901 MB/s, 141×)** | **59/59 / 81 B (688×)** | **58/58 (`0` mismatch)** | **225 reqs / 0 err (1.83×, 1.19 ms)** | **Alive / 1.34 ms** | **0.70 s** (`epoch 1→2`, cb=1, decrypt PASS) |
+
+### 7.3 Key 1-Hour Findings & Follow-up Fixes
+
+1. **Linux memory slope mystery resolved**: Splitting per-process `/proc/<pid>/smaps_rollup` `Private_Dirty` over 60 minutes showed that `native-lite-server` (`+6.41 MB/hr`, ending at `52.92 MB`) has the **exact same** steady-state memory growth as `wrapper-lite-rootless` (`+6.42 MB/hr`, ending at `55.38 MB`) — the growth originates inside Apple's Android `.so` libraries rather than `native-lite`'s loader. The extra ~19 MB in the total process tree is the Go `NativeHub` supervisor itself.
+2. **End-to-end Linux soft recycling closed**: Following the 1-hour soak, `amcore-go/wrapperhost` (`PR #7`) enabled a default `512 MiB` per-child RSS recycle budget on Linux (disable via `WRAPPERHOST_MAX_RSS_MB=0`), paired with periodic `[stats] rss_kb=…` emission in `linux/native_lite_server.cpp` (`PR #13`). Live end-to-end verification confirmed default 512 MiB non-triggering (`rss_kb=48256`), compact `GET /key?format=aes128cbc` (`85 B` data), and over-budget automatic soft recycle with `keyEpoch 1→2`, `OnEpochChange → ClearTemplates()`, and byte-exact post-recycle decryption.
+3. **macOS `runtime-02fec7928808` host `libcurl` TLS regression identified**: While `/status`, `/token`, `/m3u8`, `/key` (including `format=aes128cbc` at `119 B` wire / `85 B` data), and `SIGKILL` recovery all succeeded on macOS arm64, `/lyrics` (`0/10`) and `/webplayback` (`0/10`) failed under `runtime-02fec7928808` (`devtoken: fetch music.apple.com failed`, whereas Linux/Windows were `10/10` and `runtime-fcae52c` on the same Mac succeeded). This points to a macOS host `libcurl.dylib` TLS option/fallback incompatibility introduced in `PR #12`.
+
+---
+
+## 8. Deployment Recommendation & Known Boundaries
 
 | Target Scenario | Recommended Backend | Rationale |
 | --- | --- | --- |
 | **macOS arm64 desktop** (Ringo / AMDL / MyGo) | **`native-lite`** | 4.8× faster start, 5.3× less idle RAM, 10.6× less CPU than QEMU TCG; zero VM install. |
 | **Windows x64 desktop** (Ringo / AMDL / MyGo) | **`native-lite`** | 2.5× faster start, 17× less CPU, 61 MB less idle RAM than QEMU WHPX; handles flat. |
 | **Linux x86_64 desktop / unprivileged local** | **`native-lite`** | Zero `chroot` / userns / Docker prerequisites; single process; matches `wrapper-lite` speed. |
-| **Linux server / Docker / NAS / Cloud 24/7** | **`wrapper-lite`** | Pure Android Bionic environment; RSS locks completely flat for multi-week daemon uptime. |
+| **Linux server / Docker / NAS / Cloud 24/7** | **`wrapper-lite` or `native-lite` (with `NativeHub` 512 MiB recycle)** | Both share the same ~6.4 MB/hr Apple `.so` private-dirty slope; `wrapper-lite` runs in pure Bionic rootfs, while `native-lite` requires zero `chroot`/userns/Docker privileges and automatically recycles at `512 MiB` RSS under `amcore-go/wrapperhost`. |
 | **Intel Mac / Linux arm64 / Windows arm64** | **Remote `wrapper-lite`** | No native loader for these targets; clients connect over the identical HTTP API. |
 
 ### Known platform boundaries (handled by upper-layer supervisors)
-1. **macOS arm64 XNU `x18` register clearing**: Apple Silicon XNU clears the `x18` platform register on preemption/exception return, whereas upstream Android arm64 `.so` libraries use `x18` as a general-purpose register (>170k instructions across 21 libraries). This can trigger an occasional `SIGSEGV` during heavy bursts or rapid cold starts (~1 in 10 rapid restarts in stress testing). Upper-layer hosts (`amcore-go/wrapperhost v0.2.0`) keep automatic crash-restart supervision enabled to recover transparently.
-2. **Watchdog exit code `124` & idle recycling**: `native-lite-server` exits with code `124` if a guest call exceeds its watchdog deadline; desktop supervisors restart cleanly on any non-zero exit and can optionally recycle idle workers on Linux after long uptime.
+1. **macOS arm64 XNU `x18` register clearing**: Apple Silicon XNU clears the `x18` platform register on preemption/exception return, whereas upstream Android arm64 `.so` libraries use `x18` as a general-purpose register (>170k instructions across 21 libraries). This can trigger an occasional `SIGSEGV` during heavy bursts or rapid cold starts (~1 in 10 rapid restarts in stress testing; observed once pre-ready and zero times during the 60-minute steady soak). Upper-layer hosts (`amcore-go/wrapperhost`) keep automatic crash-restart supervision enabled to recover transparently (~0.7 s).
+2. **Watchdog exit code `124` & RSS soft recycling**: `native-lite-server` exits with code `124` if a guest call exceeds its watchdog deadline and emits periodic `[stats] rss_kb=…` lines across all three platforms. `amcore-go/wrapperhost` restarts cleanly on any non-zero exit and enforces per-child RSS recycle defaults (`512 MiB` on Linux, `1536 MiB` / `500,000` handles on Windows; overridable via `MaxRSSBytes` or `WRAPPERHOST_MAX_RSS_MB=0`).
