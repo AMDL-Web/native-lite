@@ -24,7 +24,22 @@ native-lite-server [--runtime-dir ROOT] --base-dir SESSION --authenticate [--pro
 
 Measured serially on the same Apple Music account (`jp`), same track (`1720704575`), and same cached 161-sample ALAC payload with byte-exact SHA-256 verification (full methodology and raw tables in [docs/benchmarks.md](docs/benchmarks.md)):
 
-### 3-OS Runtime Footprint (`bench-lite`)
+### 3-OS 1-Hour End-to-End Soak (`NativeHub` + `native-lite` v2 + `amcore-go v0.2.0` vs Legacy `wrapper-lite` + `amcore-go v0.1.3`)
+
+Measured side-by-side for **60 minutes** on each OS using the same JP account, frozen 161-sample ALAC track (`1720704575`), 15 s OS process-tree sampling (`240` samples/OS), 60-round alternating probes spanning two 30-minute `token_refresh_scheduler` cycles, followed by Poison URI injection, 30 s 4-worker concurrency, and `NativeHub` child `SIGKILL` recovery (full details in [docs/benchmarks.md](docs/benchmarks.md#7-1-hour-end-to-end-3-os-soak-nativehub--amcore-go-v020)):
+
+| Platform | Stack | Cold Start P50 (Hub) | 60-Min Soak RSS / WorkingSet | Steady Slope (10m–60m) | 60-Min CPU | 40 MiB ALAC Decrypt (1C) | 30s 4-Worker Reqs (0 err) | Byte-Exact SHA-256 | `SIGKILL` Auto-Recovery |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | --- | --- |
+| `linux/amd64` | Legacy `wrapper-lite` + `v0.1.3` | 1,503 ms | 37.2 → 57.3 MB (FD 26) | +6.42 MB/hr | 1.85 s | 330.7 ms (118.5 MB/s) | 154 | 60/60 (`0` mismatch) | — |
+| `linux/amd64` | **`NativeHub` + `native-lite` + `v0.2.0`** | **1,510 ms** | Tree 55.7 → 84.4 MB<br/>Child PrivDirty **37.0 → 52.9 MB** (FD 37) | Child **+6.41 MB/hr** | 3.27 s | **1.20 ms (32.6 GB/s, 275×)** | **318 (2.06×)** | **60/60 (`0` mismatch)** | **2.54 s** (`epoch 2→3`) |
+| `windows/amd64` | Legacy QEMU WHPX + `v0.1.3` | 9,398 ms | 247.3 → 241.7 MB (H 859) | +7.84 MB/hr (WS) | 265.27 s | 517.3 ms (75.7 MB/s) | 143 | 60/60 (`0` mismatch) | — |
+| `windows/amd64` | **`NativeHub` + `native-lite` + `v0.2.0`** | **3,984 ms (2.4×)** | **229.0 → 147.5 MB** (H 5080 flat) | Child **+4.52 MB/hr** (Priv) | **28.97 s (9.2×)** | **3.17 ms (12.4 GB/s, 163×)** | **470 (3.29×)** | **60/60 (`0` mismatch)** | **5.72 s** (`epoch 2→3`) |
+| `darwin/arm64` | Legacy QEMU TCG + `v0.1.3` | 9,995 ms | P50 222.1 / Peak 520.7 MB (FD 26) | +0.79 MB/hr | 180.07 s | 347.2 ms (112.9 MB/s) | 123 (1 err) | 58/58 (`0` mismatch) | — |
+| `darwin/arm64` | **`NativeHub` + `native-lite` + `v0.2.0`** | **2,011 ms (5.0×)** | **P50 50.0 / Peak 109.3 MB** (Child **32.4 MB**, FD 40) | Child **+1.84 MB/hr** | **7.35 s (24.5×)** | **2.46 ms (15.9 GB/s, 141×)** | **225 (1.83×)** | **58/58 (`0` mismatch)**\* | **0.70 s** (`epoch 1→2`) |
+
+\* Across all 3 OSes, `amcore-go v0.2.0` achieved **100% `FastPath()` hit rate** (`179/179` rounds) with `81 B` `DirStore` cache persistence (`688×` smaller) and `119 B` (`85 B` data) compact `GET /key?format=aes128cbc` wire transfer. On macOS arm64, `NativeHub` transparently recovered 1 pre-ready XNU `x18` `SIGSEGV` before soak start and completed the entire 60-minute soak with `0` steady-state restarts; note that `runtime-02fec7928808` has an open macOS-only host `libcurl.dylib` TLS regression affecting `/lyrics` and `/webplayback` (tracked in [docs/benchmarks.md](docs/benchmarks.md#7-1-hour-end-to-end-3-os-soak-nativehub--amcore-go-v020)).
+
+### 3-OS Runtime Footprint (`bench-lite`, 5-Min Baseline)
 
 | Platform | Backend | Cold Start P50 | Idle RSS | 5-Min Soak CPU |
 | --- | --- | ---: | ---: | ---: |
