@@ -203,9 +203,35 @@ static void test_non_empty_shared_vector_access_and_release() {
     delete[] arr;
 }
 
+static void test_tls13_fallback_classification() {
+    using namespace native_lite::tls;
+
+    // macOS SecureTransport (CURLE_NOT_BUILT_IN=4) and older libcurl (48) are unsupported errors.
+    assert(is_tls13_unsupported_error(kCurleNotBuiltIn));
+    assert(is_tls13_unsupported_error(kCurleUnknownOption));
+    assert(!is_tls13_unsupported_error(kCurleSslConnectError));
+    assert(!is_tls13_unsupported_error(0));
+
+    // Auto mode retries on handshake error (35) and unsupported TLS 1.3 backend (4, 48).
+    assert(should_retry_default_tls(kCurleSslConnectError, TlsMode::Auto));
+    assert(should_retry_default_tls(kCurleNotBuiltIn, TlsMode::Auto));
+    assert(should_retry_default_tls(kCurleUnknownOption, TlsMode::Auto));
+
+    // Fail-closed: certificate verification & CA bundle errors must NEVER trigger fallback.
+    assert(!should_retry_default_tls(60, TlsMode::Auto)); // CURLE_PEER_FAILED_VERIFICATION
+    assert(!should_retry_default_tls(77, TlsMode::Auto)); // CURLE_SSL_CACERT_BADFILE
+    assert(!should_retry_default_tls(0, TlsMode::Auto));
+
+    // Non-Auto modes never fall back.
+    assert(!should_retry_default_tls(kCurleNotBuiltIn, TlsMode::Tls13Only));
+    assert(!should_retry_default_tls(kCurleSslConnectError, TlsMode::Tls13Only));
+    assert(!should_retry_default_tls(kCurleNotBuiltIn, TlsMode::Default));
+}
+
 int main() {
     test_tls_mode_parsing();
     test_tls_policy_and_ca_resolution();
+    test_tls13_fallback_classification();
     test_empty_and_malformed_shared_vectors();
     test_non_empty_shared_vector_access_and_release();
     std::printf("[PASS] tls_and_vector_tests\n");
