@@ -33,7 +33,9 @@
 #include "native_apple_api.h"
 #include "../common/cli_v2.hpp"
 #include "../common/fairplay_aes_extract.hpp"
+#include "../common/guest_watchdog.hpp"
 #include "../common/logger.h"
+#include "../common/process_stats.hpp"
 #include "../common/tls_config.hpp"
 #include "../common/token_refresh_scheduler.hpp"
 #include "absolute_path.h"
@@ -1124,6 +1126,26 @@ int main(int argc, char **argv) {
     }
 
     std::atomic<bool> shutdown_requested{false};
+    std::mutex stats_mu;
+    std::condition_variable stats_cv;
+    bool stats_stop = false;
+    std::thread stats_thread;
+    const int stats_interval_ms = native_lite::guest_timeout_ms("NATIVE_STATS_INTERVAL_MS", 60000);
+    if (stats_interval_ms > 0) {
+        stats_thread = std::thread([&stats_mu, &stats_cv, &stats_stop, stats_interval_ms]() {
+            std::unique_lock<std::mutex> lock(stats_mu);
+            while (!stats_cv.wait_for(lock, std::chrono::milliseconds(stats_interval_ms),
+                                      [&stats_stop]() { return stats_stop; })) {
+                const unsigned epoch = p_key_context_epoch ? p_key_context_epoch() : 0;
+                fprintf(stderr, "[stats] rss_kb=%lu threads=%u kd_epoch=%u\n",
+                        native_lite::process_rss_kb(),
+                        native_lite::process_thread_count(),
+                        epoch);
+                fflush(stderr);
+            }
+        });
+    }
+
     std::thread shutdown_watcher;
     bool has_shutdown_pipe = (pipe(g_shutdown_pipe) == 0);
     if (has_shutdown_pipe) {
@@ -1135,7 +1157,7 @@ int main(int argc, char **argv) {
         sigemptyset(&sa.sa_mask);
         sigaction(SIGINT, &sa, nullptr);
         sigaction(SIGTERM, &sa, nullptr);
-        shutdown_watcher = std::thread([&svr, &token_scheduler, &shutdown_requested]() {
+        shutdown_watcher = std::thread([&svr, &token_scheduler, &shutdown_requested, &stats_mu, &stats_cv, &stats_stop]() {
             struct pollfd pfd{};
             pfd.fd = g_shutdown_pipe[0];
             pfd.events = POLLIN;
@@ -1145,6 +1167,11 @@ int main(int argc, char **argv) {
             if (n > 0 && byte == 's') {
                 shutdown_requested.store(true, std::memory_order_relaxed);
                 fprintf(stderr, "[INFO] shutdown signal received, stopping native-lite\n");
+                {
+                    std::lock_guard<std::mutex> lock(stats_mu);
+                    stats_stop = true;
+                }
+                stats_cv.notify_all();
                 token_scheduler.request_stop();
                 svr.stop();
                 svr.decommission();
@@ -1155,6 +1182,13 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[INFO] native-lite listening on %s:%d\n", host.c_str(), port);
     bool listen_ok = !shutdown_requested.load(std::memory_order_relaxed) &&
                      svr.listen(host.c_str(), port);
+
+    {
+        std::lock_guard<std::mutex> lock(stats_mu);
+        stats_stop = true;
+    }
+    stats_cv.notify_all();
+    if (stats_thread.joinable()) stats_thread.join();
 
     if (has_shutdown_pipe) {
         char done = 'd';
