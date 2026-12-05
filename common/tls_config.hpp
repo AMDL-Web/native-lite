@@ -228,5 +228,24 @@ inline Policy current_policy() {
     return p;
 }
 
+// libcurl error codes relevant to TLS 1.3 preference fallback.
+constexpr int kCurleNotBuiltIn = 4;        // e.g. macOS SecureTransport rejecting CURL_SSLVERSION_TLSv1_3
+constexpr int kCurleSslConnectError = 35;  // TLS handshake failure
+constexpr int kCurleUnknownOption = 48;    // Older libcurl rejecting CURLOPT_SSLVERSION
+
+// Returns true when libcurl rejected explicit TLS 1.3 due to backend build capability
+// (cacheable per-process so subsequent requests skip the failing attempt).
+inline bool is_tls13_unsupported_error(int curl_rc) {
+    return curl_rc == kCurleNotBuiltIn || curl_rc == kCurleUnknownOption;
+}
+
+// Returns true when TlsMode::Auto should retry once with CURL_SSLVERSION_DEFAULT.
+// Certificate verification errors (e.g. CURLE_PEER_FAILED_VERIFICATION=60,
+// CURLE_SSL_CACERT_BADFILE=77) deliberately return false to stay fail-closed.
+inline bool should_retry_default_tls(int curl_rc, TlsMode mode) {
+    if (mode != TlsMode::Auto) return false;
+    return curl_rc == kCurleSslConnectError || is_tls13_unsupported_error(curl_rc);
+}
+
 } // namespace tls
 } // namespace native_lite
