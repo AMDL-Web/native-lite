@@ -134,8 +134,10 @@ bool CurlEasy::performWithTlsFallback() {
     if (try_tls13 && native_lite::tls::should_retry_default_tls(rc, mode)) {
         if (native_lite::tls::is_tls13_unsupported_error(rc)) {
             if (!g_tls13_unsupported.exchange(true, std::memory_order_relaxed)) {
-                LOG_INFO("tls: host libcurl rejected explicit TLS 1.3 (rc=%d: %s); falling back to default TLS",
-                         rc, curlErrorStr(rc));
+                std::fprintf(stderr,
+                             "[INFO] tls: host libcurl rejected explicit TLS 1.3 (rc=%d: %s); falling back to default TLS\n",
+                             rc, curlErrorStr(rc));
+                std::fflush(stderr);
             }
         } else {
             LOG_DEBUG("tls: TLS 1.3 handshake failed (rc=%d: %s), retrying with default TLS",
