@@ -1,6 +1,7 @@
 // m3u8_url_harness.cpp — credentialless research harness that asks the native
 // Apple libraries for one track's signed HLS URL.  The URL is sensitive and is
 // written only to a caller-selected 0600 file; stdout carries no URL.
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,12 +16,13 @@
 #include <unistd.h>
 #endif
 
+#include "../common/adam_id.hpp"
 #include "platform_dl.h"
 
 typedef int (*backend_init_fn)(const char *, const char *, const char *);
 typedef int (*fairplay_init_fn)(const char *, const char *, const char *,
                                 const char *, const char *, void *, void *);
-typedef char *(*get_m3u8_fn)(unsigned long);
+typedef char *(*get_m3u8_fn)(uint64_t);
 
 static std::string read_trimmed(const std::string &path) {
     std::ifstream f(path);
@@ -42,7 +44,11 @@ int main(int argc, char **argv) {
         return 2;
     }
     std::string runtime = argv[1], session = argv[2], outpath = argv[4];
-    unsigned long adam = strtoul(argv[3], nullptr, 10);
+    uint64_t adam = 0;
+    if (!native_lite::parse_adam_id(argv[3], &adam)) {
+        fprintf(stderr, "invalid adamId: %s\n", argv[3]);
+        return 2;
+    }
     std::string lib64 = runtime + "/rootfs/system/lib64";
     std::string linker = runtime + "/hybris-linker";
     std::string core = runtime + "/" + PLATFORM_CORE_LIBRARY;

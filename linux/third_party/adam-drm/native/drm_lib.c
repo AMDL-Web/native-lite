@@ -7,6 +7,7 @@
  */
 
 #include <errno.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,7 +59,7 @@ extern char             *device_infos[9];
 extern void             *FHinstance;
 extern void             *preshareCtx;
 extern struct shared_ptr g_itun_decryptor;
-extern unsigned long     g_itun_adam_id;
+extern uint64_t          g_itun_adam_id;
 extern pthread_mutex_t   g_itun_mutex;
 
 extern drm_auth_cb_t  g_drm_auth_cb;
@@ -88,9 +89,9 @@ extern int   offline_available(void);
 extern void *getKdContext(const char *adam, const char *uri);
 
 /* m3u8 / progressive helpers */
-extern const char *get_m3u8_method_play(uint8_t leaseMgr[16], unsigned long adamID, char **dk);
-extern const char *get_m3u8_method_download(struct shared_ptr reqCtx, unsigned long adamID, char **dk);
-extern const char *get_progressive_method_play(uint8_t leaseMgr[16], unsigned long adamID, char **dk);
+extern const char *get_m3u8_method_play(uint8_t leaseMgr[16], uint64_t adamID, char **dk);
+extern const char *get_m3u8_method_download(struct shared_ptr reqCtx, uint64_t adamID, char **dk);
+extern const char *get_progressive_method_play(uint8_t leaseMgr[16], uint64_t adamID, char **dk);
 
 /* NfcRKVnxuKZy04KWbdFu71Ou and _ZN17SVPastisDecryptor13decryptSampleEPKhRKjPj
  * are declared by import.h (included above with IMPORT_H_NO_DATA_DEFS). */
@@ -659,7 +660,7 @@ void drm_lib_shutdown(void)
 
 /* ── drm_lib_get_m3u8 ───────────────────────────────────────────────────────*/
 
-char *drm_lib_get_m3u8(unsigned long adam_id)
+char *drm_lib_get_m3u8(uint64_t adam_id)
 {
     const char *url;
     if (offlineFlag)
@@ -748,7 +749,7 @@ char *drm_lib_refresh_account(void)
 
 /* ── drm_lib_get_mv ─────────────────────────────────────────────────────────*/
 
-int drm_lib_get_mv(unsigned long adam_id, char **out_url, char **out_dk,
+int drm_lib_get_mv(uint64_t adam_id, char **out_url, char **out_dk,
                    int *out_has_itun)
 {
     char *dk = NULL;
@@ -889,12 +890,12 @@ void drm_lib_key_capture_free(drm_key_capture_t *capture)
 
 /* ── drm_lib_decrypt_itun ───────────────────────────────────────────────────*/
 
-int drm_lib_decrypt_itun(unsigned long adam_id, uint8_t *sample,
+int drm_lib_decrypt_itun(uint64_t adam_id, uint8_t *sample,
                           uint32_t in_size, uint32_t *out_size)
 {
     pthread_mutex_lock(&g_itun_mutex);
     void *dec_obj   = g_itun_decryptor.obj;
-    unsigned long dec_adam = g_itun_adam_id;
+    uint64_t dec_adam = g_itun_adam_id;
     pthread_mutex_unlock(&g_itun_mutex);
 
     if (!dec_obj) {
@@ -902,7 +903,7 @@ int drm_lib_decrypt_itun(unsigned long adam_id, uint8_t *sample,
         return -1;
     }
     if (dec_adam != adam_id) {
-        fprintf(stderr, "[drm_lib] itun: adamId mismatch: have %lu, got %lu\n",
+        fprintf(stderr, "[drm_lib] itun: adamId mismatch: have %" PRIu64 ", got %" PRIu64 "\n",
                 dec_adam, adam_id);
         return -1;
     }

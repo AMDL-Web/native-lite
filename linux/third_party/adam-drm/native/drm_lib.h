@@ -70,7 +70,7 @@ void drm_lib_shutdown(void);
 
 /* drm_lib_get_m3u8 — return the HLS m3u8 URL for adamId.
  * Returns a malloc'd string the caller must free(), or NULL on error. */
-char *drm_lib_get_m3u8(unsigned long adam_id);
+char *drm_lib_get_m3u8(uint64_t adam_id);
 
 /* drm_lib_get_account — return {"storefront_id":…,"dev_token":…,"music_token":…}.
  * Returns a malloc'd JSON string the caller must free(), or NULL on error. */
@@ -88,7 +88,7 @@ char *drm_lib_refresh_account(void);
  * out_url, out_dk: set to malloc'd strings; caller must free both.
  * out_has_itun: set to 1 if an itun decryptor is ready for this adamId.
  * Returns 0 on success, -1 on error. */
-int drm_lib_get_mv(unsigned long adam_id, char **out_url, char **out_dk,
+int drm_lib_get_mv(uint64_t adam_id, char **out_url, char **out_dk,
                    int *out_has_itun);
 
 /* drm_lib_open_kd_ctx — acquire a FairPlay key-delivery context for
@@ -129,7 +129,7 @@ void drm_lib_key_capture_free(drm_key_capture_t *capture);
  * Must call drm_lib_get_mv first (creates the itun decryptor).
  * out_size: number of output bytes (may differ from in_size).
  * Returns 0 on success, -1 on error. */
-int drm_lib_decrypt_itun(unsigned long adam_id, uint8_t *sample,
+int drm_lib_decrypt_itun(uint64_t adam_id, uint8_t *sample,
                           uint32_t in_size, uint32_t *out_size);
 
 /* drm_lib_is_recovery_active — 1 if lease recovery is in progress. */

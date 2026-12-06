@@ -283,7 +283,7 @@ extern void _ZN21RequestContextManager9configureERKNSt6__ndk110shared_ptrIN17sto
 	struct shared_ptr *);
 
 extern struct shared_ptr *_ZN22SVPlaybackLeaseManager12requestAssetERKmRKNSt6__ndk16vectorINS2_12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEENS7_IS9_EEEERKb(
-	void *, void *, unsigned long *, struct std_vector *, uint8_t *
+	void *, void *, uint64_t *, struct std_vector *, uint8_t *
 );
 extern int _ZNK23SVPlaybackAssetResponse13hasValidAssetEv(void *);
 extern struct shared_ptr *_ZNK23SVPlaybackAssetResponse13playbackAssetEv(void *);
@@ -302,7 +302,7 @@ extern int __android_log_write(int prio, const char *tag, const char *text);
 extern void *_ZTVNSt6__ndk120__shared_ptr_emplaceIN13mediaplatform11HTTPMessageENS_9allocatorIS2_EEEE;
 extern void *_ZN13mediaplatform11HTTPMessageC2ENSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES7_(void *,  union std_string *, union std_string *);
 extern void _ZN13mediaplatform11HTTPMessage9setHeaderERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES9_(void *, union std_string *, union std_string *);
-extern void _ZN13mediaplatform11HTTPMessage11setBodyDataEPcm(void *,char *, unsigned long);
+extern void _ZN13mediaplatform11HTTPMessage11setBodyDataEPcm(void *,char *, uint64_t);
 extern void *_ZN17storeservicescore10DeviceGUID4guidEv(void *, void *);
 extern char *_ZNK13mediaplatform4Data5bytesEv(void *);
 extern size_t _ZNK13mediaplatform4Data6lengthEv(void *);

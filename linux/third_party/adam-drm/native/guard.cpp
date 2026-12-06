@@ -216,7 +216,7 @@ extern "C" int aml_decrypt_sample_guarded(const char *adam, const char *uri,
     return result;
 }
 
-extern "C" char *aml_get_m3u8_guarded(unsigned long adam_id)
+extern "C" char *aml_get_m3u8_guarded(uint64_t adam_id)
 {
     struct sigaction sa{}, old_sa{};
     sa.sa_handler = sigabrt_handler;

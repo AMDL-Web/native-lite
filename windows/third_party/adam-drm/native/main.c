@@ -22,6 +22,7 @@
  *   hook (Dobby) 两种模式都编译; curl/log debug hook 仅 Debug
  */
 #include <errno.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -113,7 +114,7 @@ char *g_music_token = NULL;
 // itun FairPlay decryptor for progressive MV
 pthread_mutex_t g_itun_mutex = PTHREAD_MUTEX_INITIALIZER;
 struct shared_ptr g_itun_decryptor = {.obj = NULL, .ctrl_blk = NULL};
-unsigned long g_itun_adam_id = 0;
+uint64_t g_itun_adam_id = 0;
 
 /* Library-mode callbacks — set by drm_lib_init(), NULL in binary mode. */
 #include "drm_lib.h"
@@ -1083,7 +1084,7 @@ static void release_guest_shared_vector(struct std_vector *v) {
 
 /* out_key: if non-NULL, receives a strdup'd downloadKey string (caller must free).
  * Set to NULL on failure or if the asset carries no downloadKey. */
-const char* get_m3u8_method_download(struct shared_ptr reqCtx, unsigned long adam, char **out_key) {
+const char* get_m3u8_method_download(struct shared_ptr reqCtx, uint64_t adam, char **out_key) {
     if (out_key) *out_key = NULL;
     void *purchase_request = calloc(1, 1024);
     if (!purchase_request) return NULL;
@@ -1098,7 +1099,7 @@ const char* get_m3u8_method_download(struct shared_ptr reqCtx, unsigned long ada
     _ZN17storeservicescore15PurchaseRequest12setURLBagKeyERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE(purchase_request, &urlBagKey);
     char buyParametersStr[128];
     snprintf(buyParametersStr, sizeof(buyParametersStr),
-             "salableAdamId=%lu&price=0&pricingParameters=SUBS&productType=S", adam);
+             "salableAdamId=%" PRIu64 "&price=0&pricingParameters=SUBS&productType=S", adam);
     union std_string buyParameters = new_std_string(buyParametersStr);
     _ZN17storeservicescore15PurchaseRequest16setBuyParametersERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE(purchase_request, &buyParameters);
     _ZN17storeservicescore15PurchaseRequest3runEv(purchase_request);
@@ -1127,9 +1128,9 @@ const char* get_m3u8_method_download(struct shared_ptr reqCtx, unsigned long ada
                         const char *key = std_string_data(&key_str);
                         if (key && *key) {
                             *out_key = strdup(key);
-                            DRM_DEBUG("[.] downloadKey for %lu: %.16s...\n", adam, *out_key);
+                            DRM_DEBUG("[.] downloadKey for %" PRIu64 ": %.16s...\n", adam, *out_key);
                         } else {
-                            DRM_DEBUG("[.] downloadKey for %lu: empty\n", adam);
+                            DRM_DEBUG("[.] downloadKey for %" PRIu64 ": empty\n", adam);
                         }
                         _ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev(&key_str);
                     }
@@ -1148,7 +1149,7 @@ const char* get_m3u8_method_download(struct shared_ptr reqCtx, unsigned long ada
 
 /* out_key: if non-NULL, receives a strdup'd downloadKey from the lease PlaybackAsset
  * (caller must free). NULL on failure or if the asset carries no downloadKey. */
-const char* get_m3u8_method_play(uint8_t leaseMgr[16], unsigned long adam, char **out_key) {
+const char* get_m3u8_method_play(uint8_t leaseMgr[16], uint64_t adam, char **out_key) {
     if (out_key) *out_key = NULL;
     /* Note: new_std_vector(&HLS) borrows stack storage (&HLS); never free HLSParam.begin. */
     union std_string HLS = new_std_string_short_mode("HLS");
@@ -1187,9 +1188,9 @@ const char* get_m3u8_method_play(uint8_t leaseMgr[16], unsigned long adam, char 
                     const char *key = std_string_data(key_str);
                     if (key && *key) {
                         *out_key = strdup(key);
-                        DRM_DEBUG("[.] lease downloadKey for %lu: %.16s...\n", adam, *out_key);
+                        DRM_DEBUG("[.] lease downloadKey for %" PRIu64 ": %.16s...\n", adam, *out_key);
                     } else {
-                        DRM_DEBUG("[.] lease downloadKey for %lu: empty\n", adam);
+                        DRM_DEBUG("[.] lease downloadKey for %" PRIu64 ": empty\n", adam);
                     }
                     free_guest_std_string(key_str);
                 }
@@ -1204,7 +1205,7 @@ const char* get_m3u8_method_play(uint8_t leaseMgr[16], unsigned long adam, char 
 /* Request video flavors from the lease manager matching the real Android app behavior:
  * pass all flavors as a single vector with force=true.
  * Returns strdup'd URL on success, NULL on failure. */
-static const char* request_video_flavors(uint8_t leaseMgr[16], unsigned long adam,
+static const char* request_video_flavors(uint8_t leaseMgr[16], uint64_t adam,
                                          char **out_key) {
     if (out_key) *out_key = NULL;
     static const char *flavor_names[] = {"720p", "hdmv", "480p", "sdmv"};
@@ -1223,27 +1224,27 @@ static const char* request_video_flavors(uint8_t leaseMgr[16], unsigned long ada
     );
 
     if (ptr_result.obj == NULL) {
-        fprintf(stderr, "[!] video: requestAsset NULL for %lu\n", adam);
+        fprintf(stderr, "[!] video: requestAsset NULL for %" PRIu64 "\n", adam);
         release_persistent_key(&ptr_result);
         return NULL;
     }
 
     if (!(_ZNK23SVPlaybackAssetResponse13hasValidAssetEv(ptr_result.obj) & 0xFF)) {
         int ec = _ZNK23SVPlaybackAssetResponse9errorCodeEv(ptr_result.obj);
-        fprintf(stderr, "[!] video: hasValidAsset=false errorCode=%d for %lu\n", ec, adam);
+        fprintf(stderr, "[!] video: hasValidAsset=false errorCode=%d for %" PRIu64 "\n", ec, adam);
         release_persistent_key(&ptr_result);
         return NULL;
     }
 
     int hv = _ZNK23SVPlaybackAssetResponse13hasValidAssetEv(ptr_result.obj);
     struct shared_ptr *playbackAsset = _ZNK23SVPlaybackAssetResponse13playbackAssetEv(ptr_result.obj);
-    DRM_DEBUG("[.] video: resp=%p hasValid=%d assetPtr=%p asset.obj=%p for %lu\n",
+    DRM_DEBUG("[.] video: resp=%p hasValid=%d assetPtr=%p asset.obj=%p for %" PRIu64 "\n",
             ptr_result.obj, hv,
             (void*)playbackAsset,
             playbackAsset ? (void*)playbackAsset->obj : NULL,
             adam);
     if (playbackAsset == NULL || playbackAsset->obj == NULL) {
-        fprintf(stderr, "[!] video: playbackAsset NULL for %lu\n", adam);
+        fprintf(stderr, "[!] video: playbackAsset NULL for %" PRIu64 "\n", adam);
         release_persistent_key(&ptr_result);
         return NULL;
     }
@@ -1259,7 +1260,7 @@ static const char* request_video_flavors(uint8_t leaseMgr[16], unsigned long ada
 
     const char *url = std_string_data(url_str);
     if (url == NULL || *url == '\0') {
-        fprintf(stderr, "[!] video: URLString empty for %lu\n", adam);
+        fprintf(stderr, "[!] video: URLString empty for %" PRIu64 "\n", adam);
         free_guest_std_string(url_str);
         release_persistent_key(&ptr_result);
         return NULL;
@@ -1276,9 +1277,9 @@ static const char* request_video_flavors(uint8_t leaseMgr[16], unsigned long ada
             const char *key = std_string_data(key_str);
             if (key && *key) {
                 *out_key = strdup(key);
-                DRM_DEBUG("[.] video: downloadKey for %lu len=%zu\n", adam, strlen(*out_key));
+                DRM_DEBUG("[.] video: downloadKey for %" PRIu64 " len=%zu\n", adam, strlen(*out_key));
             } else {
-                DRM_DEBUG("[.] video: downloadKey empty for %lu (expected for MV)\n", adam);
+                DRM_DEBUG("[.] video: downloadKey empty for %" PRIu64 " (expected for MV)\n", adam);
             }
             free_guest_std_string(key_str);
         }
@@ -1293,7 +1294,7 @@ static const char* request_video_flavors(uint8_t leaseMgr[16], unsigned long ada
         if (sinf_vec.begin && sinf_vec.end > sinf_vec.begin) {
             sinf_count = ((char*)sinf_vec.end - (char*)sinf_vec.begin) / sizeof(struct FairPlaySinf);
         }
-        DRM_DEBUG("[.] video: sinfs count=%zu for %lu\n", sinf_count, adam);
+        DRM_DEBUG("[.] video: sinfs count=%zu for %" PRIu64 "\n", sinf_count, adam);
 
         if (sinf_count > 0) {
             struct FairPlaySinf *sinf = (struct FairPlaySinf *)sinf_vec.begin;
@@ -1334,19 +1335,19 @@ static const char* request_video_flavors(uint8_t leaseMgr[16], unsigned long ada
                     &track_type, &b_true, &b_false);
 
                 if (new_dec.obj) {
-                    DRM_DEBUG("[+] video: SVPastisDecryptor created at %p for %lu\n", new_dec.obj, adam);
+                    DRM_DEBUG("[+] video: SVPastisDecryptor created at %p for %" PRIu64 "\n", new_dec.obj, adam);
                     pthread_mutex_lock(&g_itun_mutex);
                     g_itun_decryptor = new_dec;
                     g_itun_adam_id = adam;
                     pthread_mutex_unlock(&g_itun_mutex);
                 } else {
-                    fprintf(stderr, "[!] video: SVDecryptorFactory::create returned NULL for %lu\n", adam);
+                    fprintf(stderr, "[!] video: SVDecryptorFactory::create returned NULL for %" PRIu64 "\n", adam);
                 }
             }
         }
     }
 
-    DRM_DEBUG("[.] video: URL for %lu = %.80s...\n", adam, result);
+    DRM_DEBUG("[.] video: URL for %" PRIu64 " = %.80s...\n", adam, result);
     release_persistent_key(&ptr_result);
     return result;
 }
@@ -1354,14 +1355,14 @@ static const char* request_video_flavors(uint8_t leaseMgr[16], unsigned long ada
 /* Request progressive MV playback matching the real Android app:
    all video flavors [720p, hdmv, 480p, sdmv] in a single vector call with force=true.
    downloadKey is empty for MV content — the file is itun-encrypted and decrypted client-side. */
-const char* get_progressive_method_play(uint8_t leaseMgr[16], unsigned long adam, char **out_key) {
+const char* get_progressive_method_play(uint8_t leaseMgr[16], uint64_t adam, char **out_key) {
     if (out_key) *out_key = NULL;
     const char *url = request_video_flavors(leaseMgr, adam, out_key);
     if (url) {
-        DRM_DEBUG("[.] progressive: got URL for %lu\n", adam);
+        DRM_DEBUG("[.] progressive: got URL for %" PRIu64 "\n", adam);
         return url;
     }
-    fprintf(stderr, "[!] progressive: no valid asset for %lu\n", adam);
+    fprintf(stderr, "[!] progressive: no valid asset for %" PRIu64 "\n", adam);
     return NULL;
 }
 
@@ -1380,12 +1381,13 @@ void handle_m3u8(const int connfd) {
         if (adamSize <= 0) {
             return;
         }
-        char adam[adamSize];
+        char adam[adamSize + 1];
         for (int i=0; i<adamSize; i=i+1) {
             readfull(connfd, &adam[i], sizeof(uint8_t));
         }
+        adam[adamSize] = '\0';
         char *ptr;
-        unsigned long adamID = strtoul(adam, &ptr, 10);
+        uint64_t adamID = strtoull(adam, &ptr, 10);
         const char *m3u8;
 
         /* During lease recovery the decrypt context is being rebuilt.
@@ -1404,10 +1406,10 @@ void handle_m3u8(const int connfd) {
             m3u8 = get_m3u8_method_play(leaseMgr, adamID, NULL);
         }
         if (m3u8 == NULL) {
-            fprintf(stderr, "[.] failed to get m3u8 of adamId: %ld\n", adamID);
+            fprintf(stderr, "[.] failed to get m3u8 of adamId: %" PRIu64 "\n", adamID);
             writefull(connfd, "\n", sizeof("\n"));
         } else {
-            DRM_DEBUG("[.] m3u8 adamId: %ld, url: %s\n", adamID, m3u8);
+            DRM_DEBUG("[.] m3u8 adamId: %" PRIu64 ", url: %s\n", adamID, m3u8);
             char *with_newline = malloc(strlen(m3u8) + 2);
             if (with_newline) {
                 strcpy(with_newline, m3u8);
@@ -2013,18 +2015,18 @@ void handle_progressive_mv(const int connfd)
         }
         adam[adamSize] = '\0';
         char *ptr;
-        unsigned long adamID = strtoul(adam, &ptr, 10);
+        uint64_t adamID = strtoull(adam, &ptr, 10);
 
         char *dk = NULL;
         /* Try HQ flavor first — returns progressive MP4 URL + downloadKey for
          * CDN server-side decryption. Fall back to HLS flavor if HQ fails. */
         const char *url = get_progressive_method_play(leaseMgr, adamID, &dk);
         if (url == NULL) {
-            fprintf(stderr, "[.] mv HQ flavor failed for %lu, falling back to HLS\n", adamID);
+            fprintf(stderr, "[.] mv HQ flavor failed for %" PRIu64 ", falling back to HLS\n", adamID);
             url = get_m3u8_method_play(leaseMgr, adamID, &dk);
         }
         if (url == NULL) {
-            fprintf(stderr, "[.] mv progressive failed for adamId: %ld\n", adamID);
+            fprintf(stderr, "[.] mv progressive failed for adamId: %" PRIu64 "\n", adamID);
             writefull(connfd, "\n\n\n", 3);
         } else {
             /* Check if itun decryptor was created for this adamId */
@@ -2033,7 +2035,7 @@ void handle_progressive_mv(const int connfd)
             pthread_mutex_unlock(&g_itun_mutex);
 
             const char *itun_flag = has_itun ? "ITUN" : "";
-            DRM_DEBUG("[.] mv progressive adamId: %ld, url: %.80s..., key: %s, itun: %s\n",
+            DRM_DEBUG("[.] mv progressive adamId: %" PRIu64 ", url: %.80s..., key: %s, itun: %s\n",
                     adamID, url, dk ? dk : "(none)", has_itun ? "yes" : "no");
 
             /* protocol: URL\n KEY\n ITUN_FLAG\n */
@@ -2103,11 +2105,11 @@ void handle_itun_decrypt(const int connfd) {
         adam[adamSize] = '\0';
 
         char *ptr;
-        unsigned long adamID = strtoul(adam, &ptr, 10);
+        uint64_t adamID = strtoull(adam, &ptr, 10);
 
         pthread_mutex_lock(&g_itun_mutex);
         void *dec_obj = g_itun_decryptor.obj;
-        unsigned long dec_adam = g_itun_adam_id;
+        uint64_t dec_adam = g_itun_adam_id;
         pthread_mutex_unlock(&g_itun_mutex);
 
         if (dec_obj == NULL) {
@@ -2115,11 +2117,11 @@ void handle_itun_decrypt(const int connfd) {
             return;
         }
         if (dec_adam != adamID) {
-            fprintf(stderr, "[!] itun: decryptor adamId mismatch: have %lu, got %lu\n", dec_adam, adamID);
+            fprintf(stderr, "[!] itun: decryptor adamId mismatch: have %" PRIu64 ", got %" PRIu64 "\n", dec_adam, adamID);
             return;
         }
 
-        DRM_DEBUG("[+] itun: decrypting samples for adamId %lu\n", adamID);
+        DRM_DEBUG("[+] itun: decrypting samples for adamId %" PRIu64 "\n", adamID);
 
         while (1) {
             uint32_t size;

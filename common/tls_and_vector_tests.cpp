@@ -1,3 +1,4 @@
+#include "adam_id.hpp"
 #include "purchase_vector_guard.h"
 #include "tls_config.hpp"
 
@@ -228,7 +229,43 @@ static void test_tls13_fallback_classification() {
     assert(!should_retry_default_tls(kCurleNotBuiltIn, TlsMode::Default));
 }
 
+static void test_adam_id_64bit_parsing() {
+    using native_lite::parse_adam_id;
+
+    uint64_t v = 0;
+    // Standard 32-bit catalog ID.
+    assert(parse_adam_id("1720704575", &v) && v == 1720704575ULL);
+    // UINT32_MAX boundary and real Apple Music catalog IDs exceeding 32 bits
+    // (must not truncate on Windows LLP64 where sizeof(unsigned long) == 4).
+    assert(parse_adam_id("4294967295", &v) && v == 4294967295ULL);
+    assert(parse_adam_id("4294967296", &v) && v == 4294967296ULL);
+    assert(parse_adam_id("6817668876", &v) && v == 6817668876ULL);
+    assert(parse_adam_id(std::string("6817668876"), &v) && v == 6817668876ULL);
+    assert(parse_adam_id("18446744073709551615", &v) && v == UINT64_MAX);
+
+    // Reject overflow, zero, signs, whitespace, trailing garbage, embedded NUL, and nulls.
+    uint64_t sentinel = 0x123456789abcdef0ULL;
+    v = sentinel;
+    assert(!parse_adam_id("18446744073709551616", &v) && v == sentinel);
+    assert(!parse_adam_id("999999999999999999999", &v) && v == sentinel);
+    assert(!parse_adam_id("0", &v) && v == sentinel);
+    assert(!parse_adam_id("000", &v) && v == sentinel);
+    assert(!parse_adam_id("", &v) && v == sentinel);
+    assert(!parse_adam_id(static_cast<const char*>(nullptr), &v) && v == sentinel);
+    assert(!parse_adam_id("6817668876", nullptr));
+    assert(!parse_adam_id("-6817668876", &v) && v == sentinel);
+    assert(!parse_adam_id("+6817668876", &v) && v == sentinel);
+    assert(!parse_adam_id(" 6817668876", &v) && v == sentinel);
+    assert(!parse_adam_id("6817668876 ", &v) && v == sentinel);
+    assert(!parse_adam_id("6817668876abc", &v) && v == sentinel);
+    std::string with_nul("6817668876", 10);
+    with_nul.push_back('\0');
+    with_nul.push_back('1');
+    assert(!parse_adam_id(with_nul, &v) && v == sentinel);
+}
+
 int main() {
+    test_adam_id_64bit_parsing();
     test_tls_mode_parsing();
     test_tls_policy_and_ca_resolution();
     test_tls13_fallback_classification();
