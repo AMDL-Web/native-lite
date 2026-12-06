@@ -239,7 +239,17 @@ native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] [--host HOST] [--po
 - `-h` / `--help` prints concise usage to `stdout` and exits `0`. Unknown flags, missing values, or invalid ports print an error to `stderr` and exit `2`.
 - Readiness is determined by `GET /status` returning `{"code":0,...}`. Diagnostic logs go strictly to `stderr` with secrets redacted.
 
-### Authentication + 2FA mode (`--authenticate`)
+### Interactive login + 2FA mode (`--login`)
+
+```sh
+native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] --login [--proxy URL]
+```
+
+- Designed for standalone/manual terminal users (cannot be combined with `--authenticate`, and takes no value — inline `--login user:pass` is rejected with exit `2` so passwords never enter `argv`, process listings, or shell history).
+- Prompts for `Apple ID:` on `stderr`, reads the password with terminal echo disabled (POSIX `termios` / Win32 `SetConsoleMode`), and prompts for any 6-digit 2FA code directly in the same terminal window (180s timeout, whitespace such as `123 456` stripped).
+- Persists the exact same session files (`APPLE_ID`, `STOREFRONT_ID`, `MUSIC_TOKEN`, `token_cache.json`, and guest DB) to `SESSION` (default `data`), prints a human-readable summary to `stdout`, and exits with the same status codes (`0` / `1` / `2` / `124`).
+
+### Machine-readable authentication + 2FA mode (`--authenticate`)
 
 ```sh
 native-lite-server [--runtime-dir ROOT] --base-dir SESSION --authenticate [--proxy URL]

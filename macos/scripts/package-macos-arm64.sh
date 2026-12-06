@@ -182,6 +182,7 @@ session directory, and serves wrapper-lite's HTTP API on loopback.
 
 ```
 native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] [--host 127.0.0.1] [--port 12340]
+native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] --login
 native-lite-server [--runtime-dir ROOT] --base-dir SESSION --authenticate
 ```
 
@@ -190,10 +191,12 @@ native-lite-server [--runtime-dir ROOT] --base-dir SESSION --authenticate
 - `--base-dir` defaults to `data` and must be writable.
 - **Readiness is `GET /status` on the port returning `{"code":0}`, not process
   start.** Startup loads ~22 guest images and resumes the session.
-- **Sign-in (`--authenticate`)** reads one JSON line `{"username":"...","password":"..."}`
+- **Interactive sign-in (`--login`)** prompts for Apple ID, hidden password (never
+  accepted in `argv`), and 6-digit 2FA code directly in the same terminal window.
+- **Machine sign-in (`--authenticate`)** reads one JSON line `{"username":"...","password":"..."}`
   from stdin, emits single-line JSON events (`twoFactorRequired`, `authResult`) on stdout,
   and reads any 6-digit 2FA code from `<base-dir>/2fa.txt` (deleting it immediately after read).
-- **Exit codes**: `0` success, `1` auth/runtime failure, `2` invalid CLI args or stdin JSON,
+- **Exit codes**: `0` success, `1` auth/runtime failure, `2` invalid CLI args or login/stdin input,
   `124` auth/2FA (180s) or startup/guest watchdog timeout. In service mode, treat `124` as
   "restart the account process", not a crash to page on.
 - Only one live process per account. A second process on the same session makes

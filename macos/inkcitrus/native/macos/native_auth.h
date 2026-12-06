@@ -18,7 +18,7 @@ struct AuthOutcome {
 };
 
 void native_auth_setup(void* library, uintptr_t base, const char* username, const char* password,
-                       const char* sessionDir);
+                       const char* sessionDir, bool interactive = false);
 AuthOutcome native_auth_run(NativeShared context);
 void native_auth_finish();
 void native_auth_stage(const char* stage);

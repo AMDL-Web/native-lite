@@ -25,6 +25,7 @@ struct State {
     std::string username;
     std::string password;
     std::string sessionDir;
+    bool interactive = false;
     AuthOutcome outcome;
     bool active = false;
     std::string dialogKind = "unknown";
@@ -100,17 +101,26 @@ std::string classify(std::string value) {
     return "apple_rejected";
 }
 
-/* CLI protocol v2: 2FA codes are delivered via SESSION/2fa.txt after emitting
- * {"event":"twoFactorRequired","challenge":"<n>","timeoutSeconds":180} on stdout. */
-bool waitForCode(int challenge, std::string& code) {
-    if (state.sessionDir.empty()) return false;
+/* CLI protocol v2: in --authenticate mode 2FA codes arrive via SESSION/2fa.txt
+ * after emitting twoFactorRequired on stdout; in --login mode codes are read
+ * directly from the current terminal. */
+native_lite::cli_v2::TwoFactorReadStatus waitForCode(int challenge, std::string& code) {
+    if (state.interactive) {
+        return native_lite::cli_v2::wait_for_two_factor_code_interactive(
+            std::to_string(challenge),
+            code,
+            native_lite::cli_v2::kTwoFactorTimeoutSeconds);
+    }
+    if (state.sessionDir.empty()) return native_lite::cli_v2::TwoFactorReadStatus::kTimedOut;
     return native_lite::cli_v2::wait_for_two_factor_code_file(
-        state.sessionDir,
-        std::to_string(challenge),
-        code,
-        native_lite::cli_v2::kTwoFactorTimeoutSeconds,
-        native_lite::cli_v2::kTwoFactorPollIntervalMs,
-        stdout);
+               state.sessionDir,
+               std::to_string(challenge),
+               code,
+               native_lite::cli_v2::kTwoFactorTimeoutSeconds,
+               native_lite::cli_v2::kTwoFactorPollIntervalMs,
+               stdout)
+        ? native_lite::cli_v2::TwoFactorReadStatus::kOk
+        : native_lite::cli_v2::TwoFactorReadStatus::kTimedOut;
 }
 
 void credentials(NativeShared* request, NativeShared*) {
@@ -129,18 +139,26 @@ void credentials(NativeShared* request, NativeShared*) {
         } else {
             crash_probe_stage("verification_wait");
             std::string code;
-            if (waitForCode(ticket, code)) {
+            const auto st = waitForCode(ticket, code);
+            if (st == native_lite::cli_v2::TwoFactorReadStatus::kOk) {
                 supplied += code;
                 wipe(code);
                 state.outcome.codeSubmitted = true;
                 crash_probe_stage("verification_submitted");
-                diagLog("[INFO] 2FA code received from file; submitting");
-            } else {
+                diagLog(state.interactive
+                            ? "[INFO] 2FA code received from terminal; submitting"
+                            : "[INFO] 2FA code received from file; submitting");
+            } else if (st == native_lite::cli_v2::TwoFactorReadStatus::kTimedOut) {
                 cancelled = true;
                 state.outcome.cancelled = true;
                 state.outcome.timedOut = true;
                 state.outcome.reason = "two-factor authentication timed out";
                 diagLog("[WARN] 2FA code timed out after 180s; cancelling sign-in");
+            } else {
+                cancelled = true;
+                state.outcome.cancelled = true;
+                state.outcome.reason = "verification_cancelled";
+                diagLog("[WARN] 2FA input cancelled; cancelling sign-in");
             }
         }
     } else if (!need && !cancelled) {
@@ -226,13 +244,14 @@ void native_auth_stage(const char* stage) {
 }
 
 void native_auth_setup(void* library, uintptr_t base, const char* username, const char* password,
-                       const char* sessionDir) {
+                       const char* sessionDir, bool interactive) {
     native_auth_finish();
     state.library = library;
     state.presentation = reinterpret_cast<NativeShared*>(base + 0x22fa0)->object;
     state.username = username ? username : "";
     state.password = password ? password : "";
     state.sessionDir = sessionDir ? sessionDir : "";
+    state.interactive = interactive;
     state.outcome = AuthOutcome{};
     state.dialogKind = "unknown";
     state.active = true;
@@ -303,8 +322,9 @@ void native_auth_finish() {
 #ifdef NATIVE_AUTH_TEST
 extern "C" int native_auth_code_test(const char* sessionDir, int challenge, char* output, size_t capacity) {
     state.sessionDir = sessionDir ? sessionDir : "";
+    state.interactive = false;
     std::string value;
-    bool ok = waitForCode(challenge, value);
+    bool ok = waitForCode(challenge, value) == native_lite::cli_v2::TwoFactorReadStatus::kOk;
     if (ok && capacity > value.size()) {
         std::memcpy(output, value.c_str(), value.size() + 1);
         wipe(value);

@@ -41,7 +41,7 @@ def main():
         proc = run_bin(binary, [flag])
         assert proc.returncode == 0, f"{flag}: expected exit 0, got {proc.returncode}; stderr={proc.stderr!r}"
         out = proc.stdout.decode("utf-8", errors="replace")
-        for token in ("--runtime-dir", "--base-dir", "--host", "--port", "--authenticate"):
+        for token in ("--runtime-dir", "--base-dir", "--host", "--port", "--login", "--authenticate"):
             assert token in out, f"{flag}: missing {token} in help output: {out!r}"
 
     # 2. Removed legacy flags, unknown flags, and invalid/missing values exit 2.
@@ -49,6 +49,8 @@ def main():
         ["--serve"],
         ["--serve", "session", "12340"],
         ["--login", "user:pass"],
+        ["--login", "--authenticate"],
+        ["--authenticate", "--login"],
         ["--code-from-file"],
         ["--log-level", "info"],
         ["--unknown-flag"],
@@ -60,6 +62,7 @@ def main():
         ["--base-dir"],
         ["--host"],
         ["--proxy", "--authenticate"],
+        ["--proxy", "--login"],
         ["--host", "--help"],
     ]
     for args in bad_arg_cases:
@@ -85,6 +88,23 @@ def main():
         run_bin(binary, ["--authenticate"], b'{"username":"alice@example.com","password":""}\n'),
         "empty password",
     )
+
+    # 4. --login with empty / incomplete interactive input exits 2 with prompts/errors
+    #    on stderr and empty stdout (never leaks password or emits JSON authResult).
+    login_bad_cases = [
+        ("login empty stdin", b"", None),
+        ("login missing password", b"alice@example.com\n", None),
+        ("login empty password", b"alice@example.com\n\n", None),
+        ("login empty username", b"   \ntop-secret-pw\n", "top-secret-pw"),
+    ]
+    for label, payload, secret in login_bad_cases:
+        proc = run_bin(binary, ["--login"], payload)
+        assert proc.returncode == 2, f"{label}: expected exit 2, got {proc.returncode}; stderr={proc.stderr!r}"
+        assert proc.stdout == b"", f"{label}: expected empty stdout, got {proc.stdout!r}"
+        stderr_text = proc.stderr.decode("utf-8", errors="replace")
+        assert "Apple ID:" in stderr_text, f"{label}: missing Apple ID prompt in stderr={stderr_text!r}"
+        if secret:
+            assert secret not in stderr_text, f"{label}: secret leaked to stderr"
 
     print(f"smoke_cli_v2: all checks passed for {binary}")
     return 0

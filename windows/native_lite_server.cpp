@@ -838,6 +838,7 @@ static void handle_token(const httplib::Request &, httplib::Response &res) {
 
 struct LoginState {
     std::string base_dir;
+    bool interactive = false;
     std::atomic<int> challenge_seq{0};
     std::atomic<bool> timed_out{false};
 };
@@ -853,6 +854,29 @@ static void native_auth_cb(const char *type, char *out_buf, int out_size, void *
     if (strcmp(type, "2fa") != 0) return;
 
     const int seq = ++login->challenge_seq;
+    if (login->interactive) {
+        std::string code;
+        const auto st = native_lite::cli_v2::wait_for_two_factor_code_interactive(
+            std::to_string(seq), code, native_lite::cli_v2::kTwoFactorTimeoutSeconds);
+        if (st == native_lite::cli_v2::TwoFactorReadStatus::kOk) {
+            snprintf(out_buf, (size_t)out_size, "%s", code.c_str());
+            native_lite::cli_v2::wipe_string(code);
+            fprintf(stderr, "[INFO] 2FA code received from terminal; submitting\n");
+            fflush(stderr);
+            return;
+        }
+        if (st == native_lite::cli_v2::TwoFactorReadStatus::kTimedOut) {
+            login->timed_out.store(true, std::memory_order_release);
+            fprintf(stderr, "[WARN] 2FA code timed out after %ds; cancelling sign-in\n",
+                    native_lite::cli_v2::kTwoFactorTimeoutSeconds);
+            fflush(stderr);
+            return;
+        }
+        fprintf(stderr, "[WARN] 2FA input cancelled; cancelling sign-in\n");
+        fflush(stderr);
+        return;
+    }
+
     fprintf(stderr, "[INFO] 2FA required (challenge=%d), waiting for %s/2fa.txt (timeout=%ds)\n",
             seq, login->base_dir.c_str(), native_lite::cli_v2::kTwoFactorTimeoutSeconds);
     fflush(stderr);
@@ -937,18 +961,27 @@ int main(int argc, char **argv) {
         return cli_v2::kExitOk;
     }
 
-    const bool login_mode = cli.authenticate;
+    const bool authenticate_mode = cli.authenticate;
+    const bool interactive_login = cli.login;
+    const bool login_mode = authenticate_mode || interactive_login;
     cli_v2::AuthCredentials creds;
-    if (login_mode) {
+    if (authenticate_mode) {
         std::string cred_err;
         if (!cli_v2::read_auth_credentials_from_stream(stdin, creds, cred_err)) {
             cli_v2::emit_auth_result_error(cred_err);
             return cli_v2::kExitUsageError;
         }
+    } else if (interactive_login) {
+        std::string cred_err;
+        if (!cli_v2::read_auth_credentials_interactive(creds, cred_err)) {
+            fprintf(stderr, "[ERROR] %s\n", cred_err.c_str());
+            fflush(stderr);
+            return cli_v2::kExitUsageError;
+        }
     }
 
     auto fail_startup = [&](int code, const std::string &reason) -> int {
-        if (login_mode) {
+        if (authenticate_mode) {
             cli_v2::emit_auth_result_error(reason);
         }
         return code;
@@ -993,21 +1026,21 @@ int main(int argc, char **argv) {
         fflush(stderr);
         return fail_startup(cli_v2::kExitRuntimeError, "failed to load native runtime client");
     }
-    p_backend_init = (backend_init_fn)must_sym(lib, "hybris_backend_init", login_mode);
+    p_backend_init = (backend_init_fn)must_sym(lib, "hybris_backend_init", authenticate_mode);
     p_drm_init = (drm_init_fn)platform_dlsym(lib, "aml_lib_init_guarded");
-    if (!p_drm_init) p_drm_init = (drm_init_fn)must_sym(lib, "drm_lib_init", login_mode);
+    if (!p_drm_init) p_drm_init = (drm_init_fn)must_sym(lib, "drm_lib_init", authenticate_mode);
     /* The guarded wrappers arm an abort recovery point: the guest throws SVError
      * when a key context is stale, and without one its terminate handler aborts
      * the process. */
     p_get_m3u8 = (get_m3u8_fn)platform_dlsym(lib, "aml_get_m3u8_guarded");
-    if (!p_get_m3u8) p_get_m3u8 = (get_m3u8_fn)must_sym(lib, "drm_lib_get_m3u8", login_mode);
-    p_get_account = (get_account_fn)must_sym(lib, "drm_lib_get_account", login_mode);
+    if (!p_get_m3u8) p_get_m3u8 = (get_m3u8_fn)must_sym(lib, "drm_lib_get_m3u8", authenticate_mode);
+    p_get_account = (get_account_fn)must_sym(lib, "drm_lib_get_account", authenticate_mode);
     p_refresh_account = (refresh_account_fn)platform_dlsym(lib, "aml_refresh_account_guarded");
     if (!p_refresh_account) p_refresh_account = (refresh_account_fn)platform_dlsym(lib, "drm_lib_refresh_account");
     p_key_capture = (key_capture_fn)platform_dlsym(lib, "aml_key_capture_guarded");
-    if (!p_key_capture) p_key_capture = (key_capture_fn)must_sym(lib, "drm_lib_get_key_capture", login_mode);
-    p_key_capture_free = (key_capture_free_fn)must_sym(lib, "drm_lib_key_capture_free", login_mode);
-    p_last_error = (last_error_fn)must_sym(lib, "drm_lib_last_error", login_mode);
+    if (!p_key_capture) p_key_capture = (key_capture_fn)must_sym(lib, "drm_lib_get_key_capture", authenticate_mode);
+    p_key_capture_free = (key_capture_free_fn)must_sym(lib, "drm_lib_key_capture_free", authenticate_mode);
+    p_last_error = (last_error_fn)must_sym(lib, "drm_lib_last_error", authenticate_mode);
     p_recovery_active = (recovery_active_fn)platform_dlsym(lib, "drm_lib_is_recovery_active");
     p_recovery_pending = (recovery_pending_fn)platform_dlsym(lib, "aml_recovery_pending_take");
     p_schedule_recovery = (schedule_recovery_fn)platform_dlsym(lib, "drm_lib_schedule_recovery");
@@ -1058,6 +1091,7 @@ int main(int argc, char **argv) {
         }
     };
     auto *init_ctx = new InitContext(device, lib64);
+    init_ctx->state.interactive = interactive_login;
     init_ctx->login_user = creds.username;
     init_ctx->login_pass = creds.password;
     memset(&init_ctx->cfg, 0, sizeof(init_ctx->cfg));
@@ -1071,7 +1105,8 @@ int main(int argc, char **argv) {
         cfg.password = init_ctx->login_pass.c_str();
         cfg.auth_cb = native_auth_cb;
         cfg.auth_ud = &init_ctx->state;
-        fprintf(stderr, "[INFO] native-lite authenticate mode\n");
+        fprintf(stderr, "[INFO] native-lite %s mode\n",
+                interactive_login ? "interactive login" : "authenticate");
         fflush(stderr);
     }
     cfg.state_cb = native_state_cb;
@@ -1096,7 +1131,9 @@ int main(int argc, char **argv) {
                 : "authentication timed out";
             fprintf(stderr, "[ERROR] %s; exiting %d\n", reason, cli_v2::kExitTimeout);
             fflush(stderr);
-            cli_v2::emit_auth_result_error(reason);
+            if (authenticate_mode) {
+                cli_v2::emit_auth_result_error(reason);
+            }
             portable_exit_now(cli_v2::kExitTimeout);
         }
 
@@ -1110,24 +1147,34 @@ int main(int argc, char **argv) {
         if (init_rc != 0) {
             fprintf(stderr, "[ERROR] native-lite authentication failed: %s\n", safe_err.c_str());
             fflush(stderr);
-            cli_v2::emit_auth_result_error(safe_err);
+            if (authenticate_mode) {
+                cli_v2::emit_auth_result_error(safe_err);
+            }
             portable_exit_now(cli_v2::kExitRuntimeError);
         }
         if (!load_account_tokens()) {
             fprintf(stderr, "[ERROR] native-lite authentication produced no music token\n");
             fflush(stderr);
-            cli_v2::emit_auth_result_error("authentication produced no music token");
+            if (authenticate_mode) {
+                cli_v2::emit_auth_result_error("authentication produced no music token");
+            }
             portable_exit_now(cli_v2::kExitRuntimeError);
         }
         if (!write_text_file_atomic(g_session_dir + "/APPLE_ID", account_name + "\n")) {
             fprintf(stderr, "[ERROR] failed to persist APPLE_ID\n");
             fflush(stderr);
-            cli_v2::emit_auth_result_error("failed to persist account metadata");
+            if (authenticate_mode) {
+                cli_v2::emit_auth_result_error("failed to persist account metadata");
+            }
             portable_exit_now(cli_v2::kExitRuntimeError);
         }
         fprintf(stderr, "[INFO] native-lite authentication succeeded region=%s\n", g_region.c_str());
         fflush(stderr);
-        cli_v2::emit_auth_result_ok(account_name, g_region);
+        if (authenticate_mode) {
+            cli_v2::emit_auth_result_ok(account_name, g_region);
+        } else {
+            cli_v2::print_interactive_login_success(account_name, g_region, g_session_dir);
+        }
         portable_exit_now(cli_v2::kExitOk);
     }
 

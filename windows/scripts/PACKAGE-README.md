@@ -34,6 +34,7 @@ has never had a compiler installed.
 
 ```
 native-lite-server.exe [--runtime-dir ROOT] [--base-dir SESSION] [--host 127.0.0.1] [--port 12340]
+native-lite-server.exe [--runtime-dir ROOT] [--base-dir SESSION] --login
 native-lite-server.exe [--runtime-dir ROOT] --base-dir SESSION --authenticate
 ```
 
@@ -45,12 +46,15 @@ native-lite-server.exe [--runtime-dir ROOT] --base-dir SESSION --authenticate
 * `--host` defaults to `127.0.0.1` and `--port` defaults to `12340`.
 * Readiness is a successful `GET /status`, not the process starting: a cold
   start loads ~20 Android images and takes several seconds.
-* Sign-in is a separate, one-shot invocation: pass `--base-dir SESSION --authenticate`,
+* Interactive terminal sign-in: pass `--login` (optionally `--base-dir SESSION`),
+  then enter your Apple ID, hidden password (never passed in `argv`), and 6-digit
+  2FA code in the same terminal window.
+* Supervisor/machine sign-in: pass `--base-dir SESSION --authenticate`,
   write one JSON line `{"username":"...","password":"..."}` to stdin, read
   single-line JSON events (`twoFactorRequired`, `authResult`) from stdout, and
   deliver any 6-digit 2FA code by atomically writing `<base-dir>/2fa.txt`.
 * Exit codes: `0` success, `1` auth/runtime failure, `2` invalid CLI args or
-  stdin JSON, `124` auth/2FA (180s) or guest watchdog timeout (supervisor
+  login/stdin input, `124` auth/2FA (180s) or guest watchdog timeout (supervisor
   should treat `124` in service mode as "restart", not "crash").
 
 Optional environment variables:
