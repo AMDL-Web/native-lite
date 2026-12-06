@@ -240,16 +240,19 @@ copied `0700` session directory, and serves wrapper-lite's HTTP API on loopback.
 
 ```sh
 native-lite-server [--runtime-dir DIR] [--base-dir SESSION_DIR] [--host 127.0.0.1] [--port 12340]
+native-lite-server [--runtime-dir DIR] [--base-dir SESSION_DIR] --login
 native-lite-server [--runtime-dir DIR] --base-dir SESSION_DIR --authenticate
 ```
 
 - `--runtime-dir` defaults to the directory containing `native-lite-server`.
 - `--base-dir` defaults to `data` and must be writable (the guest stores `<base-dir>/mpl_db/`).
 - Readiness is `GET /status` returning `{"code":0,"data":{"regions":[...],...}}`.
-- In `--authenticate` mode, write `{"username":"...","password":"..."}` to stdin,
+- In `--login` mode (interactive terminal sign-in), enter your Apple ID, hidden password
+  (never passed in `argv`), and 6-digit 2FA code directly in the same terminal window.
+- In `--authenticate` mode (supervisor/machine contract), write `{"username":"...","password":"..."}` to stdin,
   read single-line JSON events (`twoFactorRequired`, `authResult`) from stdout,
   and deliver any 6-digit 2FA code by atomically writing `<base-dir>/2fa.txt`.
-- Exit codes: `0` success, `1` auth/runtime failure, `2` CLI/stdin input error,
+- Exit codes: `0` success, `1` auth/runtime failure, `2` CLI/login/stdin input error,
   `124` auth/2FA (180s) or guest watchdog timeout.
 
 ## Endpoints

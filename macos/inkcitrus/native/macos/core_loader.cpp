@@ -147,8 +147,8 @@ struct AuthWatchdog {
     bool done = false;
     std::thread worker;
 
-    explicit AuthWatchdog(int timeout_ms) {
-        worker = std::thread([this, timeout_ms]() {
+    explicit AuthWatchdog(int timeout_ms, bool emit_json_event) {
+        worker = std::thread([this, timeout_ms, emit_json_event]() {
             std::unique_lock<std::mutex> lock(mu);
             bool finished = cv.wait_for(
                 lock, std::chrono::milliseconds(timeout_ms), [this] { return done; });
@@ -157,7 +157,9 @@ struct AuthWatchdog {
                              "[ERROR] native-lite authentication timed out after %d ms; exiting 124\n",
                              timeout_ms);
                 std::fflush(stderr);
-                native_lite::cli_v2::emit_auth_result_error("authentication timed out");
+                if (emit_json_event) {
+                    native_lite::cli_v2::emit_auth_result_error("authentication timed out");
+                }
                 _exit(native_lite::cli_v2::kExitTimeout);
             }
         });
@@ -265,12 +267,21 @@ int main(int argc, char** argv) {
         return cli_v2::kExitOk;
     }
 
-    const bool authMode = cli.authenticate;
+    const bool authenticateMode = cli.authenticate;
+    const bool interactiveLogin = cli.login;
+    const bool authMode = authenticateMode || interactiveLogin;
     cli_v2::AuthCredentials creds;
-    if (authMode) {
+    if (authenticateMode) {
         std::string credErr;
         if (!cli_v2::read_auth_credentials_from_stream(stdin, creds, credErr)) {
             cli_v2::emit_auth_result_error(credErr);
+            return cli_v2::kExitUsageError;
+        }
+    } else if (interactiveLogin) {
+        std::string credErr;
+        if (!cli_v2::read_auth_credentials_interactive(creds, credErr)) {
+            std::fprintf(stderr, "[ERROR] %s\n", credErr.c_str());
+            std::fflush(stderr);
             return cli_v2::kExitUsageError;
         }
     }
@@ -278,7 +289,7 @@ int main(int argc, char** argv) {
     auto failEarly = [&](int exitCode, const std::string& reason) -> int {
         std::fprintf(stderr, "[ERROR] %s\n", reason.c_str());
         std::fflush(stderr);
-        if (authMode) {
+        if (authenticateMode) {
             cli_v2::emit_auth_result_error(reason);
         }
         return exitCode;
@@ -431,7 +442,7 @@ int main(int argc, char** argv) {
         const int authTimeoutMs = native_lite::guest_timeout_ms(
             "NATIVE_AUTH_TIMEOUT_MS",
             (cli_v2::kTwoFactorTimeoutSeconds + 60) * 1000);
-        authWatchdog = std::make_unique<AuthWatchdog>(authTimeoutMs);
+        authWatchdog = std::make_unique<AuthWatchdog>(authTimeoutMs, authenticateMode);
     }
 
     sync_session_layout(sessionDir);
@@ -506,7 +517,8 @@ int main(int argc, char** argv) {
         cli_v2::wipe_string(creds.password);
         *reinterpret_cast<char**>(base + 0x22ed0) = usernameBuf.data();
         *reinterpret_cast<char**>(base + 0x22ed8) = passwordBuf.data();
-        native_auth_setup(core, base, usernameBuf.data(), passwordBuf.data(), sessionDir.c_str());
+        native_auth_setup(core, base, usernameBuf.data(), passwordBuf.data(),
+                          sessionDir.c_str(), interactiveLogin);
         outcome = native_auth_run({context.obj, context.control});
         clear_memory(passwordBuf.data(), passwordBuf.size());
         clear_memory(usernameBuf.data(), usernameBuf.size());
@@ -517,13 +529,20 @@ int main(int argc, char** argv) {
         if (authWatchdog) authWatchdog->cancel();
         if (authMode) {
             if (outcome.timedOut) {
-                cli_v2::emit_auth_result_error("two-factor authentication timed out");
+                std::fprintf(stderr, "[ERROR] two-factor authentication timed out; exiting %d\n",
+                             cli_v2::kExitTimeout);
                 std::fflush(stderr);
+                if (authenticateMode) {
+                    cli_v2::emit_auth_result_error("two-factor authentication timed out");
+                }
                 _exit(cli_v2::kExitTimeout);
             }
             const std::string reason = outcome.reason.empty() ? "authentication failed" : outcome.reason;
-            cli_v2::emit_auth_result_error(reason);
+            std::fprintf(stderr, "[ERROR] native-lite authentication failed: %s\n", reason.c_str());
             std::fflush(stderr);
+            if (authenticateMode) {
+                cli_v2::emit_auth_result_error(reason);
+            }
             _exit(cli_v2::kExitRuntimeError);
         }
         return cli_v2::kExitRuntimeError;
@@ -561,20 +580,31 @@ int main(int argc, char** argv) {
     if (authMode) {
         if (authWatchdog) authWatchdog->cancel();
         if (!tokensOk) {
-            cli_v2::emit_auth_result_error("authentication produced no music token");
+            std::fprintf(stderr, "[ERROR] authentication produced no music token\n");
             std::fflush(stderr);
+            if (authenticateMode) {
+                cli_v2::emit_auth_result_error("authentication produced no music token");
+            }
             _exit(cli_v2::kExitRuntimeError);
         }
         if (!save_native_account_name(sessionDir, accountName)) {
-            cli_v2::emit_auth_result_error("failed to persist account metadata");
+            std::fprintf(stderr, "[ERROR] failed to persist account metadata\n");
             std::fflush(stderr);
+            if (authenticateMode) {
+                cli_v2::emit_auth_result_error("failed to persist account metadata");
+            }
             _exit(cli_v2::kExitRuntimeError);
         }
         const std::string region = normalize_native_storefront(tokens.storefront);
         std::fprintf(stderr, "[INFO] native-lite authentication succeeded region=%s\n",
                      region.c_str());
         std::fflush(stderr);
-        cli_v2::emit_auth_result_ok(accountName, region);
+        if (authenticateMode) {
+            cli_v2::emit_auth_result_ok(accountName, region);
+        } else {
+            cli_v2::print_interactive_login_success(
+                accountName, region, sessionDir, argv[0], cli.runtime_dir);
+        }
         _exit(cli_v2::kExitOk);
     }
 
