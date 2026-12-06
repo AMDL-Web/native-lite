@@ -106,6 +106,14 @@ def main():
         if secret:
             assert secret not in stderr_text, f"{label}: secret leaked to stderr"
 
+    # 5. Inline --login user:password must exit 2 and never echo the secret to stderr.
+    proc_inline = run_bin(binary, ["--login", "alice@example.com:inline-secret-999"])
+    assert proc_inline.returncode == 2, f"inline login: expected exit 2, got {proc_inline.returncode}"
+    assert proc_inline.stdout == b"", f"inline login: expected empty stdout, got {proc_inline.stdout!r}"
+    inline_err = proc_inline.stderr.decode("utf-8", errors="replace")
+    assert "interactively" in inline_err, f"inline login: missing hint in stderr={inline_err!r}"
+    assert "inline-secret-999" not in inline_err, f"inline login: password leaked to stderr={inline_err!r}"
+
     print(f"smoke_cli_v2: all checks passed for {binary}")
     return 0
 

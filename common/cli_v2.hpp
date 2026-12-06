@@ -194,9 +194,8 @@ inline bool parse_cli_args(int argc, const char* const* argv, CliConfig& out, st
         } else if (arg == "--login") {
             out.login = true;
         } else {
-            if (out.login) {
-                error = "unknown argument: " + arg +
-                        " (--login takes no value; credentials are entered interactively)";
+            if (out.login && (arg.empty() || arg[0] != '-')) {
+                error = "--login takes no value; enter credentials interactively";
             } else {
                 error = "unknown argument: " + arg;
             }
@@ -994,6 +993,97 @@ private:
     bool disabled_ = false;
 };
 
+inline void wipe_wstring(std::wstring& value) {
+    if (!value.empty()) {
+        volatile wchar_t* p = &value[0];
+        for (size_t i = 0; i < value.size(); ++i) {
+            p[i] = 0;
+        }
+        value.clear();
+    }
+}
+
+inline LineReadStatus read_line_console_blocking(HANDLE h, std::string& out, size_t max_len) {
+    wipe_string(out);
+    std::wstring wline;
+    bool saw_chars = false;
+    LineReadStatus err_status = LineReadStatus::kOk;
+    // Allow generous UTF-16 code units before UTF-8 byte length validation.
+    const size_t max_wchars = max_len * 2;
+    for (;;) {
+        wchar_t wc = 0;
+        DWORD got = 0;
+        if (!ReadConsoleW(h, &wc, 1, &got, nullptr)) {
+            wipe_wstring(wline);
+            const DWORD err = GetLastError();
+            if (err == ERROR_OPERATION_ABORTED || err == ERROR_HANDLE_EOF) {
+                return LineReadStatus::kEof;
+            }
+            return LineReadStatus::kError;
+        }
+        if (got == 0) {
+            if (err_status != LineReadStatus::kOk) {
+                wipe_wstring(wline);
+                return err_status;
+            }
+            if (!saw_chars) return LineReadStatus::kEof;
+            break;
+        }
+        saw_chars = true;
+        if (wc == L'\n') {
+            if (err_status != LineReadStatus::kOk) {
+                wipe_wstring(wline);
+                return err_status;
+            }
+            if (!wline.empty() && wline.back() == L'\r') wline.pop_back();
+            break;
+        }
+        if (err_status != LineReadStatus::kOk) {
+            continue;
+        }
+        if (wc == L'\0') {
+            wipe_wstring(wline);
+            err_status = LineReadStatus::kInvalidByte;
+            continue;
+        }
+        if (wline.size() >= max_wchars) {
+            wipe_wstring(wline);
+            err_status = LineReadStatus::kTooLong;
+            continue;
+        }
+        wline.push_back(wc);
+    }
+
+    if (wline.empty()) {
+        return LineReadStatus::kOk;
+    }
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS,
+        wline.data(), static_cast<int>(wline.size()),
+        nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        wipe_wstring(wline);
+        return LineReadStatus::kError;
+    }
+    if (static_cast<size_t>(needed) > max_len) {
+        wipe_wstring(wline);
+        return LineReadStatus::kTooLong;
+    }
+    std::string utf8(static_cast<size_t>(needed), '\0');
+    const int written = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS,
+        wline.data(), static_cast<int>(wline.size()),
+        &utf8[0], needed, nullptr, nullptr);
+    wipe_wstring(wline);
+    if (written != needed) {
+        wipe_string(utf8);
+        return LineReadStatus::kError;
+    }
+    out = std::move(utf8);
+    wipe_string(utf8);
+    return LineReadStatus::kOk;
+}
+
 inline LineReadStatus read_line_handle_blocking(HANDLE h, std::string& out, size_t max_len) {
     wipe_string(out);
     bool saw_bytes = false;
@@ -1063,13 +1153,16 @@ inline LineReadStatus read_line_raw_stream(
     HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
     if (h == INVALID_HANDLE_VALUE || h == nullptr) return LineReadStatus::kError;
 
+    DWORD console_mode = 0;
+    const bool is_console = (GetConsoleMode(h, &console_mode) != 0);
+
     if (timeout_ms < 0) {
-        return read_line_handle_blocking(h, out, max_len);
+        return is_console
+            ? read_line_console_blocking(h, out, max_len)
+            : read_line_handle_blocking(h, out, max_len);
     }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    DWORD console_mode = 0;
-    const bool is_console = (GetConsoleMode(h, &console_mode) != 0);
     if (!is_console) {
         const DWORD ftype = GetFileType(h);
         if (ftype == FILE_TYPE_PIPE) {
@@ -1152,7 +1245,7 @@ inline LineReadStatus read_line_raw_stream(
     auto shared = std::make_shared<SharedRead>();
     std::thread reader([h, max_len, shared]() {
         std::string local;
-        LineReadStatus st = read_line_handle_blocking(h, local, max_len);
+        LineReadStatus st = read_line_console_blocking(h, local, max_len);
         {
             std::lock_guard<std::mutex> lock(shared->mu);
             shared->status = st;
@@ -1227,17 +1320,19 @@ inline bool read_auth_credentials_interactive(
         return false;
     }
 
-    if (prompt_out) {
-        std::fputs("Password: ", prompt_out);
-        std::fflush(prompt_out);
-    }
-
     std::string parsed_pass;
     bool echo_was_disabled = false;
     detail::LineReadStatus pass_st = detail::LineReadStatus::kError;
     {
         detail::EchoDisableGuard guard(in);
         echo_was_disabled = guard.echo_disabled();
+        if (prompt_out) {
+            if (!echo_was_disabled) {
+                std::fputs("[WARN] terminal echo could not be disabled; password input may be visible\n", prompt_out);
+            }
+            std::fputs("Password: ", prompt_out);
+            std::fflush(prompt_out);
+        }
         pass_st = detail::read_line_raw_stream(in, parsed_pass, kMaxAuthLineBytes, -1);
     }
     if (echo_was_disabled && prompt_out) {
@@ -1359,8 +1454,14 @@ inline TwoFactorReadStatus wait_for_two_factor_code_interactive(
             }
             continue;
         }
-        if (cleaned.size() > kMaxTwoFactorCodeLen) {
-            cleaned.resize(kMaxTwoFactorCodeLen);
+        if (cleaned.size() != 6 ||
+            cleaned.find_first_not_of("0123456789") != std::string::npos) {
+            wipe_string(cleaned);
+            if (prompt_out) {
+                std::fputs("Invalid 2FA code (expected 6 digits). Enter 6-digit 2FA code: ", prompt_out);
+                std::fflush(prompt_out);
+            }
+            continue;
         }
         code_out = std::move(cleaned);
         wipe_string(cleaned);
@@ -1368,13 +1469,36 @@ inline TwoFactorReadStatus wait_for_two_factor_code_interactive(
     }
 }
 
+inline std::string quote_cli_arg(const std::string& arg) {
+    if (arg.find_first_of(" \t\"") == std::string::npos) {
+        return arg;
+    }
+    std::string out = "\"";
+    for (char c : arg) {
+        if (c == '"') {
+            out += "\\\"";
+        } else {
+            out.push_back(c);
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
 inline void print_interactive_login_success(
     const std::string& account,
     const std::string& region,
     const std::string& session_dir,
+    const char* argv0 = nullptr,
+    const std::string& explicit_runtime_dir = "",
     FILE* stream = stdout) {
     if (!stream) return;
-    const bool needs_quotes = session_dir.find(' ') != std::string::npos;
+    const std::string prog = (argv0 && *argv0) ? quote_cli_arg(argv0) : "native-lite-server";
+    std::string cmd = prog;
+    if (!explicit_runtime_dir.empty()) {
+        cmd += " --runtime-dir " + quote_cli_arg(explicit_runtime_dir);
+    }
+    cmd += " --base-dir " + quote_cli_arg(session_dir);
     std::fprintf(
         stream,
         "Login succeeded!\n"
@@ -1382,13 +1506,11 @@ inline void print_interactive_login_success(
         "  Region:  %s\n"
         "  Session: %s\n"
         "Start the server with:\n"
-        "  native-lite-server --base-dir %s%s%s\n",
+        "  %s\n",
         account.c_str(),
         region.c_str(),
         session_dir.c_str(),
-        needs_quotes ? "\"" : "",
-        session_dir.c_str(),
-        needs_quotes ? "\"" : "");
+        cmd.c_str());
     std::fflush(stream);
 }
 

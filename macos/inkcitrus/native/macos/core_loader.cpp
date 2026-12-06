@@ -602,7 +602,8 @@ int main(int argc, char** argv) {
         if (authenticateMode) {
             cli_v2::emit_auth_result_ok(accountName, region);
         } else {
-            cli_v2::print_interactive_login_success(accountName, region, sessionDir);
+            cli_v2::print_interactive_login_success(
+                accountName, region, sessionDir, argv[0], cli.runtime_dir);
         }
         _exit(cli_v2::kExitOk);
     }

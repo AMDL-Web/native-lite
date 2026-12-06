@@ -150,8 +150,9 @@ void test_cli_invalid_options() {
         CHECK(!parse_vec(args, cfg, err));
         CHECK(!err.empty());
     }
-    CHECK(!parse_vec({"native-lite-server", "--login", "user:pass"}, cfg, err));
+    CHECK(!parse_vec({"native-lite-server", "--login", "user:top-secret-pw"}, cfg, err));
     CHECK(err.find("interactively") != std::string::npos);
+    CHECK(err.find("top-secret-pw") == std::string::npos);
 }
 
 void test_credentials_json_parsing() {
@@ -323,7 +324,10 @@ void test_interactive_login_and_two_factor() {
             "  alice@example.com  \r\n"
             "  p@ss:with:colons and spaces \r\n"
             "\r\n"
-            "   \n" +
+            "   \n"
+            "48291\n"
+            "4829107\n"
+            "48291a\n" +
             overlong + "\n"
             "  482 910 \r\n";
         std::fwrite(stream_data.data(), 1, stream_data.size(), in);
@@ -406,19 +410,24 @@ void test_interactive_login_and_two_factor() {
         CHECK(pipe_in != nullptr && pipe_prompts != nullptr);
         if (pipe_in && pipe_prompts) {
             // Delayed write succeeds before timeout.
-            std::thread delayed([wfd = fds[1]]() {
+            std::atomic<bool> pipe_write_ok{false};
+            std::thread delayed([wfd = fds[1], &pipe_write_ok]() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(120));
                 const char msg[] = "019 283\n";
+                const size_t len = sizeof(msg) - 1;
 #if defined(_WIN32)
-                (void)_write(wfd, msg, static_cast<unsigned int>(sizeof(msg) - 1));
+                const int written = _write(wfd, msg, static_cast<unsigned int>(len));
+                pipe_write_ok.store(written == static_cast<int>(len));
 #else
-                (void)::write(wfd, msg, sizeof(msg) - 1);
+                const ssize_t written = ::write(wfd, msg, len);
+                pipe_write_ok.store(written == static_cast<ssize_t>(len));
 #endif
             });
             std::string code;
             const auto got = cli::wait_for_two_factor_code_interactive(
                 "1", code, /*timeout_seconds=*/3, pipe_in, pipe_prompts);
             delayed.join();
+            CHECK(pipe_write_ok.load());
             CHECK(got == cli::TwoFactorReadStatus::kOk);
             CHECK(code == "019283");
 
@@ -459,11 +468,14 @@ void test_interactive_login_and_two_factor() {
         }
     }
 
-    // 4. Success summary formatting (quotes paths containing spaces).
+    // 4. Success summary formatting (preserves invocation path, explicit --runtime-dir,
+    //    and quotes paths containing spaces).
     FILE* summary = std::tmpfile();
     CHECK(summary != nullptr);
     if (summary) {
-        cli::print_interactive_login_success("alice@example.com", "jp", "/tmp/my session", summary);
+        cli::print_interactive_login_success(
+            "alice@example.com", "jp", "/tmp/my session",
+            "./native-lite-server", "/opt/my runtime", summary);
         std::rewind(summary);
         char sbuf[512]{};
         size_t sn = std::fread(sbuf, 1, sizeof(sbuf) - 1, summary);
@@ -471,7 +483,8 @@ void test_interactive_login_and_two_factor() {
         CHECK(out.find("Login succeeded!") != std::string::npos);
         CHECK(out.find("alice@example.com") != std::string::npos);
         CHECK(out.find("jp") != std::string::npos);
-        CHECK(out.find("--base-dir \"/tmp/my session\"") != std::string::npos);
+        CHECK(out.find("./native-lite-server --runtime-dir \"/opt/my runtime\" --base-dir \"/tmp/my session\"") !=
+              std::string::npos);
         std::fclose(summary);
     }
 }
