@@ -743,7 +743,7 @@ void _ZNSt6__ndk110shared_ptrI18SVFootHillPContextED2Ev(struct shared_ptr *sp) {
         /* Not exported by newer builds: release the strong reference the way libc++'s shared_ptr destructor does. */
         void **cb = sp->ctrl_blk;
         if (!cb) return;
-        if (__atomic_fetch_add((long *)&cb[1], -1, __ATOMIC_ACQ_REL) == 0) {
+        if (__atomic_fetch_add((int64_t *)&cb[1], -1, __ATOMIC_ACQ_REL) == 0) {
             ((void (__attribute__((sysv_abi)) *)(void *))((void **)cb[0])[2])(cb);   /* __on_zero_shared */
             static void (__attribute__((sysv_abi)) *release_weak)(void *) = NULL;
             if (!release_weak) release_weak = sym("_ZNSt6__ndk119__shared_weak_count14__release_weakEv");
@@ -769,7 +769,7 @@ void _ZNSt6__ndk119__shared_weak_count16__release_sharedEv(void *cb) {
      * weak reference. */
     if (!cb) return;
     void **cbv = (void **)cb;
-    if (__atomic_fetch_add((long *)&cbv[1], -1, __ATOMIC_ACQ_REL) == 0) {
+    if (__atomic_fetch_add((int64_t *)&cbv[1], -1, __ATOMIC_ACQ_REL) == 0) {
         ((void (__attribute__((sysv_abi)) *)(void *))((void **)cbv[0])[2])(cb);
         static void (__attribute__((sysv_abi)) *release_weak)(void *) = NULL;
         if (!release_weak) release_weak = sym("_ZNSt6__ndk119__shared_weak_count14__release_weakEv");
@@ -1007,8 +1007,8 @@ void _ZN21RequestContextManager9configureERKNSt6__ndk110shared_ptrIN17storeservi
 }
 
 struct shared_ptr *_ZN22SVPlaybackLeaseManager12requestAssetERKmRKNSt6__ndk16vectorINS2_12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEENS7_IS9_EEEERKb(
-    void *obj, void *unused, unsigned long *adamId, struct std_vector *flavors, uint8_t *offline) {
-    static struct shared_ptr *(__attribute__((sysv_abi)) *fn)(void*,void*,unsigned long*,struct std_vector*,uint8_t*) = NULL;
+    void *obj, void *unused, uint64_t *adamId, struct std_vector *flavors, uint8_t *offline) {
+    static struct shared_ptr *(__attribute__((sysv_abi)) *fn)(void*,void*,uint64_t*,struct std_vector*,uint8_t*) = NULL;
     if (!fn) fn = sym("_ZN22SVPlaybackLeaseManager12requestAssetERKmRKNSt6__ndk16vectorINS2_12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEENS7_IS9_EEEERKb");
     return fn(obj,unused,adamId,flavors,offline);
 }
@@ -1090,8 +1090,8 @@ void _ZN13mediaplatform11HTTPMessage9setHeaderERKNSt6__ndk112basic_stringIcNS1_1
     fn(obj,name,val);
 }
 
-void _ZN13mediaplatform11HTTPMessage11setBodyDataEPcm(void *obj, char *data, unsigned long len) {
-    static void (__attribute__((sysv_abi)) *fn)(void*,char*,unsigned long) = NULL;
+void _ZN13mediaplatform11HTTPMessage11setBodyDataEPcm(void *obj, char *data, uint64_t len) {
+    static void (__attribute__((sysv_abi)) *fn)(void*,char*,uint64_t) = NULL;
     if (!fn) fn = sym("_ZN13mediaplatform11HTTPMessage11setBodyDataEPcm");
     fn(obj,data,len);
 }

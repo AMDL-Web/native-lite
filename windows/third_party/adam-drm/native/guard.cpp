@@ -394,7 +394,7 @@ extern "C" int aml_decrypt_sample_guarded(const char *adam, const char *uri,
     return result;
 }
 
-extern "C" char *aml_get_m3u8_guarded(unsigned long adam_id)
+extern "C" char *aml_get_m3u8_guarded(uint64_t adam_id)
 {
     install_guest_abort_hook();
     if (__builtin_setjmp(g_recovery_jmp) != 0) {

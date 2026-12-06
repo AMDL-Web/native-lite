@@ -31,6 +31,7 @@
 #include "cJSON.h"
 #include "third_party/adam-drm/native/drm_lib.h"
 #include "native_apple_api.h"
+#include "../common/adam_id.hpp"
 #include "../common/cli_v2.hpp"
 #include "../common/fairplay_aes_extract.hpp"
 #include "../common/guest_watchdog.hpp"
@@ -47,7 +48,7 @@
 
 typedef int (*backend_init_fn)(const char *, const char *, const char *);
 typedef int (*drm_init_fn)(const drm_lib_config_t *);
-typedef char *(*get_m3u8_fn)(unsigned long);
+typedef char *(*get_m3u8_fn)(uint64_t);
 typedef char *(*get_account_fn)(void);
 typedef char *(*refresh_account_fn)(void);
 typedef int (*key_capture_fn)(const char *, const char *, drm_key_capture_t *);
@@ -470,9 +471,8 @@ static void *must_sym(void *lib, const char *name, bool auth_mode = false) {
 static void handle_m3u8(const httplib::Request &req, httplib::Response &res) {
     std::string adamId = req.get_param_value("adamId");
     if (adamId.empty()) { res.set_content(json_error(400, "missing adamId"), "application/json"); return; }
-    char *end = nullptr;
-    unsigned long adam = strtoul(adamId.c_str(), &end, 10);
-    if (!end || *end) { res.set_content(json_error(400, "invalid adamId"), "application/json"); return; }
+    uint64_t adam = 0;
+    if (!native_lite::parse_adam_id(adamId, &adam)) { res.set_content(json_error(400, "invalid adamId"), "application/json"); return; }
     struct OwnedM3u8Out {
         std::mutex mu;
         std::string value;

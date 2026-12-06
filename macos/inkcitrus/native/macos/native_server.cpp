@@ -6,6 +6,7 @@
 #include "template_capture.h"
 #include "arm64_r1_extract.hpp"
 #include "guest_threads.h"
+#include "../../../../common/adam_id.hpp"
 #include "../../../../common/fairplay_aes_extract.hpp"
 #include "../../../../common/guest_watchdog.hpp"
 #include "../../../../common/key_lane_cache.hpp"
@@ -287,8 +288,8 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
     if (runtime_dir.empty()) {
         std::fprintf(stderr, "[WARN] no runtime directory: /key capture will be unavailable\n");
     }
-    auto play = reinterpret_cast<char*(*)(void*, unsigned long)>(base + 0xf4c0);
-    auto download = reinterpret_cast<char*(*)(void*, void*, unsigned long)>(base + 0xf310);
+    auto play = reinterpret_cast<char*(*)(void*, uint64_t)>(base + 0xf4c0);
+    auto download = reinterpret_cast<char*(*)(void*, void*, uint64_t)>(base + 0xf310);
     if (!native_key_contexts_init(library, base)) {
         std::fprintf(stderr, "native server: key-context bridge unavailable\n");
         return 1;
@@ -452,17 +453,17 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
     server.Get("/m3u8", [base, play, download](const httplib::Request& req, httplib::Response& res) {
         std::string adamId = req.get_param_value("adamId");
         if (adamId.empty()) { res.set_content(jsonError(400, "missing adamId"), "application/json"); return; }
-        unsigned long adam = strtoul(adamId.c_str(), nullptr, 10);
-        if (!adam) { res.set_content(jsonError(400, "invalid adamId"), "application/json"); return; }
+        uint64_t adam = 0;
+        if (!native_lite::parse_adam_id(adamId, &adam)) { res.set_content(jsonError(400, "invalid adamId"), "application/json"); return; }
         std::lock_guard<std::mutex> lock(playbackMutex);
         char* m3u8 = nullptr;
         const int timeout = native_lite::guest_timeout_ms("NATIVE_GUEST_M3U8_TIMEOUT_MS", 30000);
         bool finished = native_lite::run_guest_bounded<char*>("m3u8", timeout, [&]() -> char* {
             struct GuardedM3u8Args {
-                char* (*play)(void*, unsigned long);
-                char* (*download)(void*, void*, unsigned long);
+                char* (*play)(void*, uint64_t);
+                char* (*download)(void*, void*, uint64_t);
                 uintptr_t base;
-                unsigned long adam;
+                uint64_t adam;
                 char* value;
             } args{play, download, base, adam, nullptr};
             bool guardedOk = crash_probe_call_guarded(
