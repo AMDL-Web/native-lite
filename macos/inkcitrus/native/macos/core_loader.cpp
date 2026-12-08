@@ -612,5 +612,5 @@ int main(int argc, char** argv) {
         return failEarly(cli_v2::kExitRuntimeError, "failed to fetch or persist account tokens");
     }
     return native_server_run(core, base, {context.obj, context.control},
-                             sessionDir, androidRuntimeDir, cli.host, cli.port);
+                             sessionDir, androidRuntimeDir, identity, cli.host, cli.port);
 }

@@ -260,6 +260,7 @@ jobs:
           "$RT/cli-v2-tests.exe"
           "$RT/fairplay-aes-extract-tests.exe"
           "$RT/tls-and-vector-tests.exe"
+          "$RT/wrapper-compat-tests.exe"
           # Run the real-Windows guest pthread handle-budget & key-0 isolation smoke test.
           (cd "$RT" && ./thread-lifecycle-smoke.exe)
 

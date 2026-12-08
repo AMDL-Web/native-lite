@@ -35,11 +35,11 @@ These routes must keep the same query/body/response shape as wrapper-lite:
 
 - `GET /status`
 - `GET /token`
-- `GET /m3u8?adamId=<id>`
+- `GET /m3u8?adamId=<id>` — runs the purchase/download request first (falling back to the lease play path on failure) and returns `m3u8` plus `assets[]` (`url`, `sinfs[]` with `id`, `sinf2Len`, base64 `sinf2`) collected from the same purchase response (skipping empty and `.m3u8` HLS assets), matching `wrapper-lite` / `Rinha` Classic key derivation.
 - `GET /lyrics?adamId=<id>&language=<lang>&syllable=<bool>&script=<script>`
 - `GET /webplayback?adamId=<id>`
 - `POST /license`
-- `GET /key?adamId=<id>&uri=<skd uri>`
+- `GET /key?adamId=<id>&uri=<skd uri>` — returns `device_id` (the session Android ID) and `contentKey` (base64-encoded KD-converted short contentKey captured from `MYiCHr2n1RFBPK6tHo` when available, or raw CKC fallback), matching `wrapper-lite` / `Rinha` Streaming key derivation across Linux, Windows, and macOS. Passing `&format=aes128cbc` continues to return the canonical compact AES-128-CBC envelope unchanged.
 
 Storefront normalization is part of the contract. Android session state stores
 values such as `143465-2,31`; web API calls need the two-letter storefront
@@ -207,6 +207,7 @@ backend therefore serves `/key` with an arm64 template and advertises
 
 ```json
 {"arch":"arm64","adamId":"…","keyUri":"skd://…",
+ "contentKey":"<base64 short contentKey or raw CKC>","device_id":"<16-hex android id>",
  "ctx":"<base64 0x8000 table>","frame":"<base64 0x20000 frame image>",
  "x":["0x…" ×31],"spBase":"0x…","ctxBase":"0x…","blkBase":"0x…"}
 ```

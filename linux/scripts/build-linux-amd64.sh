@@ -194,6 +194,11 @@ ${CXX:-c++} -O2 -std=c++17 -Wall -Wextra -Werror \
   -o "$WORK_ROOT/tls-and-vector-tests"
 "$WORK_ROOT/tls-and-vector-tests"
 
+${CXX:-c++} -O2 -std=c++17 -Wall -Wextra -Werror \
+  "$SRC_ROOT/../common/wrapper_compat_tests.cpp" \
+  -o "$WORK_ROOT/wrapper-compat-tests"
+"$WORK_ROOT/wrapper-compat-tests"
+
 ${CXX:-c++} -O2 -std=c++17 -I"$SRC_ROOT" -I"$SHARED_TP" \
   "$SRC_ROOT/tls_curl_probe.cpp" "$SRC_ROOT/native_apple_api.cpp" \
   "$WORK_ROOT/helper/cjson.o" -ldl -lpthread \

@@ -48,6 +48,8 @@
 typedef int (*backend_init_fn)(const char *, const char *, const char *);
 typedef int (*drm_init_fn)(const drm_lib_config_t *);
 typedef char *(*get_m3u8_fn)(uint64_t);
+typedef int (*get_m3u8_with_sinfs_fn)(uint64_t, drm_m3u8_result_t *);
+typedef void (*m3u8_result_free_fn)(drm_m3u8_result_t *);
 typedef char *(*get_account_fn)(void);
 typedef char *(*refresh_account_fn)(void);
 typedef int (*key_capture_fn)(const char *, const char *, drm_key_capture_t *);
@@ -77,6 +79,8 @@ static int portable_setenv(const char *name, const char *value, int overwrite) {
 static backend_init_fn p_backend_init;
 static drm_init_fn p_drm_init;
 static get_m3u8_fn p_get_m3u8;
+static get_m3u8_with_sinfs_fn p_get_m3u8_with_sinfs;
+static m3u8_result_free_fn p_m3u8_result_free;
 static get_account_fn p_get_account;
 static refresh_account_fn p_refresh_account;
 static key_capture_fn p_key_capture;
@@ -91,6 +95,7 @@ static recovery_pending_fn p_recovery_pending;
 
 static std::string g_runtime_dir;
 static std::string g_session_dir;
+static std::string g_android_id;
 static std::string g_apple_id;
 static std::string g_region;
 static std::string g_android_dev_token;
@@ -527,9 +532,29 @@ static void handle_m3u8(const httplib::Request &req, httplib::Response &res) {
     if (adamId.empty()) { res.set_content(json_error(400, "missing adamId"), "application/json"); return; }
     uint64_t adam = 0;
     if (!native_lite::parse_adam_id(adamId, &adam)) { res.set_content(json_error(400, "invalid adamId"), "application/json"); return; }
-    char *m3u8 = nullptr;
+    struct M3u8CallResult {
+        int rc = -1;
+        drm_m3u8_result_t value{};
+    } call;
     int timeout = guest_timeout_ms("NATIVE_GUEST_M3U8_TIMEOUT_MS", 30000);
-    GuestOutcome outcome = run_guest_recovering<char *>("m3u8", timeout, [adam] { return p_get_m3u8(adam); }, &m3u8);
+    GuestOutcome outcome = run_guest_recovering<M3u8CallResult>(
+        "m3u8", timeout,
+        [adam] {
+            M3u8CallResult r;
+            if (p_get_m3u8_with_sinfs && p_m3u8_result_free) {
+                r.rc = p_get_m3u8_with_sinfs(adam, &r.value);
+            } else {
+                char *raw = p_get_m3u8(adam);
+                if (raw && *raw) {
+                    r.value.m3u8 = raw;
+                    r.rc = 0;
+                } else {
+                    free(raw);
+                }
+            }
+            return r;
+        },
+        &call);
     if (outcome != GuestOutcome::Ok) {
         res.status = 503;
         res.set_content(json_error(503, outcome == GuestOutcome::Busy
@@ -537,15 +562,36 @@ static void handle_m3u8(const httplib::Request &req, httplib::Response &res) {
                                             : "guest m3u8 timed out"), "application/json");
         return;
     }
-    if (!m3u8 || !*m3u8) {
-        if (m3u8) free(m3u8);
+    if (call.rc != 0 || !call.value.m3u8 || !*call.value.m3u8) {
+        if (call.rc == 0) {
+            if (p_m3u8_result_free) p_m3u8_result_free(&call.value);
+            else free(call.value.m3u8);
+        }
         res.set_content(json_error(404, "failed to get m3u8"), "application/json");
         return;
     }
     cJSON *data = cJSON_CreateObject();
     cJSON_AddStringToObject(data, "adamId", adamId.c_str());
-    cJSON_AddStringToObject(data, "m3u8", m3u8);
-    free(m3u8);
+    cJSON_AddStringToObject(data, "m3u8", call.value.m3u8);
+    cJSON *asset_arr = cJSON_AddArrayToObject(data, "assets");
+    for (size_t i = 0; i < call.value.asset_count; ++i) {
+        const drm_asset_sinf_group_t &group = call.value.assets[i];
+        cJSON *asset_obj = cJSON_CreateObject();
+        cJSON_AddStringToObject(asset_obj, "url", group.url ? group.url : "");
+        cJSON *sinf_arr = cJSON_AddArrayToObject(asset_obj, "sinfs");
+        for (size_t j = 0; j < group.sinf_count; ++j) {
+            const drm_sinf_entry_t &entry = group.sinfs[j];
+            cJSON *sinf_obj = cJSON_CreateObject();
+            cJSON_AddNumberToObject(sinf_obj, "id", (double)entry.id);
+            cJSON_AddNumberToObject(sinf_obj, "sinf2Len", (double)entry.sinf2_len);
+            const std::string sinf2_b64 = b64_encode(entry.sinf2, entry.sinf2_len);
+            cJSON_AddStringToObject(sinf_obj, "sinf2", sinf2_b64.c_str());
+            cJSON_AddItemToArray(sinf_arr, sinf_obj);
+        }
+        cJSON_AddItemToArray(asset_arr, asset_obj);
+    }
+    if (p_m3u8_result_free) p_m3u8_result_free(&call.value);
+    else free(call.value.m3u8);
     res.set_content(json_success(data), "application/json");
 }
 
@@ -600,6 +646,7 @@ static std::string format_key_capture(const std::string &adamId,
     cJSON_AddStringToObject(data, "adamId", adamId.c_str());
     cJSON_AddStringToObject(data, "keyUri", uri.c_str());
     cJSON_AddStringToObject(data, "contentKey", content_key);
+    cJSON_AddStringToObject(data, "device_id", g_android_id.c_str());
     if (aes_key) {
         std::string aes_key_b64 = native_lite::fairplay::base64_encode_key_or_iv(aes_key->key);
         std::string aes_iv_b64 = native_lite::fairplay::base64_encode_key_or_iv(aes_key->iv);
@@ -1034,6 +1081,9 @@ int main(int argc, char **argv) {
      * the process. */
     p_get_m3u8 = (get_m3u8_fn)platform_dlsym(lib, "aml_get_m3u8_guarded");
     if (!p_get_m3u8) p_get_m3u8 = (get_m3u8_fn)must_sym(lib, "drm_lib_get_m3u8", authenticate_mode);
+    p_get_m3u8_with_sinfs = (get_m3u8_with_sinfs_fn)platform_dlsym(lib, "aml_get_m3u8_with_sinfs_guarded");
+    if (!p_get_m3u8_with_sinfs) p_get_m3u8_with_sinfs = (get_m3u8_with_sinfs_fn)platform_dlsym(lib, "drm_lib_get_m3u8_with_sinfs");
+    p_m3u8_result_free = (m3u8_result_free_fn)platform_dlsym(lib, "drm_lib_m3u8_result_free");
     p_get_account = (get_account_fn)must_sym(lib, "drm_lib_get_account", authenticate_mode);
     p_refresh_account = (refresh_account_fn)platform_dlsym(lib, "aml_refresh_account_guarded");
     if (!p_refresh_account) p_refresh_account = (refresh_account_fn)platform_dlsym(lib, "drm_lib_refresh_account");
@@ -1075,6 +1125,7 @@ int main(int argc, char **argv) {
         fflush(stderr);
         return fail_startup(cli_v2::kExitUsageError, "session has no ANDROID_ID");
     }
+    g_android_id = android_id;
     std::string device = "Music/5.0.2/Android/10/Pixel 8/7663314/en-US/en-US/" + android_id;
     /* Keep the login/init payload heap-allocated so an abandoned timed-out
      * guest thread never references destroyed stack storage before _exit(). */

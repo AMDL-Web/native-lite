@@ -91,6 +91,10 @@ extern void *getKdContext(const char *adam, const char *uri);
 /* m3u8 / progressive helpers */
 extern const char *get_m3u8_method_play(uint8_t leaseMgr[16], uint64_t adamID, char **dk);
 extern const char *get_m3u8_method_download(struct shared_ptr reqCtx, uint64_t adamID, char **dk);
+extern const char *get_m3u8_method_download_with_sinfs(struct shared_ptr reqCtx, uint64_t adamID,
+                                                       char **dk,
+                                                       drm_asset_sinf_group_t **out_assets,
+                                                       size_t *out_asset_count);
 extern const char *get_progressive_method_play(uint8_t leaseMgr[16], uint64_t adamID, char **dk);
 
 /* NfcRKVnxuKZy04KWbdFu71Ou and _ZN17SVPastisDecryptor13decryptSampleEPKhRKjPj
@@ -675,6 +679,52 @@ char *drm_lib_get_m3u8(uint64_t adam_id)
     return ret;
 }
 
+void drm_lib_m3u8_result_free(drm_m3u8_result_t *result)
+{
+    if (!result) return;
+    free(result->m3u8);
+    if (result->assets) {
+        for (size_t i = 0; i < result->asset_count; ++i) {
+            free(result->assets[i].url);
+            if (result->assets[i].sinfs) {
+                for (size_t j = 0; j < result->assets[i].sinf_count; ++j) {
+                    free(result->assets[i].sinfs[j].sinf2);
+                }
+                free(result->assets[i].sinfs);
+            }
+        }
+        free(result->assets);
+    }
+    memset(result, 0, sizeof(*result));
+}
+
+int drm_lib_get_m3u8_with_sinfs(uint64_t adam_id, drm_m3u8_result_t *out)
+{
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    /* The sinf2 blobs are re-wrapped on every purchase, so always attempt the
+     * download/purchase path first; fall back to the lease play path if it fails. */
+    const char *url = get_m3u8_method_download_with_sinfs(
+        reqCtx, adam_id, NULL, &out->assets, &out->asset_count);
+    if (!url || !*url) {
+        free((void *)url);
+        drm_lib_m3u8_result_free(out);
+        url = get_m3u8_method_play(leaseMgr, adam_id, NULL);
+    }
+    if (!url || !*url) {
+        free((void *)url);
+        drm_lib_m3u8_result_free(out);
+        return -1;
+    }
+    out->m3u8 = strdup(url);
+    free((void *)url);
+    if (!out->m3u8) {
+        drm_lib_m3u8_result_free(out);
+        return -1;
+    }
+    return 0;
+}
+
 /* ── drm_lib_get_account / drm_lib_refresh_account ──────────────────────────*/
 
 char *drm_lib_get_account(void)
@@ -824,6 +874,9 @@ int drm_lib_decrypt_sample(const char *adam_id, const char *uri,
 /* ── drm_lib_get_key_capture ────────────────────────────────────────────────*/
 
 extern pthread_mutex_t g_fp_call_mutex;
+extern uint64_t native_kd_capture_seq(void);
+extern int native_take_kd_capture(uint64_t after_seq, uint8_t **out_buf, size_t *out_len, int *out_rc);
+extern char *native_b64_encode_alloc(const uint8_t *in, size_t len);
 extern char *native_get_content_key_persistent(const char *adam, const char *uri,
                                                struct shared_ptr *persistK);
 extern void native_release_persistent_key(struct shared_ptr *persistK);
@@ -836,6 +889,27 @@ extern int native_capture_content_template_with_key(const char *adam, const char
                                                     const struct shared_ptr *known,
                                                     int with_refresh);
 
+static void apply_kd_short_content_key(uint64_t after_seq, char **content_key)
+{
+    uint8_t *kd_bin = NULL;
+    size_t kd_len = 0;
+    int kd_rc = -1;
+    if (native_take_kd_capture(after_seq, &kd_bin, &kd_len, &kd_rc) &&
+        kd_rc == 0 && kd_bin && kd_len > 0) {
+        char *short_b64 = native_b64_encode_alloc(kd_bin, kd_len);
+        if (short_b64) {
+            DRM_DEBUG("[drm_lib] contentKey converted: raw=%zu chars, short=%zu bytes\n",
+                      *content_key ? strlen(*content_key) : 0, kd_len);
+            free(*content_key);
+            *content_key = short_b64;
+        }
+    } else {
+        DRM_DEBUG("[drm_lib] no KD conversion captured; returning raw CKC (%zu chars)\n",
+                  *content_key ? strlen(*content_key) : 0);
+    }
+    free(kd_bin);
+}
+
 int drm_lib_get_key_capture(const char *adam_id, const char *uri,
                             drm_key_capture_t *out)
 {
@@ -847,6 +921,7 @@ int drm_lib_get_key_capture(const char *adam_id, const char *uri,
      * this thread already owns g_fp_call_mutex, main.c uses the explicit
      * locked refresh variant rather than taking the mutex again. */
     pthread_mutex_lock(&g_fp_call_mutex);
+    const uint64_t kd_seq = native_kd_capture_seq();
     struct shared_ptr persistK = {.obj = NULL, .ctrl_blk = NULL};
     out->content_key = native_get_content_key_persistent(adam_id, uri, &persistK);
     if (!out->content_key) {
@@ -854,6 +929,7 @@ int drm_lib_get_key_capture(const char *adam_id, const char *uri,
         pthread_mutex_unlock(&g_fp_call_mutex);
         return -1;
     }
+    apply_kd_short_content_key(kd_seq, &out->content_key);
 
     /* Reuse the persistent key just fetched above: this saves the second
      * license round trip the original adam-drm capture made. */
@@ -864,11 +940,15 @@ int drm_lib_get_key_capture(const char *adam_id, const char *uri,
                                                       &persistK, 0);
     if (rc != 0) {
         fprintf(stderr, "[drm_lib] capture without refresh failed, retry with refresh\n");
+        const uint64_t retry_seq = native_kd_capture_seq();
         rc = native_capture_content_template_with_key(adam_id, uri, out->ctx, out->state,
                                                       &out->rcx, &out->rax, &out->rdx,
                                                       &out->r9, &out->rbp,
                                                       out->verify_sample, out->verify_plain,
                                                       NULL, 1);
+        if (rc == 0) {
+            apply_kd_short_content_key(retry_seq, &out->content_key);
+        }
     }
     native_release_persistent_key(&persistK);
     pthread_mutex_unlock(&g_fp_call_mutex);
