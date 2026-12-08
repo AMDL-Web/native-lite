@@ -39,6 +39,7 @@
 #include "../common/process_stats.hpp"
 #include "../common/tls_config.hpp"
 #include "../common/token_refresh_scheduler.hpp"
+#include "../common/wrapper_compat.hpp"
 #include "absolute_path.h"
 
 #ifndef CPPHTTPLIB_THREAD_POOL_COUNT
@@ -1008,11 +1009,7 @@ int main(int argc, char **argv) {
         /* A fresh login starts from the account directory the caller supplied.
          * Keep a stable device identity per account, as wrapper-lite does. */
         if (android_id.empty()) {
-            uint64_t h = 1469598103934665603ULL;
-            for (unsigned char c : creds.username) { h ^= c; h *= 1099511628211ULL; }
-            char idbuf[17];
-            snprintf(idbuf, sizeof(idbuf), "%016llx", (unsigned long long)h);
-            android_id = idbuf;
+            android_id = native_lite::wrapper_compat::hash_android_id(creds.username);
             if (!write_text_file_atomic(g_session_dir + "/ANDROID_ID", android_id + "\n")) {
                 fprintf(stderr, "[ERROR] failed to persist ANDROID_ID\n");
                 return fail_startup(cli_v2::kExitRuntimeError, "failed to persist device identity");
@@ -1020,8 +1017,10 @@ int main(int argc, char **argv) {
         }
     }
     if (android_id.empty()) {
-        fprintf(stderr, "[ERROR] session has no ANDROID_ID\n");
-        return fail_startup(cli_v2::kExitUsageError, "session has no ANDROID_ID");
+        /* Match wrapper-lite service mode: fall back to the built-in default ID
+         * when an imported session has no ANDROID_ID file. */
+        android_id = native_lite::wrapper_compat::kDefaultAndroidId;
+        fprintf(stderr, "[WARN] session has no ANDROID_ID; falling back to default device_id\n");
     }
     g_android_id = android_id;
     std::string device = "Music/5.0.2/Android/10/Pixel 8/7663314/en-US/en-US/" + android_id;
@@ -1190,6 +1189,17 @@ int main(int argc, char **argv) {
     });
     svr.set_error_handler([](const httplib::Request &, httplib::Response &res) {
         if (res.status == 404) res.set_content(json_error(404, "not found"), "application/json");
+    });
+    svr.set_exception_handler([](const httplib::Request &, httplib::Response &res, std::exception_ptr ep) {
+        try {
+            if (ep) std::rethrow_exception(ep);
+        } catch (const std::exception &e) {
+            fprintf(stderr, "[ERROR] handler exception: %s\n", e.what());
+        } catch (...) {
+            fprintf(stderr, "[ERROR] handler exception: unknown\n");
+        }
+        fflush(stderr);
+        res.set_content(json_error(500, "internal error"), "application/json");
     });
     native_lite::TokenRefreshConfig refresh_cfg;
     refresh_cfg.interval_sec = native_lite::token_refresh_interval_from_env(1800);

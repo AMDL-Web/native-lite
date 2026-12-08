@@ -55,6 +55,9 @@ static void test_base64_and_content_key_selection() {
 
 static void test_device_id_extraction() {
     using native_lite::wrapper_compat::extract_device_id_from_device_info;
+    using native_lite::wrapper_compat::hash_android_id;
+    using native_lite::wrapper_compat::kDefaultAndroidId;
+    using native_lite::wrapper_compat::normalize_android_id;
 
     const std::string full =
         "Music/5.0.2/Android/10/Pixel 8/7663314/en-US/en-US/e82320052964d21a";
@@ -62,6 +65,52 @@ static void test_device_id_extraction() {
     assert(extract_device_id_from_device_info("no-slashes", "fallback") == "fallback");
     assert(extract_device_id_from_device_info("trailing/slash/", "fallback") == "fallback");
     assert(extract_device_id_from_device_info("", "fallback") == "fallback");
+
+    // Default ID and leading-zero IDs must be preserved cleanly (important for
+    // macOS parity where legacy code wrongly rejected leading '0').
+    assert(normalize_android_id(kDefaultAndroidId) == "e82320052964d21a");
+    assert(normalize_android_id("0011223344556677") == "0011223344556677");
+    assert(normalize_android_id("  0ABCDEF123456789\r\n") == "0abcdef123456789");
+    assert(normalize_android_id("short").empty());
+    assert(normalize_android_id("001122334455667g").empty());
+    assert(normalize_android_id("").empty());
+
+    // Deterministic FNV-1a 64-bit hash matches wrapper-lite's hash_android_id.
+    assert(hash_android_id("") == "14650fb0739d0383");
+    assert(normalize_android_id(hash_android_id("alice@example.com")) ==
+           hash_android_id("alice@example.com"));
+    // Verify a username whose FNV-1a hash starts with '0' round-trips through normalize_android_id.
+    std::string zero_prefixed;
+    for (int i = 0; i < 256; ++i) {
+        const std::string h = hash_android_id("user" + std::to_string(i) + "@example.com");
+        if (!h.empty() && h[0] == '0') {
+            zero_prefixed = h;
+            break;
+        }
+    }
+    assert(!zero_prefixed.empty());
+    assert(normalize_android_id(zero_prefixed) == zero_prefixed);
+}
+
+static void test_retry_kd_capture_seq_isolation() {
+    using native_lite::wrapper_compat::select_retry_kd_capture_seq;
+
+    // Track retry where refresh_decrypt_ctx() converted the shared prefetch key
+    // (seq 10 -> 11) and the track retry itself emitted no conversion (seq stays 11):
+    // must NOT treat seq 11 as a new track conversion!
+    const uint64_t track_after_seq = select_retry_kd_capture_seq("12345", 10, 11);
+    assert(track_after_seq == 11);
+    assert(!(11 > track_after_seq));  // no track conversion -> keep raw CKC
+
+    // Track retry where track itself emitted a conversion after refresh (seq 11 -> 12):
+    // MUST pick up the track's conversion!
+    assert(12 > track_after_seq);
+
+    // Prefetch ("0") retry where refresh_decrypt_ctx() itself acquired and converted
+    // the prefetch key (seq 10 -> 11): MUST pick up seq 11!
+    const uint64_t prefetch_after_seq = select_retry_kd_capture_seq("0", 10, 11);
+    assert(prefetch_after_seq == 10);
+    assert(11 > prefetch_after_seq);
 }
 
 static std::vector<uint8_t> build_synthetic_elf(bool relocated_dyn_ptrs,
@@ -164,6 +213,7 @@ int main() {
     test_sinf_asset_url_filter();
     test_base64_and_content_key_selection();
     test_device_id_extraction();
+    test_retry_kd_capture_seq_isolation();
     test_elf_got_locator();
     std::printf("[PASS] wrapper_compat_tests\n");
     return 0;

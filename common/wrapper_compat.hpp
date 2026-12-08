@@ -13,14 +13,67 @@
 //         collected from the PurchaseRequest response (skipping empty URLs and
 //         HLS .m3u8 playlist assets whose PurchaseAsset::sinfs() crashes).
 
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace native_lite::wrapper_compat {
+
+constexpr const char* kDefaultAndroidId = "e82320052964d21a";
+
+// Deterministic per-account Android ID matching wrapper-lite's FNV-1a 64-bit
+// hash formatted as 16 lowercase hex digits (note: leading '0' is valid).
+inline std::string hash_android_id(const std::string& username) {
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : username) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(buf);
+}
+
+// Validate and normalize a 16-hex-character Android device ID. Leading '0'
+// nibbles are explicitly valid because FNV-1a 64-bit hashes start with '0' for
+// 1/16 of accounts. Returns an empty string if invalid.
+inline std::string normalize_android_id(const std::string& raw) {
+    size_t start = 0;
+    while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start]))) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) {
+        --end;
+    }
+    if (end - start != 16) return "";
+    std::string out;
+    out.reserve(16);
+    for (size_t i = start; i < end; ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (!std::isxdigit(c)) return "";
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
+// When retrying a template capture with a lease refresh, refresh_decrypt_ctx()
+// rebuilds the shared prefetch ("0") context before opening the requested track.
+// For track requests (adamId != "0"), snapshot the KD conversion sequence AFTER
+// the refresh so a prefetch-only conversion can never contaminate the track's
+// contentKey; for prefetch ("0") itself, snapshot BEFORE the refresh because
+// the refresh itself performs the prefetch acquisition.
+inline uint64_t select_retry_kd_capture_seq(const char* adam_id,
+                                            uint64_t seq_before_refresh,
+                                            uint64_t seq_after_refresh) {
+    const bool is_prefetch = (adam_id && std::strcmp(adam_id, "0") == 0);
+    return is_prefetch ? seq_before_refresh : seq_after_refresh;
+}
 
 struct SinfEntry {
     int64_t id = 0;

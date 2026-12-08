@@ -1817,7 +1817,8 @@ static int capture_content_template(const char *adam, const char *uri,
                                     uint8_t *verify_sample_out,
                                     uint8_t *verify_plain_out,
                                     const struct shared_ptr *known,
-                                    int with_refresh) {
+                                    int with_refresh,
+                                    uint64_t *kd_seq_after_refresh_out) {
     /* 会话刷新是安全网: 首次尝试不刷新, 失败后带 refresh 重试.  Caller must
      * hold g_fp_call_mutex; the locked refresh variant avoids self-deadlock. */
     static const uint8_t k_verify_input[64] = {
@@ -1834,8 +1835,14 @@ static int capture_content_template(const char *adam, const char *uri,
     struct shared_ptr owner = {.obj = NULL, .ctrl_blk = NULL};
     struct shared_ptr fetched = {.obj = NULL, .ctrl_blk = NULL};
 
-    if (with_refresh) refresh_decrypt_ctx_locked();
     setup_kd_persist_hook();
+    const uint64_t seq_before_refresh = native_kd_capture_seq();
+    if (with_refresh) refresh_decrypt_ctx_locked();
+    const uint64_t seq_after_refresh = native_kd_capture_seq();
+    if (kd_seq_after_refresh_out) {
+        const int is_prefetch = (adam && strcmp(adam, "0") == 0);
+        *kd_seq_after_refresh_out = is_prefetch ? seq_before_refresh : seq_after_refresh;
+    }
     void **kd_ptr = (void **)getKdContext_with_owner(adam, uri, &owner, known, &fetched);
     if (!kd_ptr || !*kd_ptr) {
         fprintf(stderr, "[!] getKdContext failed\n");
@@ -1894,11 +1901,12 @@ int native_capture_content_template_with_key(const char *adam, const char *uri,
                                              uint8_t *verify_sample_out,
                                              uint8_t *verify_plain_out,
                                              const struct shared_ptr *known,
-                                             int with_refresh) {
+                                             int with_refresh,
+                                             uint64_t *kd_seq_after_refresh_out) {
     return capture_content_template(adam, uri, ctx_out, state_out,
                                     rcx, rax, rdx, r9, rbp,
                                     verify_sample_out, verify_plain_out,
-                                    known, with_refresh);
+                                    known, with_refresh, kd_seq_after_refresh_out);
 }
 
 int native_capture_content_template(const char *adam, const char *uri,
@@ -1907,7 +1915,7 @@ int native_capture_content_template(const char *adam, const char *uri,
                                     uint64_t *r9, uint64_t *rbp, int with_refresh) {
     return capture_content_template(adam, uri, ctx_out, state_out,
                                     rcx, rax, rdx, r9, rbp,
-                                    NULL, NULL, NULL, with_refresh);
+                                    NULL, NULL, NULL, with_refresh, NULL);
 }
 
 
@@ -2011,13 +2019,13 @@ void handle_key_request(const int connfd) {
         uint64_t rcx = 0, rax = 0, rdx = 0, r9 = 0, rbp = 0;
         int cap_ok = capture_content_template(adamId, uri, cap_ctx, cap_state,
                                               &rcx, &rax, &rdx, &r9, &rbp,
-                                              NULL, NULL, &persistK, 0);
+                                              NULL, NULL, &persistK, 0, NULL);
         if (cap_ok != 0) {
             /* 首次失败: 带会话刷新重试; the refresh path fetches a fresh key. */
             fprintf(stderr, "[.] capture without refresh failed, retry with refresh\n");
             cap_ok = capture_content_template(adamId, uri, cap_ctx, cap_state,
                                               &rcx, &rax, &rdx, &r9, &rbp,
-                                              NULL, NULL, NULL, 1);
+                                              NULL, NULL, NULL, 1, NULL);
         }
         if (cap_ok == 0) {
             char ctx_b64[0x8000 * 4 / 3 + 8];

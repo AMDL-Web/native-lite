@@ -887,7 +887,8 @@ extern int native_capture_content_template_with_key(const char *adam, const char
                                                     uint8_t *verify_sample_out,
                                                     uint8_t *verify_plain_out,
                                                     const struct shared_ptr *known,
-                                                    int with_refresh);
+                                                    int with_refresh,
+                                                    uint64_t *kd_seq_after_refresh_out);
 
 static void apply_kd_short_content_key(uint64_t after_seq, char **content_key)
 {
@@ -937,15 +938,15 @@ int drm_lib_get_key_capture(const char *adam_id, const char *uri,
                                                       &out->rcx, &out->rax, &out->rdx,
                                                       &out->r9, &out->rbp,
                                                       out->verify_sample, out->verify_plain,
-                                                      &persistK, 0);
+                                                      &persistK, 0, NULL);
     if (rc != 0) {
         fprintf(stderr, "[drm_lib] capture without refresh failed, retry with refresh\n");
-        const uint64_t retry_seq = native_kd_capture_seq();
+        uint64_t retry_seq = native_kd_capture_seq();
         rc = native_capture_content_template_with_key(adam_id, uri, out->ctx, out->state,
                                                       &out->rcx, &out->rax, &out->rdx,
                                                       &out->r9, &out->rbp,
                                                       out->verify_sample, out->verify_plain,
-                                                      NULL, 1);
+                                                      NULL, 1, &retry_seq);
         if (rc == 0) {
             apply_kd_short_content_key(retry_seq, &out->content_key);
         }

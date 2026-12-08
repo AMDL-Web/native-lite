@@ -274,4 +274,4 @@ native-lite-server [--runtime-dir ROOT] --base-dir SESSION --authenticate [--pro
   - `2`: CLI argument error or invalid `stdin` JSON input.
   - `124`: authentication or 2FA wait timeout (180s), or guest watchdog timeout in server mode.
 
-`--proxy` is forwarded as `all_proxy` on Linux/Windows and logged as unimplemented on macOS. On macOS, `--base-dir` automatically flattens `mpl_db/*.sqlitedb` and syncs `ANDROID_ID` ↔ `device-id` on startup so wrapper-lite sessions work without manual conversion.
+`--proxy` is forwarded as `all_proxy` on Linux/Windows and logged as unimplemented on macOS. On all three platforms, fresh logins derive `ANDROID_ID` deterministically from the username via FNV-1a 64-bit (matching `wrapper-lite`, including valid leading-`0` hex IDs) and service mode falls back to `wrapper-lite`'s default `e82320052964d21a` if an imported session lacks `ANDROID_ID`. On macOS, `--base-dir` automatically flattens `mpl_db/*.sqlitedb` and syncs `ANDROID_ID` ↔ `device-id` on startup so `wrapper-lite` sessions work without manual conversion.

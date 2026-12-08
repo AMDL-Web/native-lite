@@ -167,19 +167,6 @@ std::string formatArm64KeyResponse(const std::string& adamId, const std::string&
     return jsonSuccess(data);
 }
 
-#include "../../../../common/storefront_ids.inc"
-
-/* Android writes storefront identifiers like "143462-1,31"; Apple Music's
- * web API expects the two-letter country code. */
-static std::string normalizeStorefrontId(const std::string& raw) {
-    if (raw.empty()) return "";
-    if (raw.size() == 2 && std::isalpha((unsigned char)raw[0]) &&
-        std::isalpha((unsigned char)raw[1])) {
-        return raw;
-    }
-    return builtin_storefront_region(raw.substr(0, raw.find('-')));
-}
-
 const char* cstr(cJSON* root, const char* name) {
     return cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, name));
 }
@@ -235,8 +222,8 @@ void initAccountTokenCache(const std::string& sessionDir) {
     std::string music = readFile(sessionDir + "/MUSIC_TOKEN");
     if (!music.empty()) g_tokens.music_token = music;
     std::string storefront = readFile(sessionDir + "/STOREFRONT_ID");
-    if (!storefront.empty()) g_tokens.storefront_id = normalizeStorefrontId(storefront);
-    else if (!g_tokens.storefront_id.empty()) g_tokens.storefront_id = normalizeStorefrontId(g_tokens.storefront_id);
+    if (!storefront.empty()) g_tokens.storefront_id = normalize_native_storefront(storefront);
+    else if (!g_tokens.storefront_id.empty()) g_tokens.storefront_id = normalize_native_storefront(g_tokens.storefront_id);
     std::string dev = readFile(sessionDir + "/DEVELOPER_TOKEN");
     if (dev.empty()) dev = readFile(sessionDir + "/DEV_TOKEN");
     if (!dev.empty()) g_tokens.dev_token = dev;
@@ -260,7 +247,7 @@ WebTokenBundle readWebTokens(const std::string& sessionDir) {
         g_tokens.music_token = readFile(sessionDir + "/MUSIC_TOKEN");
     }
     if (g_tokens.storefront_id.empty()) {
-        g_tokens.storefront_id = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
+        g_tokens.storefront_id = normalize_native_storefront(readFile(sessionDir + "/STOREFRONT_ID"));
     }
     out.music = g_tokens.music_token;
     out.region = g_tokens.storefront_id;
@@ -585,7 +572,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
             {
                 std::lock_guard<std::mutex> lock(webTokenMutex);
                 g_tokens.base_dir = sessionDir;
-                g_tokens.storefront_id = normalizeStorefrontId(call.tokens.storefront);
+                g_tokens.storefront_id = normalize_native_storefront(call.tokens.storefront);
                 g_tokens.dev_token = call.tokens.developer;
                 g_tokens.music_token = call.tokens.user;
                 g_tokens.save();
@@ -623,7 +610,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
             storefront = g_tokens.storefront_id;
         }
         if (storefront.empty()) {
-            storefront = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
+            storefront = normalize_native_storefront(readFile(sessionDir + "/STOREFRONT_ID"));
         }
         if (!storefront.empty()) cJSON_AddItemToArray(regions, cJSON_CreateString(storefront.c_str()));
         cJSON_AddItemToObject(data, "regions", regions);
@@ -664,7 +651,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
             music = g_tokens.music_token;
         }
         if (music.empty()) {
-            region = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
+            region = normalize_native_storefront(readFile(sessionDir + "/STOREFRONT_ID"));
             music = readFile(sessionDir + "/MUSIC_TOKEN");
         }
         if (music.empty()) {
@@ -782,8 +769,8 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
     server.Post("/license", [webTokens](const httplib::Request& req, httplib::Response& res) {
         cJSON* root=cJSON_ParseWithLength(req.body.data(),req.body.size());if(!root){res.set_content(jsonError(400,"invalid JSON body"),"application/json");return;}
         const char* adam=cstr(root,"adamId");const char* challenge=cstr(root,"challenge");const char* uri=cstr(root,"uri");const char* drm=cstr(root,"drm-type");
-        if(!adam||!challenge||!uri){cJSON_Delete(root);res.set_content(jsonError(400,"missing adamId, challenge, or uri"),"application/json");return;}
-        std::string drmType=drm?drm:"wv";if(drmType!="wv"&&drmType!="pr"){cJSON_Delete(root);res.set_content(jsonError(400,"drm-type must be wv or pr"),"application/json");return;}
+        if(!adam||!*adam||!challenge||!*challenge||!uri||!*uri){cJSON_Delete(root);res.set_content(jsonError(400,"missing adamId, challenge, or uri"),"application/json");return;}
+        std::string drmType=(drm&&*drm)?drm:"wv";if(drmType!="wv"&&drmType!="pr"){cJSON_Delete(root);res.set_content(jsonError(400,"drm-type must be wv or pr"),"application/json");return;}
         auto tokens=webTokens();if(!tokens.valid()){cJSON_Delete(root);res.set_content(jsonError(500,"missing music/dev token"),"application/json");return;}
         std::string license;int renew=0;
         bool ok=AppleApi::getLicense(adam,challenge,uri,tokens.dev,tokens.music,drmType,license,renew);
@@ -800,8 +787,12 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
         std::string keyUri = req.has_param("uri") ? req.get_param_value("uri") : std::string();
         const bool wantCompact = native_lite::fairplay::is_compact_aes128cbc_format(
             req.has_param("format") ? req.get_param_value("format") : std::string());
-        if (adamId.empty() || keyUri.rfind("skd://", 0) != 0) {
-            res.set_content(jsonError(400, "missing adamId or uri"), "application/json");
+        if (adamId.empty()) {
+            res.set_content(jsonError(400, "missing adamId"), "application/json");
+            return;
+        }
+        if (keyUri.empty()) {
+            res.set_content(jsonError(400, "missing uri"), "application/json");
             return;
         }
         if (!native_lite::isPrefetchLane(adamId.c_str()) && keyUri == native_lite::kPrefetchUri) {
@@ -847,7 +838,9 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
                 return;
             }
             if (!ok) {
-                res.set_content(jsonError(500, failure.c_str()), "application/json");
+                std::fprintf(stderr, "[WARN] /key capture failed: %s\n", failure.c_str());
+                std::fflush(stderr);
+                res.set_content(jsonError(500, "key retrieval failed"), "application/json");
                 return;
             }
             native_lite::fairplay::Aes128CbcKey aesKey{};
@@ -890,6 +883,17 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
 
     server.set_error_handler([](const httplib::Request&, httplib::Response& res) {
         if (res.status == 404) res.set_content(jsonError(404, "not found"), "application/json");
+    });
+    server.set_exception_handler([](const httplib::Request&, httplib::Response& res, std::exception_ptr ep) {
+        try {
+            if (ep) std::rethrow_exception(ep);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[ERROR] handler exception: %s\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "[ERROR] handler exception: unknown\n");
+        }
+        std::fflush(stderr);
+        res.set_content(jsonError(500, "internal error"), "application/json");
     });
 
     const std::string host = bindHost.empty() ? "127.0.0.1" : bindHost;

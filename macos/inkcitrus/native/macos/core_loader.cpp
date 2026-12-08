@@ -31,6 +31,7 @@
 #include "../../../../common/cli_v2.hpp"
 #include "../../../../common/guest_watchdog.hpp"
 #include "../../../../common/tls_config.hpp"
+#include "../../../../common/wrapper_compat.hpp"
 #include <libc_shim.h>
 #include "z_symbols.inc"
 #include "../android-libc-shim/src/file_misc.h"
@@ -194,42 +195,45 @@ void sync_session_layout(const std::string& dir) {
         }
         closedir(list);
     }
-    if (access((dir + "/device-id").c_str(), R_OK) != 0) {
-        std::ifstream in(dir + "/ANDROID_ID");
-        std::string value;
-        if (in >> value) {
-            std::ofstream out(dir + "/device-id", std::ios::trunc);
-            out << value;
-            chmod((dir + "/device-id").c_str(), 0600);
-        }
-    }
 }
 
-void ensure_device_identity(const std::string& dir, std::string& identity) {
-    const std::string idPath = dir + "/device-id";
-    {
-        std::ifstream f(idPath);
-        f >> identity;
-    }
-    if (identity.size() != 16 || identity[0] == '0' ||
-        identity.find_first_not_of("0123456789abcdef") != std::string::npos) {
-        unsigned char bytes[8];
-        do {
-            arc4random_buf(bytes, 8);
-        } while (bytes[0] < 16);
-        char hex[17];
-        for (int i = 0; i < 8; ++i) {
-            std::snprintf(hex + 2 * i, 3, "%02x", bytes[i]);
-        }
-        identity = hex;
-        {
-            std::ofstream out(idPath, std::ios::trunc);
-            out << identity;
-        }
-        chmod(idPath.c_str(), 0600);
-    }
+void ensure_device_identity(const std::string& dir, const std::string& username,
+                            std::string& identity) {
+    auto readIdFile = [](const std::string& path) -> std::string {
+        std::ifstream f(path);
+        if (!f) return "";
+        std::string raw((std::istreambuf_iterator<char>(f)),
+                        std::istreambuf_iterator<char>());
+        return native_lite::wrapper_compat::normalize_android_id(raw);
+    };
+
     const std::string androidIdPath = dir + "/ANDROID_ID";
-    if (access(androidIdPath.c_str(), R_OK) != 0) {
+    const std::string deviceIdPath = dir + "/device-id";
+
+    // Prefer wrapper-lite's canonical ANDROID_ID (including valid leading-'0'
+    // FNV-1a hashes), then fall back to InkCitrus's legacy device-id file.
+    const std::string fromAndroid = readIdFile(androidIdPath);
+    const std::string fromDevice = readIdFile(deviceIdPath);
+    if (!fromAndroid.empty()) {
+        identity = fromAndroid;
+    } else if (!fromDevice.empty()) {
+        identity = fromDevice;
+    } else if (!username.empty()) {
+        // Match wrapper-lite / Linux / Windows deterministic per-account ID.
+        identity = native_lite::wrapper_compat::hash_android_id(username);
+    } else {
+        // Match wrapper-lite service mode fallback when neither file exists.
+        identity = native_lite::wrapper_compat::kDefaultAndroidId;
+        std::fprintf(stderr, "[WARN] session has no ANDROID_ID; falling back to default device_id\n");
+        std::fflush(stderr);
+    }
+
+    if (fromDevice != identity) {
+        std::ofstream out(deviceIdPath, std::ios::trunc);
+        out << identity;
+        chmod(deviceIdPath.c_str(), 0600);
+    }
+    if (fromAndroid != identity && (!username.empty() || !fromDevice.empty())) {
         std::ofstream out(androidIdPath, std::ios::trunc);
         out << identity << '\n';
         chmod(androidIdPath.c_str(), 0600);
@@ -468,7 +472,7 @@ int main(int argc, char** argv) {
     }
 
     std::string identity;
-    ensure_device_identity(sessionDir, identity);
+    ensure_device_identity(sessionDir, authMode ? creds.username : std::string(), identity);
     const char* device[] = {
         "Music", "5.0.2", "Android", "10", "Pixel 8", "7663314", "en-US", "en-US", identity.c_str()
     };
