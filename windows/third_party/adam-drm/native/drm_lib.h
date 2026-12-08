@@ -72,6 +72,33 @@ void drm_lib_shutdown(void);
  * Returns a malloc'd string the caller must free(), or NULL on error. */
 char *drm_lib_get_m3u8(uint64_t adam_id);
 
+/* Per-asset FairPlay sinf2 blobs collected from the same PurchaseRequest
+ * response as /m3u8 (wrapper-lite / Rinha compatibility). */
+typedef struct {
+    int64_t id;
+    uint8_t *sinf2;
+    size_t sinf2_len;
+} drm_sinf_entry_t;
+
+typedef struct {
+    char *url;
+    drm_sinf_entry_t *sinfs;
+    size_t sinf_count;
+} drm_asset_sinf_group_t;
+
+typedef struct {
+    char *m3u8;
+    drm_asset_sinf_group_t *assets;
+    size_t asset_count;
+} drm_m3u8_result_t;
+
+/* drm_lib_get_m3u8_with_sinfs — fetch m3u8 URL and per-asset sinf2 blobs via
+ * the download/purchase path (falling back to the play lease path if the
+ * purchase request fails). Caller must release with drm_lib_m3u8_result_free().
+ * Returns 0 on success, -1 on error. */
+int drm_lib_get_m3u8_with_sinfs(uint64_t adam_id, drm_m3u8_result_t *out);
+void drm_lib_m3u8_result_free(drm_m3u8_result_t *result);
+
 /* drm_lib_get_account — return {"storefront_id":…,"dev_token":…,"music_token":…}.
  * Returns a malloc'd JSON string the caller must free(), or NULL on error. */
 char *drm_lib_get_account(void);

@@ -1,8 +1,10 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
-bool native_key_contexts_init(void* library, uintptr_t wrapper_main_base);
+bool native_key_contexts_init(void* library, uintptr_t wrapper_main_base,
+                              const char* runtime_dir = nullptr);
 int native_key_context_decrypt(const char* adam_id, const char* key_uri,
                                unsigned char* data, size_t size);
 void native_key_contexts_reset();
@@ -30,8 +32,11 @@ void native_key_context_release_fresh(NativeFreshKeyContext* context);
 
 /* Acquires a fresh license/context, runs `fn(kd_context, user)` while STILL
  * holding the shared FairPlay mutex, then releases and resets the context map.
+ * When `out_content_key` is non-null, receives the base64-encoded KD-converted
+ * short contentKey (or raw CKC fallback when no conversion was captured).
  * Use this for arm64 template capture so concurrent /key requests cannot race
  * on the capture breakpoint, global hit buffer, or session context map. */
 bool native_key_context_with_fresh(const char* adam_id, const char* key_uri,
                                    void (*fn)(void* kd_context, void* user),
-                                   void* user);
+                                   void* user,
+                                   std::string* out_content_key = nullptr);

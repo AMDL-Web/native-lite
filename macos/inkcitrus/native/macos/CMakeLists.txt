@@ -35,6 +35,10 @@ add_executable(fairplay-aes-extract-tests
 add_executable(tls-and-vector-tests
   ${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/tls_and_vector_tests.cpp)
 
+# Shared wrapper-lite / Rinha protocol compatibility & ELF GOT locator unit test.
+add_executable(wrapper-compat-tests
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/wrapper_compat_tests.cpp)
+
 # Deterministic guest thread cap test (refusal path cannot be reached by the
 # light soak workload).
 add_executable(guest-threads-tests guest_threads_tests.cpp guest_threads.cpp)

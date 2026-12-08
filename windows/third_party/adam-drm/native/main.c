@@ -1082,16 +1082,38 @@ static void release_guest_shared_vector(struct std_vector *v) {
                               guest_operator_delete);
 }
 
+static void free_asset_sinf_groups(drm_asset_sinf_group_t *groups, size_t count) {
+    if (!groups) return;
+    for (size_t i = 0; i < count; ++i) {
+        free(groups[i].url);
+        for (size_t j = 0; j < groups[i].sinf_count; ++j) {
+            free(groups[i].sinfs[j].sinf2);
+        }
+        free(groups[i].sinfs);
+    }
+    free(groups);
+}
+
 /* out_key: if non-NULL, receives a strdup'd downloadKey string (caller must free).
- * Set to NULL on failure or if the asset carries no downloadKey. */
-const char* get_m3u8_method_download(struct shared_ptr reqCtx, uint64_t adam, char **out_key) {
+ * Set to NULL on failure or if the asset carries no downloadKey.
+ * out_assets / out_asset_count: if non-NULL, receive per-asset sinf2 blobs from
+ * the same PurchaseResponse (skipping empty and HLS .m3u8 assets whose
+ * PurchaseAsset::sinfs() crashes inside Apple's library). */
+const char* get_m3u8_method_download_with_sinfs(struct shared_ptr reqCtx, uint64_t adam,
+                                                char **out_key,
+                                                drm_asset_sinf_group_t **out_assets,
+                                                size_t *out_asset_count) {
     if (out_key) *out_key = NULL;
+    if (out_assets) *out_assets = NULL;
+    if (out_asset_count) *out_asset_count = 0;
     void *purchase_request = calloc(1, 1024);
     if (!purchase_request) return NULL;
 
     struct std_vector items = {0};
     struct std_vector assets = {0};
     char *result = NULL;
+    drm_asset_sinf_group_t *groups = NULL;
+    size_t group_count = 0;
 
     _ZN17storeservicescore15PurchaseRequestC2ERKNSt6__ndk110shared_ptrINS_14RequestContextEEE(purchase_request, &reqCtx);
     _ZN17storeservicescore15PurchaseRequest23setProcessDialogActionsEb(purchase_request, 1);
@@ -1134,6 +1156,69 @@ const char* get_m3u8_method_download(struct shared_ptr reqCtx, uint64_t adam, ch
                         }
                         _ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev(&key_str);
                     }
+
+                    if (result && out_assets && out_asset_count) {
+                        const size_t asset_count = drm_shared_vector_count(assets.begin, assets.end);
+                        const drm_shared_ptr_layout_t *asset_arr =
+                            (const drm_shared_ptr_layout_t *)assets.begin;
+                        if (asset_count > 0) {
+                            groups = (drm_asset_sinf_group_t *)calloc(asset_count, sizeof(*groups));
+                        }
+                        for (size_t ai = 0; groups && ai < asset_count; ++ai) {
+                            if (!asset_arr[ai].obj) continue;
+                            union std_string asset_url = {0};
+                            _ZNK17storeservicescore13PurchaseAsset3URLEv(&asset_url, asset_arr[ai].obj);
+                            const char *asset_url_str = std_string_data(&asset_url);
+                            char *url_copy = (asset_url_str && *asset_url_str) ? strdup(asset_url_str) : NULL;
+                            _ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev(&asset_url);
+
+                            /* HLS playlists carry no sinfs; PurchaseAsset::sinfs() dereferences a
+                             * missing "sinfs" key and crashes, so skip them unconditionally. */
+                            if (!url_copy || !*url_copy || strstr(url_copy, ".m3u8") != NULL) {
+                                free(url_copy);
+                                continue;
+                            }
+
+                            struct std_vector sinfs = _ZNK17storeservicescore13PurchaseAsset5sinfsEv(asset_arr[ai].obj);
+                            const size_t sinf_count = drm_shared_vector_count(sinfs.begin, sinfs.end);
+                            const drm_shared_ptr_layout_t *sinf_arr =
+                                (const drm_shared_ptr_layout_t *)sinfs.begin;
+                            drm_sinf_entry_t *entries = NULL;
+                            size_t entry_count = 0;
+                            if (sinf_count > 0) {
+                                entries = (drm_sinf_entry_t *)calloc(sinf_count, sizeof(*entries));
+                            }
+                            for (size_t si = 0; entries && si < sinf_count; ++si) {
+                                if (!sinf_arr[si].obj) continue;
+                                struct shared_ptr *sinf2 =
+                                    _ZNK17storeservicescore12FairPlaySinf9sinf2DataEv(sinf_arr[si].obj);
+                                if (!sinf2 || !sinf2->obj) continue;
+                                const size_t len = _ZNK13mediaplatform4Data6lengthEv(sinf2->obj);
+                                const uint8_t *bytes =
+                                    (const uint8_t *)_ZNK13mediaplatform4Data5bytesEv(sinf2->obj);
+                                if (!bytes || len == 0 || len > (16u << 20)) continue;
+                                uint8_t *blob = (uint8_t *)malloc(len);
+                                if (!blob) continue;
+                                memcpy(blob, bytes, len);
+                                entries[entry_count].id =
+                                    _ZNK17storeservicescore12FairPlaySinf10identifierEv(sinf_arr[si].obj);
+                                entries[entry_count].sinf2 = blob;
+                                entries[entry_count].sinf2_len = len;
+                                entry_count++;
+                            }
+                            release_guest_shared_vector(&sinfs);
+
+                            if (entry_count > 0) {
+                                groups[group_count].url = url_copy;
+                                groups[group_count].sinfs = entries;
+                                groups[group_count].sinf_count = entry_count;
+                                group_count++;
+                            } else {
+                                free(entries);
+                                free(url_copy);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1143,7 +1228,22 @@ const char* get_m3u8_method_download(struct shared_ptr reqCtx, uint64_t adam, ch
     release_guest_shared_vector(&items);
     _ZN17storeservicescore15PurchaseRequestD2Ev(purchase_request);
     free(purchase_request);
+
+    if (result && out_assets && out_asset_count) {
+        if (group_count > 0) {
+            *out_assets = groups;
+            *out_asset_count = group_count;
+        } else {
+            free_asset_sinf_groups(groups, group_count);
+        }
+    } else {
+        free_asset_sinf_groups(groups, group_count);
+    }
     return result;
+}
+
+const char* get_m3u8_method_download(struct shared_ptr reqCtx, uint64_t adam, char **out_key) {
+    return get_m3u8_method_download_with_sinfs(reqCtx, adam, out_key, NULL, NULL);
 }
 
 
@@ -1493,12 +1593,106 @@ static char *url_decode(const char *src) {
     return dst;
 }
 
+/* ---- CKC -> short contentKey conversion capture ----
+ * getPersistentKey() hands the CKC from /fps to the KD engine's
+ * KDPersistFromCKCWithAT (exported as MYiCHr2n1RFBPK6tHo in
+ * libandroidappmusic.so) and receives the short contentKey (468 B online,
+ * 452 B offline) that Rinha consumes. SVFootHillPKey keeps only the original
+ * CKC, so hook the entry once (SysV AMD64 ABI on Windows x64!) and copy the
+ * converted output buffer. */
+typedef int (__attribute__((sysv_abi)) *kd_persist_fn)(
+    void *kd_exchange, const void *ckc, uint32_t ckc_len,
+    const void *at, uint32_t at_len,
+    uint8_t **out_buf, uint32_t *out_len);
+
+static kd_persist_fn g_kd_persist_orig = NULL;
+static int g_kd_hooked = 0;
+static pthread_mutex_t g_kd_cap_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_kd_seq = 0;
+static uint8_t *g_kd_out = NULL;
+static size_t g_kd_out_len = 0;
+static int g_kd_rc = -1;
+
+extern void *hybris_guest_symbol_global(const char *name);
+
+static int __attribute__((sysv_abi)) kd_persist_hook(
+    void *kd_exchange, const void *ckc, uint32_t ckc_len,
+    const void *at, uint32_t at_len,
+    uint8_t **out_buf, uint32_t *out_len) {
+    int rc = -1;
+    if (g_kd_persist_orig) {
+        rc = g_kd_persist_orig(kd_exchange, ckc, ckc_len, at, at_len, out_buf, out_len);
+    }
+    pthread_mutex_lock(&g_kd_cap_mutex);
+    g_kd_rc = rc;
+    free(g_kd_out);
+    g_kd_out = NULL;
+    g_kd_out_len = 0;
+    if (rc == 0 && out_buf && *out_buf && out_len && *out_len > 0 && *out_len <= 65536u) {
+        g_kd_out = (uint8_t *)malloc(*out_len);
+        if (g_kd_out) {
+            memcpy(g_kd_out, *out_buf, *out_len);
+            g_kd_out_len = *out_len;
+        }
+    }
+    ++g_kd_seq;
+    pthread_mutex_unlock(&g_kd_cap_mutex);
+    return rc;
+}
+
+static void setup_kd_persist_hook(void) {
+    if (g_kd_hooked) return;
+    void *fn = hybris_guest_symbol_global("MYiCHr2n1RFBPK6tHo");
+    if (!fn) {
+        fprintf(stderr, "[WARN] KDPersistFromCKCWithAT (MYiCHr2n1RFBPK6tHo) not found\n");
+        return;
+    }
+    if (DobbyHook(fn, (void *)kd_persist_hook, (void **)&g_kd_persist_orig) == 0 &&
+        g_kd_persist_orig != NULL) {
+        g_kd_hooked = 1;
+        DRM_DEBUG("[+] KD persist hook installed @ %p\n", fn);
+    } else {
+        fprintf(stderr, "[WARN] KD persist hook install failed @ %p\n", fn);
+    }
+}
+
+uint64_t native_kd_capture_seq(void) {
+    setup_kd_persist_hook();
+    pthread_mutex_lock(&g_kd_cap_mutex);
+    uint64_t seq = g_kd_seq;
+    pthread_mutex_unlock(&g_kd_cap_mutex);
+    return seq;
+}
+
+int native_take_kd_capture(uint64_t after_seq, uint8_t **out_buf, size_t *out_len, int *out_rc) {
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0;
+    if (out_rc) *out_rc = -1;
+    pthread_mutex_lock(&g_kd_cap_mutex);
+    if (g_kd_seq == after_seq) {
+        pthread_mutex_unlock(&g_kd_cap_mutex);
+        return 0;
+    }
+    if (out_rc) *out_rc = g_kd_rc;
+    if (out_buf && out_len && g_kd_out && g_kd_out_len > 0) {
+        uint8_t *copy = (uint8_t *)malloc(g_kd_out_len);
+        if (copy) {
+            memcpy(copy, g_kd_out, g_kd_out_len);
+            *out_buf = copy;
+            *out_len = g_kd_out_len;
+        }
+    }
+    pthread_mutex_unlock(&g_kd_cap_mutex);
+    return 1;
+}
+
 /* Fetch a persistent key and copy out its content key.  The owning shared_ptr
  * is handed to the caller so template capture can derive its decrypt context
  * from the same key instead of making a second license round trip.  The caller
  * must release_persistent_key() it. */
 static char *get_content_key_persistent(const char *adamId, const char *keyUri,
                                         struct shared_ptr *persistK) {
+    setup_kd_persist_hook();
     union std_string defaultId = new_std_string(adamId);
     union std_string keyUriStr = new_std_string(keyUri);
     union std_string keyFormat = new_std_string("com.apple.streamingkeydelivery");
@@ -1652,7 +1846,8 @@ static int capture_content_template(const char *adam, const char *uri,
                                     uint8_t *verify_sample_out,
                                     uint8_t *verify_plain_out,
                                     const struct shared_ptr *known,
-                                    int with_refresh) {
+                                    int with_refresh,
+                                    uint64_t *kd_seq_after_refresh_out) {
     /* 会话刷新是安全网: 首次尝试不刷新, 失败后带 refresh 重试.  Caller must
      * hold g_fp_call_mutex; the locked refresh variant avoids self-deadlock. */
     static const uint8_t k_verify_input[64] = {
@@ -1669,7 +1864,14 @@ static int capture_content_template(const char *adam, const char *uri,
     struct shared_ptr owner = {.obj = NULL, .ctrl_blk = NULL};
     struct shared_ptr fetched = {.obj = NULL, .ctrl_blk = NULL};
 
+    setup_kd_persist_hook();
+    const uint64_t seq_before_refresh = native_kd_capture_seq();
     if (with_refresh) refresh_decrypt_ctx_locked();
+    const uint64_t seq_after_refresh = native_kd_capture_seq();
+    if (kd_seq_after_refresh_out) {
+        const int is_prefetch = (adam && strcmp(adam, "0") == 0);
+        *kd_seq_after_refresh_out = is_prefetch ? seq_before_refresh : seq_after_refresh;
+    }
     void **kd_ptr = (void **)getKdContext_with_owner(adam, uri, &owner, known, &fetched);
     if (!kd_ptr || !*kd_ptr) {
         fprintf(stderr, "[!] getKdContext failed\n");
@@ -1728,11 +1930,12 @@ int native_capture_content_template_with_key(const char *adam, const char *uri,
                                              uint8_t *verify_sample_out,
                                              uint8_t *verify_plain_out,
                                              const struct shared_ptr *known,
-                                             int with_refresh) {
+                                             int with_refresh,
+                                             uint64_t *kd_seq_after_refresh_out) {
     return capture_content_template(adam, uri, ctx_out, state_out,
                                     rcx, rax, rdx, r9, rbp,
                                     verify_sample_out, verify_plain_out,
-                                    known, with_refresh);
+                                    known, with_refresh, kd_seq_after_refresh_out);
 }
 
 int native_capture_content_template(const char *adam, const char *uri,
@@ -1741,7 +1944,7 @@ int native_capture_content_template(const char *adam, const char *uri,
                                     uint64_t *r9, uint64_t *rbp, int with_refresh) {
     return capture_content_template(adam, uri, ctx_out, state_out,
                                     rcx, rax, rdx, r9, rbp,
-                                    NULL, NULL, NULL, with_refresh);
+                                    NULL, NULL, NULL, with_refresh, NULL);
 }
 
 /* Owned-context bridge used by the library-mode bounded LRU.  The caller must
@@ -1794,6 +1997,15 @@ static void b64encode(const uint8_t *in, size_t len, char *out) {
         out[o++] = t[(v >> 6) & 63]; out[o++] = '=';
     }
     out[o] = 0;
+}
+
+char *native_b64_encode_alloc(const uint8_t *in, size_t len) {
+    if (!in || len == 0) return NULL;
+    size_t out_len = ((len + 2) / 3) * 4;
+    char *out = (char *)malloc(out_len + 1);
+    if (!out) return NULL;
+    b64encode(in, len, out);
+    return out;
 }
 
 /*
@@ -1867,13 +2079,13 @@ void handle_key_request(const int connfd) {
         uint64_t rcx = 0, rax = 0, rdx = 0, r9 = 0, rbp = 0;
         int cap_ok = capture_content_template(adamId, uri, cap_ctx, cap_state,
                                               &rcx, &rax, &rdx, &r9, &rbp,
-                                              NULL, NULL, &persistK, 0);
+                                              NULL, NULL, &persistK, 0, NULL);
         if (cap_ok != 0) {
             /* 首次失败: 带会话刷新重试; the refresh path fetches a fresh key. */
             fprintf(stderr, "[.] capture without refresh failed, retry with refresh\n");
             cap_ok = capture_content_template(adamId, uri, cap_ctx, cap_state,
                                               &rcx, &rax, &rdx, &r9, &rbp,
-                                              NULL, NULL, NULL, 1);
+                                              NULL, NULL, NULL, 1, NULL);
         }
         if (cap_ok == 0) {
             char ctx_b64[0x8000 * 4 / 3 + 8];

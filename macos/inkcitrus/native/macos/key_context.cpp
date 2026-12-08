@@ -1,11 +1,17 @@
 #include "key_context.h"
 #include "crash_probe.h"
+#include "../../../../common/elf_got_hook.hpp"
 #include "../../../../common/key_lane_cache.hpp"
+#include "../../../../common/wrapper_compat.hpp"
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <dlfcn.h>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -14,7 +20,9 @@
 #include <vector>
 #include <unistd.h>
 
+extern "C" void* __loader_dlopen(const char*, int, const void*);
 extern "C" void* __loader_dlsym(void*, const char*, const void*);
+namespace linker { size_t get_library_base(void*); }
 
 namespace {
 
@@ -92,6 +100,140 @@ Symbols symbols;
 void* guestLibrary = nullptr;
 uintptr_t wrapperBase = 0;
 bool initialized = false;
+
+/* ---- CKC -> short contentKey conversion capture (GOT interposition) ----
+ * getPersistentKey() calls MYiCHr2n1RFBPK6tHo (KDPersistFromCKCWithAT) via
+ * libandroidappmusic.so's R_AARCH64_JUMP_SLOT PLT/GOT entry and receives the
+ * short contentKey (468 B online, 452 B offline) that Rinha consumes. Patching
+ * that single GOT slot avoids inline code modification and JIT/W^X issues on
+ * macOS arm64. */
+using KdPersistFn = int (*)(void* kd_exchange, const void* ckc, uint32_t ckc_len,
+                            const void* at, uint32_t at_len,
+                            uint8_t** out_buf, uint32_t* out_len);
+KdPersistFn gKdPersistOrig = nullptr;
+bool gKdHookInstalled = false;
+std::mutex gKdCapMutex;
+uint64_t gKdSeq = 0;
+std::vector<uint8_t> gKdOut;
+int gKdRc = -1;
+
+int kdPersistHook(void* kd_exchange, const void* ckc, uint32_t ckc_len,
+                  const void* at, uint32_t at_len,
+                  uint8_t** out_buf, uint32_t* out_len) {
+    int rc = -1;
+    if (gKdPersistOrig) {
+        rc = gKdPersistOrig(kd_exchange, ckc, ckc_len, at, at_len, out_buf, out_len);
+    }
+    std::lock_guard<std::mutex> lock(gKdCapMutex);
+    gKdRc = rc;
+    gKdOut.clear();
+    if (rc == 0 && out_buf && *out_buf && out_len && *out_len > 0 && *out_len <= 65536u) {
+        gKdOut.assign(*out_buf, *out_buf + *out_len);
+    }
+    ++gKdSeq;
+    return rc;
+}
+
+uint64_t kdCaptureSeq() {
+    std::lock_guard<std::mutex> lock(gKdCapMutex);
+    return gKdSeq;
+}
+
+bool takeKdCapture(uint64_t after_seq, std::vector<uint8_t>* out, int* out_rc) {
+    std::lock_guard<std::mutex> lock(gKdCapMutex);
+    if (gKdSeq == after_seq) return false;
+    if (out) *out = gKdOut;
+    if (out_rc) *out_rc = gKdRc;
+    return true;
+}
+
+std::string resolveContentKey(uint64_t after_seq, const char* raw_ckc) {
+    std::vector<uint8_t> bin;
+    int rc = -1;
+    if (takeKdCapture(after_seq, &bin, &rc) && rc == 0 && !bin.empty()) {
+        return native_lite::wrapper_compat::base64_encode(bin.data(), bin.size());
+    }
+    return raw_ckc ? std::string(raw_ckc) : std::string();
+}
+
+void installKdPersistGotHook(void* library, const char* runtimeDir) {
+    if (gKdHookInstalled) return;
+    void* apm = __loader_dlopen("libandroidappmusic.so", RTLD_NOW | RTLD_NOLOAD, nullptr);
+    if (!apm && runtimeDir && *runtimeDir) {
+        std::string full = std::string(runtimeDir) + "/libandroidappmusic.so";
+        apm = __loader_dlopen(full.c_str(), RTLD_NOW | RTLD_NOLOAD, nullptr);
+    }
+    if (!apm) {
+        std::fprintf(stderr, "[WARN] macOS KD persist hook: libandroidappmusic.so handle unavailable\n");
+        std::fflush(stderr);
+        return;
+    }
+    const uintptr_t apmBase = linker::get_library_base(apm);
+    void* target = __loader_dlsym(apm, "MYiCHr2n1RFBPK6tHo", nullptr);
+    if (!target) target = __loader_dlsym(library, "MYiCHr2n1RFBPK6tHo", nullptr);
+    if (!apmBase || !target) {
+        std::fprintf(stderr, "[WARN] macOS KD persist hook: MYiCHr2n1RFBPK6tHo symbol unavailable\n");
+        std::fflush(stderr);
+        return;
+    }
+    uintptr_t slotAddr = 0;
+    if (!native_lite::elf_got::find_loaded_jump_slot(
+            reinterpret_cast<const void*>(apmBase),
+            "MYiCHr2n1RFBPK6tHo",
+            native_lite::elf_got::kRelocAArch64JumpSlot,
+            &slotAddr) || !slotAddr) {
+        std::fprintf(stderr, "[WARN] macOS KD persist hook: R_AARCH64_JUMP_SLOT not found\n");
+        std::fflush(stderr);
+        return;
+    }
+    auto* slot = reinterpret_cast<void**>(slotAddr);
+    if (*slot != target) {
+        std::fprintf(stderr, "[WARN] macOS KD persist hook: GOT slot target mismatch; skipping\n");
+        std::fflush(stderr);
+        return;
+    }
+
+    const long ps = sysconf(_SC_PAGESIZE);
+    const mach_vm_size_t pageSize = ps > 0 ? static_cast<mach_vm_size_t>(ps) : 16384u;
+    const mach_vm_address_t pageStart =
+        static_cast<mach_vm_address_t>(slotAddr) & ~(pageSize - 1);
+
+    // Query existing protection so we only restore non-writable RELRO pages and
+    // never strip write permission from a page shared with writable .data.
+    mach_vm_address_t regionAddr = pageStart;
+    mach_vm_size_t regionSize = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t objName = MACH_PORT_NULL;
+    vm_prot_t origProt = VM_PROT_READ | VM_PROT_WRITE;
+    bool haveRegion = (mach_vm_region(mach_task_self(), &regionAddr, &regionSize,
+                                      VM_REGION_BASIC_INFO_64,
+                                      reinterpret_cast<vm_region_info_t>(&info),
+                                      &infoCount, &objName) == KERN_SUCCESS);
+    if (objName != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), objName);
+    if (haveRegion) origProt = info.protection;
+
+    bool changedProt = false;
+    if ((origProt & VM_PROT_WRITE) == 0) {
+        if (mach_vm_protect(mach_task_self(), pageStart, pageSize, FALSE,
+                            origProt | VM_PROT_WRITE) != KERN_SUCCESS) {
+            std::fprintf(stderr, "[WARN] macOS KD persist hook: mach_vm_protect(+W) failed\n");
+            std::fflush(stderr);
+            return;
+        }
+        changedProt = true;
+    }
+
+    gKdPersistOrig = reinterpret_cast<KdPersistFn>(target);
+    __atomic_store_n(slot, reinterpret_cast<void*>(&kdPersistHook), __ATOMIC_RELEASE);
+
+    if (changedProt) {
+        (void)mach_vm_protect(mach_task_self(), pageStart, pageSize, FALSE, origProt);
+    }
+    gKdHookInstalled = true;
+    std::fprintf(stderr, "[INFO] macOS KD persist GOT hook installed\n");
+    std::fflush(stderr);
+}
 
 // Ordinary lanes live in a bounded LRU; the prefetch lane does not (see
 // common/key_lane_cache.hpp for why).  Its owner/key are kept in this
@@ -335,9 +477,12 @@ bool writeFull(int fd, const void* data, size_t size) {
 
 } // namespace
 
-bool native_key_contexts_init(void* library, uintptr_t base) {
+bool native_key_contexts_init(void* library, uintptr_t base, const char* runtime_dir) {
     std::lock_guard<std::mutex> lock(fpMutex);
-    if (initialized) return true;
+    if (initialized) {
+        if (!gKdHookInstalled) installKdPersistGotHook(library, runtime_dir);
+        return true;
+    }
     if (!library || !base) return false;
 
     guestLibrary = library;
@@ -362,6 +507,9 @@ bool native_key_contexts_init(void* library, uintptr_t base) {
                   symbols.kd_context && symbols.release_shared &&
                   symbols.pcontext_dtor && symbols.reset_contexts &&
                   symbols.request_lease && symbols.nfc && fhInstance();
+    if (initialized) {
+        installKdPersistGotHook(library, runtime_dir);
+    }
     return initialized;
 }
 
@@ -434,10 +582,12 @@ bool native_key_context_acquire_fresh(const char* adam, const char* uri,
         resetLocked(false, false);
     }
     Entry entry;
+    const uint64_t kdSeq = kdCaptureSeq();
     if (!acquireLocked(adam, uri, &entry, true)) return false;
     const char* keyData = androidStringData(reinterpret_cast<const StdString*>(entry.key.obj));
+    const std::string resolvedKey = resolveContentKey(kdSeq, keyData);
     out->kd_context = entry.kd;
-    out->content_key = keyData ? strdup(keyData) : nullptr;
+    out->content_key = !resolvedKey.empty() ? strdup(resolvedKey.c_str()) : nullptr;
     releasePContext(&entry.owner);
     releasePersistentKey(&entry.key);
     if (!out->content_key) {
@@ -459,17 +609,24 @@ void native_key_context_release_fresh(NativeFreshKeyContext* context) {
 
 bool native_key_context_with_fresh(const char* adam, const char* uri,
                                    void (*fn)(void* kd_context, void* user),
-                                   void* user) {
+                                   void* user,
+                                   std::string* out_content_key) {
     if (!adam || !uri || !fn || !initialized) return false;
+    if (out_content_key) out_content_key->clear();
     std::lock_guard<std::mutex> lock(fpMutex);
     if (native_lite::isPrefetchLane(adam)) {
         resetLocked(false, false);
     }
     Entry entry;
+    const uint64_t kdSeq = kdCaptureSeq();
     if (!acquireLocked(adam, uri, &entry, true)) return false;
     const char* keyData = androidStringData(reinterpret_cast<const StdString*>(entry.key.obj));
     void* kd = entry.kd;
-    bool hasKey = (keyData != nullptr && kd != nullptr);
+    const std::string resolvedKey = resolveContentKey(kdSeq, keyData);
+    bool hasKey = (!resolvedKey.empty() && kd != nullptr);
+    if (out_content_key && hasKey) {
+        *out_content_key = resolvedKey;
+    }
     releasePContext(&entry.owner);
     releasePersistentKey(&entry.key);
     if (hasKey) {

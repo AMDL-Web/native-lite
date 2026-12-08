@@ -1205,6 +1205,26 @@ union std_string *_ZNK17storeservicescore13PurchaseAsset11downloadKeyEv(void *ob
     if (!fn) fn = sym("_ZNK17storeservicescore13PurchaseAsset11downloadKeyEv");
     return fn(obj,out);
 }
+struct std_vector _ZNK17storeservicescore13PurchaseAsset5sinfsEv(void *obj) {
+    static struct std_vector (__attribute__((sysv_abi)) *fn)(void*) = NULL;
+    if (!fn) fn = sym("_ZNK17storeservicescore13PurchaseAsset5sinfsEv");
+    return fn(obj);
+}
+int64_t _ZNK17storeservicescore12FairPlaySinf10identifierEv(void *obj) {
+    static int64_t (__attribute__((sysv_abi)) *fn)(void*) = NULL;
+    if (!fn) fn = sym("_ZNK17storeservicescore12FairPlaySinf10identifierEv");
+    return fn(obj);
+}
+struct shared_ptr *_ZNK17storeservicescore12FairPlaySinf8sinfDataEv(void *obj) {
+    static struct shared_ptr *(__attribute__((sysv_abi)) *fn)(void*) = NULL;
+    if (!fn) fn = sym("_ZNK17storeservicescore12FairPlaySinf8sinfDataEv");
+    return fn(obj);
+}
+struct shared_ptr *_ZNK17storeservicescore12FairPlaySinf9sinf2DataEv(void *obj) {
+    static struct shared_ptr *(__attribute__((sysv_abi)) *fn)(void*) = NULL;
+    if (!fn) fn = sym("_ZNK17storeservicescore12FairPlaySinf9sinf2DataEv");
+    return fn(obj);
+}
 struct native_error_code;
 struct native_error_code *_ZNK17storeservicescore19StoreErrorCondition9errorCodeEv(void *obj) {
     static struct native_error_code *(__attribute__((sysv_abi)) *fn)(void*) = NULL;

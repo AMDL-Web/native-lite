@@ -74,6 +74,17 @@ static void *sym(const char *name) {
     return p;
 }
 
+/* Resolve a guest symbol across the Android linker's default namespace.  This
+ * is needed for libraries pulled in as dependencies (e.g. libCoreLSKD.so) and
+ * for hooking exported KD entry points in libandroidappmusic.so. */
+void *hybris_guest_symbol_global(const char *name) {
+    void *p = android_dlsym(NULL, name);
+    if (!p) p = android_dlsym(h_ssc, name);
+    if (!p) p = android_dlsym(h_apm, name);
+    if (!p && h_core) p = android_dlsym(h_core, name);
+    return p;
+}
+
 
 /* Optional, read-only error inspection for the locked SDK. No string getters
  * are called. Vtable identity determines the enum domain; exported accessors
@@ -1290,6 +1301,26 @@ union std_string *_ZNK17storeservicescore13PurchaseAsset11downloadKeyEv(void *ob
     static union std_string *(__attribute__((sysv_abi)) *fn)(void*,void*) = NULL;
     if (!fn) fn = sym("_ZNK17storeservicescore13PurchaseAsset11downloadKeyEv");
     return fn(obj,out);
+}
+struct std_vector _ZNK17storeservicescore13PurchaseAsset5sinfsEv(void *obj) {
+    static struct std_vector (__attribute__((sysv_abi)) *fn)(void*) = NULL;
+    if (!fn) fn = sym("_ZNK17storeservicescore13PurchaseAsset5sinfsEv");
+    return fn(obj);
+}
+int64_t _ZNK17storeservicescore12FairPlaySinf10identifierEv(void *obj) {
+    static int64_t (__attribute__((sysv_abi)) *fn)(void*) = NULL;
+    if (!fn) fn = sym("_ZNK17storeservicescore12FairPlaySinf10identifierEv");
+    return fn(obj);
+}
+struct shared_ptr *_ZNK17storeservicescore12FairPlaySinf8sinfDataEv(void *obj) {
+    static struct shared_ptr *(__attribute__((sysv_abi)) *fn)(void*) = NULL;
+    if (!fn) fn = sym("_ZNK17storeservicescore12FairPlaySinf8sinfDataEv");
+    return fn(obj);
+}
+struct shared_ptr *_ZNK17storeservicescore12FairPlaySinf9sinf2DataEv(void *obj) {
+    static struct shared_ptr *(__attribute__((sysv_abi)) *fn)(void*) = NULL;
+    if (!fn) fn = sym("_ZNK17storeservicescore12FairPlaySinf9sinf2DataEv");
+    return fn(obj);
 }
 struct native_error_code;
 struct native_error_code *_ZNK17storeservicescore19StoreErrorCondition9errorCodeEv(void *obj) {

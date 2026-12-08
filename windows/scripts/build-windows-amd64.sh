@@ -177,6 +177,9 @@ g++ -O2 -std=c++17 -Wall -Wextra -Werror -static \
 g++ -O2 -std=c++17 -Wall -Wextra -Werror -static \
   "$SRC_ROOT/../common/tls_and_vector_tests.cpp" \
   -o "$RUNTIME_ROOT/tls-and-vector-tests.exe"
+g++ -O2 -std=c++17 -Wall -Wextra -Werror -static \
+  "$SRC_ROOT/../common/wrapper_compat_tests.cpp" \
+  -o "$RUNTIME_ROOT/wrapper-compat-tests.exe"
 # Guest pthread lifecycle regression test: resolves the shim hooks from
 # libhybris-core.dll and asserts detached/joined/unreaped-thread churn does
 # not grow the process handle count (docs/windows.md section 7 leak).

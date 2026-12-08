@@ -422,6 +422,34 @@ extern "C" char *aml_get_m3u8_guarded(uint64_t adam_id)
     return result;
 }
 
+extern "C" int aml_get_m3u8_with_sinfs_guarded(uint64_t adam_id, drm_m3u8_result_t *out)
+{
+    install_guest_abort_hook();
+    if (__builtin_setjmp(g_recovery_jmp) != 0) {
+        mygo_native_diagnostic("guard_abort", SIGABRT);
+        fprintf(stderr, "[guard] m3u8_with_sinfs: SVError escaped (stale lease context), scheduling "
+                        "lease recovery\n");
+        fflush(stderr);
+        schedule_recovery_throttled();
+        return -1;
+    }
+    g_recovery_valid = 1;
+    int result = -1;
+    try {
+        result = drm_lib_get_m3u8_with_sinfs(adam_id, out);
+    } catch (const std::exception &e) {
+        mygo_native_diagnostic("guard_cpp_exception", 1);
+        fprintf(stderr, "[guard] m3u8_with_sinfs exception: %s\n", e.what());
+        result = -1;
+    } catch (...) {
+        mygo_native_diagnostic("guard_cpp_exception", 2);
+        fprintf(stderr, "[guard] m3u8_with_sinfs: unknown C++ exception\n");
+        result = -1;
+    }
+    g_recovery_valid = 0;
+    return result;
+}
+
 extern "C" char *aml_refresh_account_guarded(void)
 {
     install_guest_abort_hook();

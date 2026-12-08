@@ -118,7 +118,8 @@ bool native_capture_arm64_template(void* library, uintptr_t wrapper_main_base,
             }
             arm64_capture_uninstall();
         },
-        &st);
+        &st,
+        &out->content_key);
 
     if (!acquired) {
         if (error) *error = "key context creation failed";

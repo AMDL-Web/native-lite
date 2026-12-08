@@ -254,6 +254,44 @@ extern "C" char *aml_get_m3u8_guarded(uint64_t adam_id)
     return result;
 }
 
+extern "C" int aml_get_m3u8_with_sinfs_guarded(uint64_t adam_id, drm_m3u8_result_t *out)
+{
+    struct sigaction sa{}, old_sa{};
+    sa.sa_handler = sigabrt_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NODEFER;
+    sigaction(SIGABRT, &sa, &old_sa);
+
+    int result = -1;
+    g_recovery_valid = true;
+    if (sigsetjmp(g_recovery_jmp, 1) != 0) {
+        g_recovery_valid = false;
+        mygo_native_diagnostic("guard_abort", SIGABRT);
+        fprintf(stderr, "[guard] m3u8_with_sinfs: SVError escaped (stale lease context), scheduling "
+                        "lease recovery\n");
+        fflush(stderr);
+        schedule_recovery_throttled();
+        sigaction(SIGABRT, &old_sa, nullptr);
+        return -1;
+    }
+    try {
+        result = drm_lib_get_m3u8_with_sinfs(adam_id, out);
+    } catch (const std::exception &e) {
+        mygo_native_diagnostic("guard_cpp_exception", 1);
+        fprintf(stderr, "[guard] m3u8_with_sinfs exception: %s\n", e.what());
+        fflush(stderr);
+        result = -1;
+    } catch (...) {
+        mygo_native_diagnostic("guard_cpp_exception", 2);
+        fprintf(stderr, "[guard] m3u8_with_sinfs: unknown C++ exception\n");
+        fflush(stderr);
+        result = -1;
+    }
+    g_recovery_valid = false;
+    sigaction(SIGABRT, &old_sa, nullptr);
+    return result;
+}
+
 extern "C" char *aml_refresh_account_guarded(void)
 {
     struct sigaction sa{}, old_sa{};

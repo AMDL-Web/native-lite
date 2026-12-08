@@ -324,6 +324,10 @@ extern struct std_vector _ZNK17storeservicescore16PurchaseResponse5itemsEv(void 
 extern struct std_vector _ZNK17storeservicescore12PurchaseItem6assetsEv(void *);
 extern union std_string *_ZNK17storeservicescore13PurchaseAsset3URLEv(void *, void *);
 extern union std_string *_ZNK17storeservicescore13PurchaseAsset11downloadKeyEv(void *, void *);
+extern struct std_vector _ZNK17storeservicescore13PurchaseAsset5sinfsEv(void *);
+extern int64_t _ZNK17storeservicescore12FairPlaySinf10identifierEv(void *);
+extern struct shared_ptr *_ZNK17storeservicescore12FairPlaySinf8sinfDataEv(void *);
+extern struct shared_ptr *_ZNK17storeservicescore12FairPlaySinf9sinf2DataEv(void *);
 /* The locked SDK returns a reference to a 32-bit enum at this+0x20.
  * It is not std::error_code: no category pointer follows this value. */
 struct native_error_code { int value; };

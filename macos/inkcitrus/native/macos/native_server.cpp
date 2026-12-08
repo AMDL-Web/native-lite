@@ -11,7 +11,9 @@
 #include "../../../../common/guest_watchdog.hpp"
 #include "../../../../common/key_lane_cache.hpp"
 #include "../../../../common/process_stats.hpp"
+#include "../../../../common/purchase_vector_guard.h"
 #include "../../../../common/token_refresh_scheduler.hpp"
+#include "../../../../common/wrapper_compat.hpp"
 #include "../../../../common/httplib.h"
 #include "cJSON.h"
 #include <atomic>
@@ -34,6 +36,7 @@
 #include <vector>
 
 extern "C" void* __loader_dlsym(void*, const char*, const void*);
+extern "C" void native_call_sret1(void*, void*, void*);
 
 namespace {
 std::mutex playbackMutex;
@@ -120,6 +123,7 @@ bool extractVerifiedArm64AesKey(const NativeArm64Template& tmpl,
 }
 
 std::string formatArm64KeyResponse(const std::string& adamId, const std::string& keyUri,
+                                   const std::string& deviceId,
                                    const NativeArm64Template& tmpl,
                                    const native_lite::fairplay::Aes128CbcKey* aesKey,
                                    bool wantCompact) {
@@ -130,6 +134,8 @@ std::string formatArm64KeyResponse(const std::string& adamId, const std::string&
     cJSON_AddStringToObject(data, "arch", "arm64");
     cJSON_AddStringToObject(data, "adamId", adamId.c_str());
     cJSON_AddStringToObject(data, "keyUri", keyUri.c_str());
+    cJSON_AddStringToObject(data, "contentKey", tmpl.content_key.c_str());
+    cJSON_AddStringToObject(data, "device_id", deviceId.c_str());
     if (aesKey) {
         const std::string aesKeyB64 = native_lite::fairplay::base64_encode_key_or_iv(aesKey->key);
         const std::string aesIvB64 = native_lite::fairplay::base64_encode_key_or_iv(aesKey->iv);
@@ -159,19 +165,6 @@ std::string formatArm64KeyResponse(const std::string& adamId, const std::string&
         cJSON_AddItemToObject(data, "verify", verify);
     }
     return jsonSuccess(data);
-}
-
-#include "../../../../common/storefront_ids.inc"
-
-/* Android writes storefront identifiers like "143462-1,31"; Apple Music's
- * web API expects the two-letter country code. */
-static std::string normalizeStorefrontId(const std::string& raw) {
-    if (raw.empty()) return "";
-    if (raw.size() == 2 && std::isalpha((unsigned char)raw[0]) &&
-        std::isalpha((unsigned char)raw[1])) {
-        return raw;
-    }
-    return builtin_storefront_region(raw.substr(0, raw.find('-')));
 }
 
 const char* cstr(cJSON* root, const char* name) {
@@ -229,8 +222,8 @@ void initAccountTokenCache(const std::string& sessionDir) {
     std::string music = readFile(sessionDir + "/MUSIC_TOKEN");
     if (!music.empty()) g_tokens.music_token = music;
     std::string storefront = readFile(sessionDir + "/STOREFRONT_ID");
-    if (!storefront.empty()) g_tokens.storefront_id = normalizeStorefrontId(storefront);
-    else if (!g_tokens.storefront_id.empty()) g_tokens.storefront_id = normalizeStorefrontId(g_tokens.storefront_id);
+    if (!storefront.empty()) g_tokens.storefront_id = normalize_native_storefront(storefront);
+    else if (!g_tokens.storefront_id.empty()) g_tokens.storefront_id = normalize_native_storefront(g_tokens.storefront_id);
     std::string dev = readFile(sessionDir + "/DEVELOPER_TOKEN");
     if (dev.empty()) dev = readFile(sessionDir + "/DEV_TOKEN");
     if (!dev.empty()) g_tokens.dev_token = dev;
@@ -254,7 +247,7 @@ WebTokenBundle readWebTokens(const std::string& sessionDir) {
         g_tokens.music_token = readFile(sessionDir + "/MUSIC_TOKEN");
     }
     if (g_tokens.storefront_id.empty()) {
-        g_tokens.storefront_id = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
+        g_tokens.storefront_id = normalize_native_storefront(readFile(sessionDir + "/STOREFRONT_ID"));
     }
     out.music = g_tokens.music_token;
     out.region = g_tokens.storefront_id;
@@ -280,17 +273,241 @@ WebTokenBundle readWebTokens(const std::string& sessionDir) {
     }
     return out;
 }
+
+struct GuestStringBuf {
+    alignas(8) unsigned char bytes[24]{};
+};
+
+struct GuestVectorBuf {
+    void* begin = nullptr;
+    void* end = nullptr;
+    void* end_capacity = nullptr;
+};
+
+template <typename F>
+F dlsymFn(void* lib, const char* name) {
+    return reinterpret_cast<F>(__loader_dlsym(lib, name, nullptr));
+}
+
+class GuestOwnedString {
+public:
+    GuestOwnedString(void* lib, const std::string& value) : lib_(lib) {
+        if (auto assign = dlsymFn<void* (*)(void*, const char*, size_t)>(
+                lib_, "_ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm")) {
+            assign(&buf_, value.data(), value.size());
+            ok_ = true;
+        }
+    }
+    ~GuestOwnedString() {
+        if (!ok_) return;
+        if (auto dtor = dlsymFn<void (*)(void*)>(
+                lib_, "_ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev")) {
+            dtor(&buf_);
+        }
+    }
+    GuestOwnedString(const GuestOwnedString&) = delete;
+    GuestOwnedString& operator=(const GuestOwnedString&) = delete;
+    bool ok() const { return ok_; }
+    GuestStringBuf* get() { return &buf_; }
+
+private:
+    void* lib_;
+    GuestStringBuf buf_{};
+    bool ok_ = false;
+};
+
+std::string consumeGuestString(void* lib, GuestStringBuf* buf) {
+    std::string out;
+    if (buf) {
+        const unsigned char* p = buf->bytes;
+        if ((p[0] & 1u) == 0) {
+            const size_t n = p[0] >> 1;
+            if (n <= 22) {
+                out.assign(reinterpret_cast<const char*>(p + 1), n);
+            }
+        } else {
+            struct LongLayout { size_t cap, size; const char* data; };
+            LongLayout l{};
+            std::memcpy(&l, p, sizeof(l));
+            if (l.data && l.size > 0 && l.size <= 65536u) {
+                out.assign(l.data, l.size);
+            }
+        }
+        if (auto dtor = dlsymFn<void (*)(void*)>(
+                lib, "_ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev")) {
+            dtor(buf);
+        }
+    }
+    return out;
+}
+
+class GuestSharedVectorGuard {
+public:
+    explicit GuestSharedVectorGuard(void* lib)
+        : release_(dlsymFn<void (*)(void*)>(lib, "_ZNSt6__ndk119__shared_weak_count16__release_sharedEv")),
+          del_(dlsymFn<void (*)(void*)>(lib, "_ZdlPv")) {}
+    ~GuestSharedVectorGuard() {
+        drm_release_shared_vector(&vec.begin, &vec.end, &vec.end_capacity, release_, del_);
+    }
+    GuestSharedVectorGuard(const GuestSharedVectorGuard&) = delete;
+    GuestSharedVectorGuard& operator=(const GuestSharedVectorGuard&) = delete;
+    GuestVectorBuf vec{};
+
+private:
+    void (*release_)(void*);
+    void (*del_)(void*);
+};
+
+class PurchaseRequestGuard {
+public:
+    explicit PurchaseRequestGuard(void* lib)
+        : lib_(lib), buf_(std::calloc(1, 2048)) {}
+    ~PurchaseRequestGuard() {
+        if (constructed_ && buf_) {
+            if (auto dtor = dlsymFn<void (*)(void*)>(lib_, "_ZN17storeservicescore15PurchaseRequestD2Ev")) {
+                dtor(buf_);
+            }
+        }
+        std::free(buf_);
+    }
+    PurchaseRequestGuard(const PurchaseRequestGuard&) = delete;
+    PurchaseRequestGuard& operator=(const PurchaseRequestGuard&) = delete;
+    void markConstructed() { constructed_ = true; }
+    void* get() const { return buf_; }
+
+private:
+    void* lib_;
+    void* buf_;
+    bool constructed_ = false;
+};
+
+struct M3u8FetchResult {
+    std::string m3u8;
+    std::vector<native_lite::wrapper_compat::AssetSinfGroup> assets;
+};
+
+bool fetchM3u8DownloadWithSinfs(void* lib, NativeShared context, uint64_t adam,
+                                M3u8FetchResult* out) {
+    if (!lib || !context.object || !out) return false;
+    out->m3u8.clear();
+    out->assets.clear();
+
+    auto reqCtor = dlsymFn<void (*)(void*, NativeShared*)>(
+        lib, "_ZN17storeservicescore15PurchaseRequestC2ERKNSt6__ndk110shared_ptrINS_14RequestContextEEE");
+    auto setDialog = dlsymFn<void (*)(void*, int)>(
+        lib, "_ZN17storeservicescore15PurchaseRequest23setProcessDialogActionsEb");
+    auto setBagKey = dlsymFn<void (*)(void*, GuestStringBuf*)>(
+        lib, "_ZN17storeservicescore15PurchaseRequest12setURLBagKeyERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE");
+    auto setBuyParams = dlsymFn<void (*)(void*, GuestStringBuf*)>(
+        lib, "_ZN17storeservicescore15PurchaseRequest16setBuyParametersERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE");
+    auto runReq = dlsymFn<void (*)(void*)>(
+        lib, "_ZN17storeservicescore15PurchaseRequest3runEv");
+    auto getResp = dlsymFn<NativeShared* (*)(void*)>(
+        lib, "_ZNK17storeservicescore15PurchaseRequest8responseEv");
+    auto respErr = dlsymFn<NativeShared* (*)(void*)>(
+        lib, "_ZN17storeservicescore16PurchaseResponse5errorEv");
+    void* respItems = __loader_dlsym(lib, "_ZNK17storeservicescore16PurchaseResponse5itemsEv", nullptr);
+    void* itemAssets = __loader_dlsym(lib, "_ZNK17storeservicescore12PurchaseItem6assetsEv", nullptr);
+    void* assetUrlFn = __loader_dlsym(lib, "_ZNK17storeservicescore13PurchaseAsset3URLEv", nullptr);
+    void* assetSinfsFn = __loader_dlsym(lib, "_ZNK17storeservicescore13PurchaseAsset5sinfsEv", nullptr);
+    auto sinfIdFn = dlsymFn<int64_t (*)(void*)>(
+        lib, "_ZNK17storeservicescore12FairPlaySinf10identifierEv");
+    auto sinf2DataFn = dlsymFn<NativeShared* (*)(void*)>(
+        lib, "_ZNK17storeservicescore12FairPlaySinf9sinf2DataEv");
+    auto dataLenFn = dlsymFn<size_t (*)(void*)>(
+        lib, "_ZNK13mediaplatform4Data6lengthEv");
+    auto dataBytesFn = dlsymFn<const uint8_t* (*)(void*)>(
+        lib, "_ZNK13mediaplatform4Data5bytesEv");
+
+    if (!reqCtor || !setDialog || !setBagKey || !setBuyParams || !runReq ||
+        !getResp || !respErr || !respItems || !itemAssets || !assetUrlFn ||
+        !assetSinfsFn || !sinfIdFn || !sinf2DataFn || !dataLenFn || !dataBytesFn) {
+        return false;
+    }
+
+    PurchaseRequestGuard req(lib);
+    if (!req.get()) return false;
+    reqCtor(req.get(), &context);
+    req.markConstructed();
+    setDialog(req.get(), 1);
+
+    GuestOwnedString bagKey(lib, "subDownload");
+    std::string buyParamsStr =
+        "salableAdamId=" + std::to_string(adam) + "&price=0&pricingParameters=SUBS&productType=S";
+    GuestOwnedString buyParams(lib, buyParamsStr);
+    if (!bagKey.ok() || !buyParams.ok()) return false;
+    setBagKey(req.get(), bagKey.get());
+    setBuyParams(req.get(), buyParams.get());
+    runReq(req.get());
+
+    NativeShared* response = getResp(req.get());
+    if (!response || !response->object) return false;
+    NativeShared* error = respErr(response->object);
+    if (error && error->object) return false;
+
+    GuestSharedVectorGuard items(lib);
+    native_call_sret1(respItems, &items.vec, response->object);
+    const drm_shared_ptr_layout_t* firstItem = drm_shared_vector_first(items.vec.begin, items.vec.end);
+    if (!firstItem || !firstItem->obj) return false;
+
+    GuestSharedVectorGuard assets(lib);
+    native_call_sret1(itemAssets, &assets.vec, firstItem->obj);
+    const drm_shared_ptr_layout_t* lastAsset = drm_shared_vector_last(assets.vec.begin, assets.vec.end);
+    if (!lastAsset || !lastAsset->obj) return false;
+
+    GuestStringBuf m3u8Buf{};
+    native_call_sret1(assetUrlFn, &m3u8Buf, lastAsset->obj);
+    std::string m3u8Url = consumeGuestString(lib, &m3u8Buf);
+    if (m3u8Url.empty()) return false;
+
+    std::vector<native_lite::wrapper_compat::AssetSinfGroup> collected;
+    const size_t assetCount = drm_shared_vector_count(assets.vec.begin, assets.vec.end);
+    const auto* assetArr = static_cast<const drm_shared_ptr_layout_t*>(assets.vec.begin);
+    for (size_t ai = 0; ai < assetCount; ++ai) {
+        if (!assetArr[ai].obj) continue;
+        GuestStringBuf urlBuf{};
+        native_call_sret1(assetUrlFn, &urlBuf, assetArr[ai].obj);
+        std::string url = consumeGuestString(lib, &urlBuf);
+        if (native_lite::wrapper_compat::should_skip_sinf_asset_url(url)) continue;
+
+        GuestSharedVectorGuard sinfs(lib);
+        native_call_sret1(assetSinfsFn, &sinfs.vec, assetArr[ai].obj);
+        const size_t sinfCount = drm_shared_vector_count(sinfs.vec.begin, sinfs.vec.end);
+        const auto* sinfArr = static_cast<const drm_shared_ptr_layout_t*>(sinfs.vec.begin);
+        native_lite::wrapper_compat::AssetSinfGroup group;
+        group.url = std::move(url);
+        for (size_t si = 0; si < sinfCount; ++si) {
+            if (!sinfArr[si].obj) continue;
+            NativeShared* sinf2 = sinf2DataFn(sinfArr[si].obj);
+            if (!sinf2 || !sinf2->object) continue;
+            const size_t len = dataLenFn(sinf2->object);
+            const uint8_t* bytes = dataBytesFn(sinf2->object);
+            if (!bytes || len == 0 || len > (16u << 20)) continue;
+            native_lite::wrapper_compat::SinfEntry entry;
+            entry.id = sinfIdFn(sinfArr[si].obj);
+            entry.sinf2.assign(bytes, bytes + len);
+            group.sinfs.push_back(std::move(entry));
+        }
+        if (!group.sinfs.empty()) {
+            collected.push_back(std::move(group));
+        }
+    }
+
+    out->m3u8 = std::move(m3u8Url);
+    out->assets = std::move(collected);
+    return true;
+}
 }
 
 int native_server_run(void* library, uintptr_t base, NativeShared context, const std::string& sessionDir,
-                      const std::string& runtimeDir, const std::string& bindHost, int port) {
+                      const std::string& runtimeDir, const std::string& deviceId,
+                      const std::string& bindHost, int port) {
     const std::string runtime_dir = runtimeDir;
     if (runtime_dir.empty()) {
         std::fprintf(stderr, "[WARN] no runtime directory: /key capture will be unavailable\n");
     }
     auto play = reinterpret_cast<char*(*)(void*, uint64_t)>(base + 0xf4c0);
-    auto download = reinterpret_cast<char*(*)(void*, void*, uint64_t)>(base + 0xf310);
-    if (!native_key_contexts_init(library, base)) {
+    if (!native_key_contexts_init(library, base, runtime_dir.c_str())) {
         std::fprintf(stderr, "native server: key-context bridge unavailable\n");
         return 1;
     }
@@ -355,7 +572,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
             {
                 std::lock_guard<std::mutex> lock(webTokenMutex);
                 g_tokens.base_dir = sessionDir;
-                g_tokens.storefront_id = normalizeStorefrontId(call.tokens.storefront);
+                g_tokens.storefront_id = normalize_native_storefront(call.tokens.storefront);
                 g_tokens.dev_token = call.tokens.developer;
                 g_tokens.music_token = call.tokens.user;
                 g_tokens.save();
@@ -393,7 +610,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
             storefront = g_tokens.storefront_id;
         }
         if (storefront.empty()) {
-            storefront = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
+            storefront = normalize_native_storefront(readFile(sessionDir + "/STOREFRONT_ID"));
         }
         if (!storefront.empty()) cJSON_AddItemToArray(regions, cJSON_CreateString(storefront.c_str()));
         cJSON_AddItemToObject(data, "regions", regions);
@@ -434,7 +651,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
             music = g_tokens.music_token;
         }
         if (music.empty()) {
-            region = normalizeStorefrontId(readFile(sessionDir + "/STOREFRONT_ID"));
+            region = normalize_native_storefront(readFile(sessionDir + "/STOREFRONT_ID"));
             music = readFile(sessionDir + "/MUSIC_TOKEN");
         }
         if (music.empty()) {
@@ -450,42 +667,78 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
         res.set_content(jsonSuccess(data), "application/json");
     });
 
-    server.Get("/m3u8", [base, play, download](const httplib::Request& req, httplib::Response& res) {
+    server.Get("/m3u8", [library, base, context, play](const httplib::Request& req, httplib::Response& res) {
         std::string adamId = req.get_param_value("adamId");
         if (adamId.empty()) { res.set_content(jsonError(400, "missing adamId"), "application/json"); return; }
         uint64_t adam = 0;
         if (!native_lite::parse_adam_id(adamId, &adam)) { res.set_content(jsonError(400, "invalid adamId"), "application/json"); return; }
         std::lock_guard<std::mutex> lock(playbackMutex);
-        char* m3u8 = nullptr;
+        M3u8FetchResult m3u8Out;
         const int timeout = native_lite::guest_timeout_ms("NATIVE_GUEST_M3U8_TIMEOUT_MS", 30000);
-        bool finished = native_lite::run_guest_bounded<char*>("m3u8", timeout, [&]() -> char* {
-            struct GuardedM3u8Args {
+        bool finished = native_lite::run_guest_bounded<M3u8FetchResult>(
+            "m3u8", timeout,
+            [library, base, context, play, adam]() -> M3u8FetchResult {
+            M3u8FetchResult out;
+            /* Run the purchase/download path first so per-asset sinf2 blobs are
+             * collected from the same response; fall back to the lease play path
+             * only if download fails. */
+            struct GuardedDownloadArgs {
+                void* lib;
+                NativeShared ctx;
+                uint64_t adam;
+                M3u8FetchResult* out;
+                bool ok;
+            } dlArgs{library, context, adam, &out, false};
+            bool dlGuardedOk = crash_probe_call_guarded(
+                [](void* raw) {
+                    auto* a = static_cast<GuardedDownloadArgs*>(raw);
+                    a->ok = fetchM3u8DownloadWithSinfs(a->lib, a->ctx, a->adam, a->out);
+                },
+                &dlArgs);
+            if (dlGuardedOk && dlArgs.ok && !out.m3u8.empty()) {
+                return out;
+            }
+            out.m3u8.clear();
+            out.assets.clear();
+            struct GuardedPlayArgs {
                 char* (*play)(void*, uint64_t);
-                char* (*download)(void*, void*, uint64_t);
                 uintptr_t base;
                 uint64_t adam;
                 char* value;
-            } args{play, download, base, adam, nullptr};
-            bool guardedOk = crash_probe_call_guarded(
+            } playArgs{play, base, adam, nullptr};
+            bool playGuardedOk = crash_probe_call_guarded(
                 [](void* raw) {
-                    auto* a = static_cast<GuardedM3u8Args*>(raw);
-                    char* value = a->play(reinterpret_cast<void*>(a->base + 0x22d40), a->adam);
-                    if (!value) {
-                        void* object = *reinterpret_cast<void**>(a->base + 0x22d30);
-                        void* control = *reinterpret_cast<void**>(a->base + 0x22d38);
-                        if (object) value = a->download(object, control, a->adam);
-                    }
-                    a->value = value;
+                    auto* a = static_cast<GuardedPlayArgs*>(raw);
+                    a->value = a->play(reinterpret_cast<void*>(a->base + 0x22d40), a->adam);
                 },
-                &args);
-            return guardedOk ? args.value : nullptr;
-        }, &m3u8);
+                &playArgs);
+            if (playGuardedOk && playArgs.value && *playArgs.value) {
+                out.m3u8 = playArgs.value;
+            }
+            std::free(playArgs.value);
+            return out;
+        }, &m3u8Out);
         if (!finished) { res.status = 503; res.set_content(jsonError(503, "guest m3u8 timed out"), "application/json"); return; }
-        if (!m3u8) { res.set_content(jsonError(404, "failed to get m3u8"), "application/json"); return; }
+        if (m3u8Out.m3u8.empty()) { res.set_content(jsonError(404, "failed to get m3u8"), "application/json"); return; }
         cJSON* data = cJSON_CreateObject();
         cJSON_AddStringToObject(data, "adamId", adamId.c_str());
-        cJSON_AddStringToObject(data, "m3u8", m3u8);
-        free(m3u8);
+        cJSON_AddStringToObject(data, "m3u8", m3u8Out.m3u8.c_str());
+        cJSON* assetArr = cJSON_AddArrayToObject(data, "assets");
+        for (const auto& group : m3u8Out.assets) {
+            cJSON* assetObj = cJSON_CreateObject();
+            cJSON_AddStringToObject(assetObj, "url", group.url.c_str());
+            cJSON* sinfArr = cJSON_AddArrayToObject(assetObj, "sinfs");
+            for (const auto& entry : group.sinfs) {
+                cJSON* sinfObj = cJSON_CreateObject();
+                cJSON_AddNumberToObject(sinfObj, "id", double(entry.id));
+                cJSON_AddNumberToObject(sinfObj, "sinf2Len", double(entry.sinf2.size()));
+                const std::string sinf2B64 = native_lite::wrapper_compat::base64_encode(
+                    entry.sinf2.data(), entry.sinf2.size());
+                cJSON_AddStringToObject(sinfObj, "sinf2", sinf2B64.c_str());
+                cJSON_AddItemToArray(sinfArr, sinfObj);
+            }
+            cJSON_AddItemToArray(assetArr, assetObj);
+        }
         res.set_content(jsonSuccess(data), "application/json");
     });
 
@@ -516,8 +769,8 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
     server.Post("/license", [webTokens](const httplib::Request& req, httplib::Response& res) {
         cJSON* root=cJSON_ParseWithLength(req.body.data(),req.body.size());if(!root){res.set_content(jsonError(400,"invalid JSON body"),"application/json");return;}
         const char* adam=cstr(root,"adamId");const char* challenge=cstr(root,"challenge");const char* uri=cstr(root,"uri");const char* drm=cstr(root,"drm-type");
-        if(!adam||!challenge||!uri){cJSON_Delete(root);res.set_content(jsonError(400,"missing adamId, challenge, or uri"),"application/json");return;}
-        std::string drmType=drm?drm:"wv";if(drmType!="wv"&&drmType!="pr"){cJSON_Delete(root);res.set_content(jsonError(400,"drm-type must be wv or pr"),"application/json");return;}
+        if(!adam||!*adam||!challenge||!*challenge||!uri||!*uri){cJSON_Delete(root);res.set_content(jsonError(400,"missing adamId, challenge, or uri"),"application/json");return;}
+        std::string drmType=(drm&&*drm)?drm:"wv";if(drmType!="wv"&&drmType!="pr"){cJSON_Delete(root);res.set_content(jsonError(400,"drm-type must be wv or pr"),"application/json");return;}
         auto tokens=webTokens();if(!tokens.valid()){cJSON_Delete(root);res.set_content(jsonError(500,"missing music/dev token"),"application/json");return;}
         std::string license;int renew=0;
         bool ok=AppleApi::getLicense(adam,challenge,uri,tokens.dev,tokens.music,drmType,license,renew);
@@ -529,13 +782,21 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
     // the capture site, the registers there and the base addresses they were
     // measured against. amcore-go/fairplay decrypts it with a lifted chain, so
     // clients get local, parallel decryption instead of per-sample calls.
-    server.Get("/key", [sessionDir, library, base, runtime_dir](const httplib::Request& req, httplib::Response& res) {
+    server.Get("/key", [sessionDir, library, base, runtime_dir, deviceId](const httplib::Request& req, httplib::Response& res) {
         std::string adamId = req.has_param("adamId") ? req.get_param_value("adamId") : std::string();
         std::string keyUri = req.has_param("uri") ? req.get_param_value("uri") : std::string();
         const bool wantCompact = native_lite::fairplay::is_compact_aes128cbc_format(
             req.has_param("format") ? req.get_param_value("format") : std::string());
-        if (adamId.empty() || keyUri.rfind("skd://", 0) != 0) {
-            res.set_content(jsonError(400, "missing adamId or uri"), "application/json");
+        if (adamId.empty()) {
+            res.set_content(jsonError(400, "missing adamId"), "application/json");
+            return;
+        }
+        if (keyUri.empty()) {
+            res.set_content(jsonError(400, "missing uri"), "application/json");
+            return;
+        }
+        if (!native_lite::isPrefetchLane(adamId.c_str()) && keyUri == native_lite::kPrefetchUri) {
+            res.set_content(jsonError(400, "invalid uri for adamId"), "application/json");
             return;
         }
         const int timeout = native_lite::guest_timeout_ms("NATIVE_GUEST_KEY_TIMEOUT_MS", 30000);
@@ -559,7 +820,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
                 }
                 if (prefetchTemplateCache.legacyResponse.empty()) {
                     prefetchTemplateCache.legacyResponse = formatArm64KeyResponse(
-                        adamId, keyUri, prefetchTemplateCache.tmpl,
+                        adamId, keyUri, deviceId, prefetchTemplateCache.tmpl,
                         prefetchTemplateCache.hasAes ? &prefetchTemplateCache.aesKey : nullptr,
                         false);
                 }
@@ -577,13 +838,15 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
                 return;
             }
             if (!ok) {
-                res.set_content(jsonError(500, failure.c_str()), "application/json");
+                std::fprintf(stderr, "[WARN] /key capture failed: %s\n", failure.c_str());
+                std::fflush(stderr);
+                res.set_content(jsonError(500, "key retrieval failed"), "application/json");
                 return;
             }
             native_lite::fairplay::Aes128CbcKey aesKey{};
             const bool hasAes = extractVerifiedArm64AesKey(tmpl, &aesKey);
             std::string body = formatArm64KeyResponse(
-                adamId, keyUri, tmpl, hasAes ? &aesKey : nullptr, wantCompact);
+                adamId, keyUri, deviceId, tmpl, hasAes ? &aesKey : nullptr, wantCompact);
             prefetchTemplateCache.tmpl = std::move(tmpl);
             prefetchTemplateCache.hasAes = hasAes;
             prefetchTemplateCache.aesKey = aesKey;
@@ -613,13 +876,24 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
         }
         native_lite::fairplay::Aes128CbcKey aesKey{};
         const bool hasAes = extractVerifiedArm64AesKey(tmpl, &aesKey);
-        res.set_content(formatArm64KeyResponse(adamId, keyUri, tmpl,
+        res.set_content(formatArm64KeyResponse(adamId, keyUri, deviceId, tmpl,
                                                hasAes ? &aesKey : nullptr, wantCompact),
                         "application/json");
     });
 
     server.set_error_handler([](const httplib::Request&, httplib::Response& res) {
         if (res.status == 404) res.set_content(jsonError(404, "not found"), "application/json");
+    });
+    server.set_exception_handler([](const httplib::Request&, httplib::Response& res, std::exception_ptr ep) {
+        try {
+            if (ep) std::rethrow_exception(ep);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[ERROR] handler exception: %s\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "[ERROR] handler exception: unknown\n");
+        }
+        std::fflush(stderr);
+        res.set_content(jsonError(500, "internal error"), "application/json");
     });
 
     const std::string host = bindHost.empty() ? "127.0.0.1" : bindHost;

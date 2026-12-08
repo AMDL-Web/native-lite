@@ -7,6 +7,7 @@
 // the runtime's frame image at the capture site, the registers there, and the
 // addresses those registers were observed against.
 struct NativeArm64Template {
+    std::string content_key;
     std::vector<unsigned char> ctx;
     std::vector<unsigned char> frame;
     uint64_t registers[31]{};
