@@ -1,5 +1,5 @@
 module native-lite/macos/temari-arm64
 
-go 1.26.0
+go 1.27.5
 
 require github.com/AMDL-Web/amcore-go v0.2.1

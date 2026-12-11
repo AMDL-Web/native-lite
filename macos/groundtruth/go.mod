@@ -1,6 +1,6 @@
 module native-lite/macos/groundtruth
 
-go 1.26.0
+go 1.27.5
 
 require native-lite/common/groundtruth v0.0.0
 
