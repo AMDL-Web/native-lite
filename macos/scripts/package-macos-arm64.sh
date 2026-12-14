@@ -181,7 +181,7 @@ session directory, and serves wrapper-lite's HTTP API on loopback.
 ## Supervisor contract (CLI protocol v2)
 
 ```
-native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] [--host 127.0.0.1] [--port 12340]
+native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] [--host 127.0.0.1] [--port 12340] [--cors]
 native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] --login
 native-lite-server [--runtime-dir ROOT] --base-dir SESSION --authenticate
 ```

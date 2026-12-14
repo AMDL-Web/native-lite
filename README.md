@@ -8,7 +8,7 @@ All three platforms ship `native-lite-server` (or `native-lite-server.exe`) with
 
 ```sh
 # Server mode (default): bind loopback HTTP service
-native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] [--host HOST] [--port PORT] [--proxy URL]
+native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] [--host HOST] [--port PORT] [--proxy URL] [--cors]
 
 # Interactive terminal login + 2FA mode (for manual/standalone use)
 native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] --login [--proxy URL]
@@ -20,6 +20,7 @@ native-lite-server [--runtime-dir ROOT] --base-dir SESSION --authenticate [--pro
 - `--runtime-dir ROOT`: unpacked runtime root containing `native-lite-server` (defaults to the executable directory; macOS automatically resolves `ROOT/runtime`).
 - `--base-dir SESSION`: writable account session directory (default: `data`).
 - `--host` / `--port`: server bind address (defaults: `127.0.0.1` / `12340`). Readiness is determined by `GET /status` returning `{"code":0,...}`.
+- Pass `--cors` to allow browser pages from any origin to read API responses, including on loopback. CORS is disabled by default.
 - `--login`: interactive one-shot login in the current terminal — prompts for Apple ID, reads the password with terminal echo disabled (never accepted in `argv`), and prompts for any 6-digit 2FA code in the same terminal window (180s timeout), then saves the session to `SESSION` and exits `0`.
 - `--authenticate`: machine-readable mode that reads one JSON line `{"username":"...","password":"..."}` from `stdin` (never passes passwords in `argv`), writes only compact single-line JSON events to `stdout` (`twoFactorRequired` and final `authResult`), logs diagnostics to `stderr`, and polls `SESSION/2fa.txt` (180s timeout, deleted immediately after read).
 - Exit codes: `0` success, `1` auth/runtime error, `2` invalid CLI args or login/`stdin` input, `124` auth/2FA (180s) or guest watchdog timeout.

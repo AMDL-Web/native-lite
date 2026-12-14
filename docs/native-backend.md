@@ -136,7 +136,7 @@ Android rootfs/chroot payload. It needs a new native launcher backend with the
 same account-process abstraction:
 
 1. Process start command uses CLI protocol v2 uniformly across Linux, Windows, and macOS:
-   `native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] [--host 127.0.0.1] [--port PORT]`
+   `native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] [--host 127.0.0.1] [--port PORT] [--cors]`
    (or `native-lite-server.exe` on Windows).
 2. The manager keeps its existing HTTP proxy/resource logic unchanged because
    the native process exposes wrapper-lite's per-account routes.
@@ -231,7 +231,7 @@ All three platforms (Linux x86_64, Windows x86_64, macOS arm64) share the exact 
 ### Server mode (default)
 
 ```sh
-native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] [--host HOST] [--port PORT] [--proxy URL]
+native-lite-server [--runtime-dir ROOT] [--base-dir SESSION] [--host HOST] [--port PORT] [--proxy URL] [--cors]
 ```
 
 - Starts the loopback HTTP service directly with no mode flag required.

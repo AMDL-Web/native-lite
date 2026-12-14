@@ -14,7 +14,7 @@
 #include "../../../../common/purchase_vector_guard.h"
 #include "../../../../common/token_refresh_scheduler.hpp"
 #include "../../../../common/wrapper_compat.hpp"
-#include "../../../../common/httplib.h"
+#include "../../../../common/cors.hpp"
 #include "cJSON.h"
 #include <atomic>
 #include <cctype>
@@ -501,7 +501,7 @@ bool fetchM3u8DownloadWithSinfs(void* lib, NativeShared context, uint64_t adam,
 
 int native_server_run(void* library, uintptr_t base, NativeShared context, const std::string& sessionDir,
                       const std::string& runtimeDir, const std::string& deviceId,
-                      const std::string& bindHost, int port) {
+                      const std::string& bindHost, int port, bool cors) {
     const std::string runtime_dir = runtimeDir;
     if (runtime_dir.empty()) {
         std::fprintf(stderr, "[WARN] no runtime directory: /key capture will be unavailable\n");
@@ -594,6 +594,7 @@ int native_server_run(void* library, uintptr_t base, NativeShared context, const
     }
 
     httplib::Server server;
+    if (cors) native_lite::enable_cors(server);
     server.set_read_timeout(10, 0);
     server.set_write_timeout(30, 0);
     server.set_keep_alive_max_count(256);

@@ -44,7 +44,7 @@
 #ifndef CPPHTTPLIB_THREAD_POOL_COUNT
 #define CPPHTTPLIB_THREAD_POOL_COUNT 8
 #endif
-#include "../common/httplib.h"
+#include "../common/cors.hpp"
 
 typedef int (*backend_init_fn)(const char *, const char *, const char *);
 typedef int (*drm_init_fn)(const drm_lib_config_t *);
@@ -1266,6 +1266,7 @@ int main(int argc, char **argv) {
             g_session_dir.c_str());
 
     httplib::Server svr;
+    if (cli.cors) native_lite::enable_cors(svr);
     svr.set_read_timeout(10, 0);
     svr.set_write_timeout(30, 0);
     svr.set_keep_alive_max_count(256);

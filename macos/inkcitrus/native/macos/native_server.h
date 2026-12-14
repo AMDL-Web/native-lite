@@ -9,4 +9,4 @@
 // on /key as `device_id` for wrapper-lite / Rinha compatibility.
 int native_server_run(void* library, uintptr_t base, NativeShared context, const std::string& sessionDir,
                       const std::string& runtimeDir, const std::string& deviceId,
-                      const std::string& host, int port);
+                      const std::string& host, int port, bool cors);

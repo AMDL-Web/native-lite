@@ -239,7 +239,7 @@ copied `0700` session directory, and serves wrapper-lite's HTTP API on loopback.
 ## Supervisor contract (CLI protocol v2)
 
 ```sh
-native-lite-server [--runtime-dir DIR] [--base-dir SESSION_DIR] [--host 127.0.0.1] [--port 12340]
+native-lite-server [--runtime-dir DIR] [--base-dir SESSION_DIR] [--host 127.0.0.1] [--port 12340] [--cors]
 native-lite-server [--runtime-dir DIR] [--base-dir SESSION_DIR] --login
 native-lite-server [--runtime-dir DIR] --base-dir SESSION_DIR --authenticate
 ```
