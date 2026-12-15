@@ -52,6 +52,7 @@ void test_cli_defaults_and_help() {
     CHECK(cfg.host == "127.0.0.1");
     CHECK(cfg.port == 12340);
     CHECK(cfg.proxy.empty());
+    CHECK(!cfg.cors);
 
     CHECK(parse_vec({"native-lite-server", "--help"}, cfg, err));
     CHECK(cfg.help);
@@ -65,6 +66,7 @@ void test_cli_defaults_and_help() {
     CHECK(usage.find("--runtime-dir") != std::string::npos);
     CHECK(usage.find("--base-dir") != std::string::npos);
     CHECK(usage.find("--host") != std::string::npos);
+    CHECK(usage.find("--cors") != std::string::npos);
     CHECK(usage.find("--port") != std::string::npos);
     CHECK(usage.find("--serve") == std::string::npos);
     CHECK(usage.find("--code-from-file") == std::string::npos);
@@ -80,6 +82,7 @@ void test_cli_valid_options() {
         "--runtime-dir", "/opt/native-runtime",
         "--base-dir", "/tmp/session-1",
         "--host", "127.0.0.1",
+        "--cors",
         "--port", "23456",
         "--proxy", "http://127.0.0.1:8888",
     }, cfg, err));
@@ -89,6 +92,7 @@ void test_cli_valid_options() {
     CHECK(cfg.base_dir == "/tmp/session-1");
     CHECK(cfg.host == "127.0.0.1");
     CHECK(cfg.port == 23456);
+    CHECK(cfg.cors);
     CHECK(cfg.proxy == "http://127.0.0.1:8888");
 
     CHECK(parse_vec({
@@ -142,6 +146,7 @@ void test_cli_invalid_options() {
         {"native-lite-server", "--proxy", "--authenticate"},
         {"native-lite-server", "--proxy", "--login"},
         {"native-lite-server", "--host", "--help"},
+        {"native-lite-server", "--host", "--cors"},
         {"native-lite-server", "--runtime-dir", "--authenticate"},
         {"native-lite-server", "--base-dir", "--login"},
         {"native-lite-server", "--base-dir", "--port", "12340"},

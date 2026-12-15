@@ -33,7 +33,7 @@ has never had a compiler installed.
 ## Start command (CLI protocol v2)
 
 ```
-native-lite-server.exe [--runtime-dir ROOT] [--base-dir SESSION] [--host 127.0.0.1] [--port 12340]
+native-lite-server.exe [--runtime-dir ROOT] [--base-dir SESSION] [--host 127.0.0.1] [--port 12340] [--cors]
 native-lite-server.exe [--runtime-dir ROOT] [--base-dir SESSION] --login
 native-lite-server.exe [--runtime-dir ROOT] --base-dir SESSION --authenticate
 ```

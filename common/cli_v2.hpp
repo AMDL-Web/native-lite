@@ -57,6 +57,7 @@ struct CliConfig {
     std::string host = kDefaultHost;
     int port = kDefaultPort;
     std::string proxy;
+    bool cors = false;
     bool authenticate = false;
     bool login = false;
     bool help = false;
@@ -91,7 +92,7 @@ struct AuthCredentials {
 inline std::string format_usage(const char* argv0) {
     const std::string prog = (argv0 && *argv0) ? argv0 : "native-lite-server";
     return "Usage:\n"
-           "  " + prog + " [--runtime-dir ROOT] [--base-dir SESSION] [--host HOST] [--port PORT] [--proxy URL]\n"
+           "  " + prog + " [--runtime-dir ROOT] [--base-dir SESSION] [--host HOST] [--port PORT] [--proxy URL] [--cors]\n"
            "  " + prog + " [--runtime-dir ROOT] [--base-dir SESSION] --login [--proxy URL]\n"
            "  " + prog + " [--runtime-dir ROOT] --base-dir SESSION --authenticate [--proxy URL]\n"
            "\n"
@@ -100,6 +101,7 @@ inline std::string format_usage(const char* argv0) {
            "  --base-dir SESSION   Account session directory (default: data)\n"
            "  --host HOST          Loopback bind host in server mode (default: 127.0.0.1)\n"
            "  --port PORT          Bind port in server mode, 1-65535 (default: 12340)\n"
+           "  --cors               Allow browser requests from any origin in server mode (default: off)\n"
            "  --login              Run interactive one-shot login + 2FA in the current terminal (no password in argv)\n"
            "  --authenticate       Run machine-readable login + 2FA mode; reads {\"username\",\"password\"} JSON line from stdin\n"
            "  --proxy URL          Optional outbound proxy URL\n"
@@ -130,7 +132,7 @@ inline bool is_known_flag(const std::string& token) {
            token == "--runtime-dir" || token == "--base-dir" ||
            token == "--host" || token == "--port" ||
            token == "--proxy" || token == "--authenticate" ||
-           token == "--login";
+           token == "--login" || token == "--cors";
 }
 
 inline bool parse_cli_args(int argc, const char* const* argv, CliConfig& out, std::string& error) {
@@ -185,6 +187,8 @@ inline bool parse_cli_args(int argc, const char* const* argv, CliConfig& out, st
                 return false;
             }
             out.port = port;
+        } else if (arg == "--cors") {
+            out.cors = true;
         } else if (arg == "--proxy") {
             const char* v = need_value("--proxy");
             if (!v) return false;
